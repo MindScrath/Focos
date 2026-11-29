@@ -13,8 +13,10 @@ entry.S          a1 = DTB 物理地址，satp = Bare，sie = 0
   │    3. 遍历结构块：根节点的 #address-cells / #size-cells
   │    4. 取 memory 节点的 reg，归并成区间
   │    5. 检查内存保留表与 /reserved-memory
-  │    6. 校验内核末尾 → DTB 起址之间是否有完整页
+  │    6. 取 /cpus 的 timebase-frequency
+  │    7. 校验内核末尾 → DTB 起址之间是否有完整页
   │
+  ├─ 返回 BootLayout { ram, dtb, reserved, allocatable, timebase }
   ├─ 打印 "FocOS ram: [0x80000000, 0x…)"        DTB 报告的
   ├─ 打印 "FocOS memory: [0x8021e000, 0x87e00000)"   实际可分配的
   ├─ init_page_allocator(可分配区间)
