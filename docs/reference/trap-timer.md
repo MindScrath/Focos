@@ -47,16 +47,14 @@ impl NativeTimer {
 - 固件调用前探测 SBI TIME 支持；不支持报 `Unsupported`，不静默退回 legacy。固件错误保留错误码，关闭 STIE、将服务置为不可再预约的失败状态并交启动调用方失败关机；不承诺恢复旧硬件期限。`cancel` 成功关闭 STIE、把固件期限设置为最大值，清除软件预约；无预约时仍可调用且不增加完成计数。
 - 定时入口只接受已预约事件，保持 SIE=0，先关闭 STIE 并调用固件撤销；撤销成功后以原子状态发布完成、清除预约。固件失败或计数溢出直接失败关机。处理中不输出普通成功日志，返回后由启动自检打印观察结果。计数存储独立于句柄，处理器不访问被 `&mut self` 借用的对象。
 
-## 本项新增的板级最小设备树读取器
+## 板级设备树读取的位置
 
-本项遵循 [PLAT-001](../../specs/PLAT-001.md) 的资源校验方向，但不依赖尚未实现的通用启动描述校验器。新增能力限于固定 QEMU 配置下读取 `/cpus/timebase-frequency`，不改变 MM-002 的内存分配或保留区规则，也不交付通用设备枚举。
+频率读取不再是本项的独立入口。按 [MM-006](../../specs/MM-006.md)，分页前由板级 `unsafe fn boot_memory_layout(dtb_start: usize) -> Result<BootLayout, MemoryInitError>` 一次遍历设备树，同时得到 RAM 区间、保留区与 `timebase: NonZeroU32`；本项只消费 `BootLayout.timebase` 并交给 `init_boot_timer`。
 
-板级入口草案为 `unsafe fn boot_timebase_frequency(dtb_start: usize) -> Result<NonZeroU32, TimebaseError>`，通过 `platform` 导出；纯解析入口为 `fn parse_timebase_frequency(bytes: &[u8]) -> Result<NonZeroU32, TimebaseError>`。`TimebaseError` 区分 `InvalidRange`、`MalformedDtb`、`UnsupportedVersion`、`MissingFrequency` 和 `InvalidFrequency`。启动调用方保留具体错误并失败关机，不以默认频率替代。缺失目标属性返回 `MissingFrequency`；设备树结构或编码错误返回 `MalformedDtb`；目标属性宽度不是 4 字节或值为零返回 `InvalidFrequency`。`init_boot_timer` 只接收已校验的 `NonZeroU32`，因此 `TimerError` 不设置 `InvalidFrequency` 变体，板级错误不映射为 HAL 错误。
-
-- 裸机入口仅在唯一启动 hart、SIE=0、分页关闭时调用；地址必须来自当前 QEMU 固件，固件已交付可读且不再修改的设备树内存。实现先复用 MM-002 的起址/对齐及内核边界检查，再以受检加法确认头部与总长度不溢出。整段数据是否落在 RAM 内，由 [MM-006](../../specs/MM-006.md) 从 `memory/reg` 得出的范围校验，不再使用固定的 `0x88000000`；分页前由板级 `boot_memory_layout` 一次解析并交付 RAM、保留区与频率，本入口改为消费这份已校验的布局。地址数值合法不能替代固件已初始化这段内存的调用前提。
-- 解析器检查魔数、支持的版本、总长度、结构块/字符串块的偏移与长度、对齐和不重叠；每次推进或取值前检查范围及算术溢出。节点名和属性名须在对应块内终止，节点嵌套及结束标记必须完整；读到频率后仍核对剩余结构，拒绝重复目标节点/属性。只接受目标路径下长度为 4 字节的大端非零频率值。
-- host 用有界字节数组覆盖正常读取、截断头部/属性、错误魔数、不支持版本、总长度越界、块范围溢出/重叠、名称未终止、节点未闭合、缺失/重复属性、错误宽度及零频率；地址范围计算另测 RAM 末尾与加法溢出。任何错误不访问范围外字节、不启用中断、不修改分配器。
-- 在启用 MM-003 分页之前读取并仅保留频率值。当前基础页表不覆盖设备树保留区，不能在分页后直接沿用物理指针。QEMU 验收记录实际频率，host 替身通过不能代替该启动路径验收。
+- 纯解析入口统一为 MM-006 的 `fn parse_boot_layout(bytes: &[u8])`，host 测试直接调用。本项不再导出 `boot_timebase_frequency` 或 `parse_timebase_frequency`，避免第二次遍历产生第二套语义。
+- `TimebaseError` 仍是频率解析的错误类型，以 `MemoryInitError::Timebase(TimebaseError)` 的形式随启动入口返回，不另设边界。它区分 `InvalidRange`、`MalformedDtb`、`UnsupportedVersion`、`MissingFrequency` 和 `InvalidFrequency`：缺失目标属性返回 `MissingFrequency`，结构或编码错误返回 `MalformedDtb`，宽度不是 4 字节或值为零返回 `InvalidFrequency`。
+- `init_boot_timer` 只接收已校验的 `NonZeroU32`，因此 `TimerError` 不设置 `InvalidFrequency` 变体，板级错误不映射为 HAL 错误。
+- 裸机入口的调用前提、地址与范围校验、解析器检查项、host 负例和“分页前取值、只保留数值”的要求，随 MM-006 一并定义和验收。地址数值合法不能替代“固件已初始化这段内存”的调用前提。
 
 ## 如何保留现有异常入口
 
