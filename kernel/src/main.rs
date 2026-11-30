@@ -177,9 +177,17 @@ fn run_init(root: &BootVolume, bootargs: &str, frequency: u64) {
     let launch = |path: &str, argv: Vec<String>, cwd: &str| {
         hal::console_write_fmt(format_args!("FocOS exec {path} cwd={cwd}\n"));
         // SAFETY: 进入单 hart 调度前已安装异常向量、建立内核映射并关闭本核中断。
-        let status =
-            unsafe { process::run(&root.runtime_for(path), path, argv, cwd, frequency, trace) }
-                .unwrap_or_else(|e| panic!("cannot run {path}: errno {e}"));
+        let status = unsafe {
+            process::run(
+                alloc::rc::Rc::new(root.clone()),
+                path,
+                argv,
+                cwd,
+                frequency,
+                trace,
+            )
+        }
+        .unwrap_or_else(|e| panic!("cannot run {path}: errno {e}"));
         if status & 127 != 0 {
             hal::console_write_fmt(format_args!("FocOS init signal={}\n", status & 127));
         } else {

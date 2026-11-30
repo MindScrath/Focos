@@ -45,7 +45,7 @@ pub(super) fn start(
 ) -> Result<Action> {
     let [a, b, c, d, e, f] = args;
     let mem = task.memory.borrow();
-    let (entries, output, time, mask_ptr, mask_len) = if number == 73 {
+    let (entries, output, time, mask_ptr, mask_len) = if number == super::abi::nr::PPOLL {
         (poll_fds(&mem, a, b)?, Output::Poll(a), c, d, e)
     } else {
         let (entries, output) = select_fds(&mem, a, [b, c, d])?;
@@ -85,7 +85,7 @@ pub(super) fn start(
         }
         let mut buf = [0; 8];
         mem.read(mask_ptr, &mut buf)?;
-        let mask = u64::from_le_bytes(buf) & !((1 << 8) | (1 << 18));
+        let mask = u64::from_le_bytes(buf) & !super::abi::UNMASKABLE_SIGNALS;
         if task.pipe_signal_pending
             && mask & super::PIPE_SIGNAL_BIT == 0
             && task.signal_action(super::SIGPIPE as usize).handler != 1
@@ -160,6 +160,13 @@ fn select_fds(
 }
 
 impl WaitSet {
+    pub(super) fn external_wakeup(&self, fds: &Fds) -> bool {
+        self.deadline().is_some()
+            || self.entries.iter().any(|e| {
+                e.events & (IN | RDNORM) != 0
+                    && fds.get(e.fd as usize).is_ok_and(|f| f.is_console_input())
+            })
+    }
     pub(super) fn deadline(&self) -> Option<u64> {
         self.timeout.map(|(_, d)| d)
     }

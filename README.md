@@ -55,7 +55,7 @@ Focos/
 │   └── src/                           # arch / platform / drivers / mm / block / hal / process（用户进程、管道与 I/O 等待）
 ├── scripts/                           # 官方测试入口（official_test.py）、QEMU 冒烟与构建检查脚本
 ├── specs/                             # 用户进程 CORE-001、测试入口 TEST-001 与区域赛范围 REGION-001 等
-├── tests/                             # 往届测例清单、固定来源与用户态验收程序
+├── tests/                             # 往届测例清单、固定来源与用户态验收程序（含 ELF 测试解释器）
 └── docs/                              # 上手指南、架构设计、路线、实验与参考资料
 ```
 

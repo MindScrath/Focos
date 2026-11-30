@@ -14,40 +14,33 @@ const STACK_BASE: usize = STACK_TOP - 256 * 1024;
 const MMAP_END: usize = STACK_BASE - PAGE_SIZE;
 const ARG_MAX: usize = 128 * 1024;
 const USER_MIN: usize = 64 * 1024;
+const PIE_BASE: usize = 0x40_0000;
 
 /// 旧版 basic 把代码和数据放进同一 PT_LOAD。用已分配的 ELF 节缩小页权限；
-/// 代码与数据同页时使用 RX，写该页仍产生用户异常，不给用户可写可执行页。
-fn elf_page_flags(
-    elf: &ElfBytes<'_, LittleEndian>,
-    page: u64,
-    flags: Flags,
-) -> Result<(Flags, bool)> {
+/// 没有节表时保留段的权限需求。混合页在装载时可写，第一次取指时单页切换为 RX。
+fn elf_page_flags(elf: &ElfBytes<'_, LittleEndian>, page: u64, flags: Flags) -> Result<Flags> {
     if !flags.contains(Flags::W | Flags::X) {
-        return Ok((flags, false));
+        return Ok(flags);
     }
-    let sections = elf.section_headers().ok_or(ENOEXEC)?;
-    let mut writable = false;
-    let mut executable = false;
+    let Some(sections) = elf.section_headers() else {
+        return Ok(flags);
+    };
+    let mut page_flags = Flags::R;
     for s in sections.iter() {
         if s.sh_size == 0 || s.sh_flags & u64::from(abi::SHF_ALLOC) == 0 {
             continue;
         }
         let end = s.sh_addr.checked_add(s.sh_size).ok_or(ENOEXEC)?;
         if s.sh_addr < page + PAGE_SIZE as u64 && end > page {
-            writable |= s.sh_flags & u64::from(abi::SHF_WRITE) != 0;
-            executable |= s.sh_flags & u64::from(abi::SHF_EXECINSTR) != 0;
+            if s.sh_flags & u64::from(abi::SHF_WRITE) != 0 {
+                page_flags |= Flags::W;
+            }
+            if s.sh_flags & u64::from(abi::SHF_EXECINSTR) != 0 {
+                page_flags |= Flags::X;
+            }
         }
     }
-    Ok((
-        if executable {
-            Flags::R | Flags::X
-        } else if writable {
-            Flags::R | Flags::W
-        } else {
-            Flags::R
-        },
-        executable && writable,
-    ))
+    Ok(page_flags)
 }
 
 struct Page {
@@ -71,7 +64,7 @@ pub struct Memory {
     pages: Vec<Page>,
     heap_base: usize,
     brk: usize,
-    /// 主程序的混合页先供解释器重定位，首次取指时完成 RW -> RX 的单向切换。
+    /// 每个混合页独立完成 RW -> RX；其余尚未执行的页仍可重定位。
     relocation_pages: Vec<VirtPageNum>,
 }
 
@@ -142,19 +135,67 @@ impl Memory {
         Ok(new)
     }
 
-    fn map_elf<'a>(&mut self, bytes: &'a [u8], dyn_base: usize) -> Result<LoadedElf<'a>> {
+    /// 从用户栈保护页向下选 ET_DYN 解释器的空闲区间，保持每个 PT_LOAD 的对齐。
+    fn interpreter_bias(&self, elf: &ElfBytes<'_, LittleEndian>) -> Result<usize> {
+        let mut low = usize::MAX;
+        let mut high = 0;
+        let mut align = PAGE_SIZE;
+        for h in elf
+            .segments()
+            .ok_or(ENOEXEC)?
+            .iter()
+            .filter(|h| h.p_type == abi::PT_LOAD && h.p_memsz != 0)
+        {
+            if h.p_align > 1 && !h.p_align.is_power_of_two() {
+                return Err(ENOEXEC);
+            }
+            align = align.max(h.p_align as usize);
+            low = low.min(h.p_vaddr as usize & !(PAGE_SIZE - 1));
+            high = high.max(
+                h.p_vaddr
+                    .checked_add(h.p_memsz)
+                    .and_then(|v| v.checked_next_multiple_of(PAGE_SIZE as u64))
+                    .ok_or(ENOEXEC)? as usize,
+            );
+        }
+        if high == 0 {
+            return Err(ENOEXEC);
+        }
+        let bias = |ceiling: usize| {
+            ceiling
+                .checked_sub(high)
+                .map(|b| b & !(align - 1))
+                .ok_or(ENOEXEC)
+        };
+        let mut base = bias(MMAP_END)?;
+        for p in self.pages.iter().rev() {
+            let at = p.vpn.start_addr().0;
+            if at + PAGE_SIZE <= base + low {
+                break;
+            }
+            if at < base + high {
+                base = bias(at)?;
+            }
+        }
+        if base + low < USER_MIN {
+            return Err(ENOEXEC);
+        }
+        Ok(base)
+    }
+
+    fn map_elf<'a>(&mut self, bytes: &'a [u8], interpreter_image: bool) -> Result<LoadedElf<'a>> {
         let elf = ElfBytes::<LittleEndian>::minimal_parse(bytes).map_err(|_| ENOEXEC)?;
         if elf.ehdr.class != Class::ELF64 || elf.ehdr.e_machine != crate::hal::ELF_MACHINE {
             return Err(ENOEXEC);
         }
         let base: usize = match elf.ehdr.e_type {
             abi::ET_EXEC => 0,
-            abi::ET_DYN => dyn_base,
+            abi::ET_DYN if interpreter_image => self.interpreter_bias(&elf)?,
+            abi::ET_DYN => PIE_BASE,
             _ => return Err(ENOEXEC),
         };
         let entry = base.checked_add(elf.ehdr.e_entry as usize).ok_or(ENOEXEC)?;
         let headers = elf.segments().ok_or(ENOEXEC)?;
-        let relocatable = headers.iter().any(|h| h.p_type == abi::PT_INTERP);
         let space = self;
         let mut image_end = 0;
         let mut interpreter = None;
@@ -222,23 +263,24 @@ impl Memory {
             }
             for n in begin / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
                 let vpn = VirtPageNum(n);
-                let (mut flags, mixed) =
-                    elf_page_flags(&elf, (n * PAGE_SIZE - base) as u64, flags)?;
-                if mixed && relocatable {
-                    flags = Flags::R | Flags::W;
-                    if !space.relocation_pages.contains(&vpn) {
-                        space.relocation_pages.push(vpn);
-                    }
-                }
                 if occupied.binary_search(&vpn).is_ok() {
                     return Err(ENOEXEC);
                 }
+                let mut flags = elf_page_flags(&elf, (n * PAGE_SIZE - base) as u64, flags)?;
+                if let Ok(i) = space.index(vpn) {
+                    flags |= space.pages[i].flags;
+                }
+                let staged = space.relocation_pages.contains(&vpn);
+                if staged || flags.contains(Flags::W | Flags::X) {
+                    flags = Flags::R | Flags::W;
+                    if !staged {
+                        space.relocation_pages.try_reserve(1).map_err(|_| ENOMEM)?;
+                        space.relocation_pages.push(vpn);
+                    }
+                }
                 if let Ok(i) = space.index(vpn) {
                     let p = &mut space.pages[i];
-                    p.flags |= flags;
-                    if p.flags.contains(Flags::X) {
-                        p.flags.remove(Flags::W);
-                    }
+                    p.flags = flags;
                     if !space.table.map(vpn, p.frame.ppn, p.flags | Flags::U) {
                         return Err(ENOEXEC);
                     }
@@ -287,12 +329,12 @@ impl Memory {
         env: &[Vec<u8>],
     ) -> Result<(Self, UserContext)> {
         let mut space = Self::empty()?;
-        let image = space.map_elf(bytes, 0x40_0000)?;
+        let image = space.map_elf(bytes, false)?;
         space.heap_base = image.end;
         space.brk = image.end;
         let (entry, loader_base) = if let Some(path) = image.interpreter {
             let loader = fs.executable(path)?;
-            let ld = space.map_elf(&loader, 0x4000_0000)?;
+            let ld = space.map_elf(&loader, true)?;
             if ld.interpreter.is_some() {
                 return Err(ENOEXEC);
             }
@@ -303,14 +345,10 @@ impl Memory {
         space.allocate(STACK_BASE..STACK_TOP, Flags::R | Flags::W)?;
         let mut cursor = STACK_TOP;
         let mut words = Vec::new();
-        let mut random = [0u8; 16];
-        let random_addr = if super::runtime::random(&mut random) {
-            cursor -= random.len();
-            space.write(cursor, &random)?;
-            Some(cursor)
-        } else {
-            None
-        };
+        let random = super::runtime::startup_bytes();
+        cursor -= random.len();
+        space.write(cursor, &random)?;
+        let random_addr = cursor;
         cursor = cursor
             .checked_sub(name.len() + 1)
             .filter(|p| *p >= STACK_BASE)
@@ -332,9 +370,7 @@ impl Memory {
         if image.phdr != 0 {
             words.extend([3, image.phdr, 4, image.phent, 5, image.phnum]);
         }
-        if let Some(addr) = random_addr {
-            words.extend([25, addr]);
-        }
+        words.extend([25, random_addr]);
         words.extend([
             6,
             PAGE_SIZE,
@@ -392,16 +428,15 @@ impl Memory {
     }
 
     pub fn finish_relocation(&mut self, address: usize) -> bool {
-        if !self.relocation_pages.contains(&VirtAddr(address).floor()) {
+        let vpn = VirtAddr(address).floor();
+        let Some(at) = self.relocation_pages.iter().position(|v| *v == vpn) else {
             return false;
-        }
-        let pending = core::mem::take(&mut self.relocation_pages);
-        for vpn in pending {
-            let i = self.index(vpn).expect("staged ELF page missing");
-            let page = &mut self.pages[i];
-            page.flags = Flags::R | Flags::X;
-            assert!(self.table.map(vpn, page.frame.ppn, page.flags | Flags::U));
-        }
+        };
+        self.relocation_pages.swap_remove(at);
+        let i = self.index(vpn).expect("staged ELF page missing");
+        let page = &mut self.pages[i];
+        page.flags = Flags::R | Flags::X;
+        assert!(self.table.map(vpn, page.frame.ppn, page.flags | Flags::U));
         // 解释器刚写过数据/重定位，重新取指前保证本 hart I/D 可见。
         crate::hal::sync_instruction_cache();
         true

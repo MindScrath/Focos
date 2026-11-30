@@ -53,6 +53,8 @@ pub trait InputFile {
 }
 
 pub trait ProgramFiles {
+    /// 按已解析的可执行文件选择运行时，返回值属于这个进程。
+    fn for_program(self: Rc<Self>, canonical: &str) -> Rc<dyn ProgramFiles>;
     /// 文件源完成的 512 字节块读取数，供当前执行系统调用的进程记账。
     fn sectors_read(&self) -> u64;
     fn info(&self, path: &str) -> Result<Info>;
@@ -66,8 +68,10 @@ pub trait ProgramFiles {
     }
     fn open(&self, path: &str) -> Result<Box<dyn InputFile>>;
     fn canonical(&self, path: &str) -> Result<String>;
+    fn mkdir(&self, path: &str, mode: usize) -> Result<()>;
 
     fn executable(&self, path: &str) -> Result<Vec<u8>> {
+        // TODO(#22): 统一 VFS 接入后按 PT_LOAD 读取文件区间，共用块缓存以减少重复读盘。
         let info = self.info(path)?;
         if info.directory() || info.mode & 0o111 == 0 {
             return Err(EACCES);
@@ -128,22 +132,13 @@ impl<D: BlockDevice> Ext4Read for Reader<D> {
     }
 }
 
+#[derive(Clone)]
 pub struct BootVolume(Ext4, Option<&'static str>, Rc<Cell<u64>>);
 
 impl BootVolume {
     pub fn mount(device: impl BlockDevice + 'static) -> core::result::Result<Self, Ext4Error> {
         let sectors = Rc::new(Cell::new(0));
         Ext4::load(Box::new(Reader(device, sectors.clone()))).map(|fs| Self(fs, None, sectors))
-    }
-
-    /// 比赛镜像把两套运行时平放在 /musl 和 /glibc。给各自的 shell 提供标准解释器路径。
-    pub fn runtime_for(&self, program: &str) -> Self {
-        let suite = ["/musl", "/glibc"].into_iter().find(|d| {
-            program
-                .strip_prefix(d)
-                .is_some_and(|tail| tail.starts_with('/'))
-        });
-        Self(self.0.clone(), suite, self.2.clone())
     }
 
     fn resolve<'a>(&self, path: &'a str) -> Result<alloc::borrow::Cow<'a, str>> {
@@ -192,6 +187,38 @@ impl InputFile for ext4_view::File {
 }
 
 impl ProgramFiles for BootVolume {
+    fn for_program(self: Rc<Self>, canonical: &str) -> Rc<dyn ProgramFiles> {
+        // 仅用于比赛盘的别名。fork 继承视图，exec 成功后再切换当前进程的视图。
+        let suite = ["/musl", "/glibc"].into_iter().find(|dir| {
+            canonical
+                .strip_prefix(dir)
+                .is_some_and(|tail| tail.starts_with('/'))
+        });
+        match suite {
+            Some(dir) if self.1 != Some(dir) => {
+                Rc::new(Self(self.0.clone(), Some(dir), self.2.clone()))
+            }
+            _ => self,
+        }
+    }
+    fn mkdir(&self, path: &str, _mode: usize) -> Result<()> {
+        let path = path.trim_end_matches('/');
+        if path.is_empty() {
+            return Err(EEXIST);
+        }
+        let (parent, _) = path.rsplit_once('/').ok_or(EINVAL)?;
+        if !self
+            .info(if parent.is_empty() { "/" } else { parent })?
+            .directory()
+        {
+            return Err(ENOTDIR);
+        }
+        match self.symlink_info(path) {
+            Ok(_) => Err(EEXIST),
+            Err(ENOENT) => Err(EROFS),
+            Err(e) => Err(e),
+        }
+    }
     fn sectors_read(&self) -> u64 {
         self.2.get()
     }

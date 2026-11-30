@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,13 +21,15 @@ JUDGE_SHA = {
 }
 
 
-def run_qemu(disk, bootargs, memory, log_name, verify, result_text):
+def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None, deadlock=False):
     cmd = [
         "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
         "-m", memory, "-smp", "1", "-nographic", "-no-reboot", "-append", bootargs,
         "-drive", f"file={str(disk).replace(',', ',,')},format=raw,if=none,id=root,readonly=on",
         "-device", "virtio-blk-device,drive=root", "-kernel", str(ELF),
     ]
+    if dtb is not None:
+        cmd.extend(["-dtb", str(dtb)])
     version = subprocess.check_output([cmd[0], "--version"], text=True).splitlines()[0]
     log = EVIDENCE_DIR / log_name
     try:
@@ -36,10 +39,15 @@ def run_qemu(disk, bootargs, memory, log_name, verify, result_text):
         write_log(log, version, cmd, (error.stdout or b"").decode(errors="replace"), "TIMEOUT")
         raise SystemExit(f"FAIL: QEMU timed out; see {log}") from error
     try:
-        validate_result(result.stdout, result.returncode)
         lines = result.stdout.splitlines()
-        if lines.count("FocOS init exit=0") != 1:
-            raise ValueError("PID 1 did not exit successfully")
+        if deadlock:
+            # QEMU 的 SBI shutdown 可返回 0。此用例要求准确的诊断、errno 和失败关机。
+            if result.returncode < 0 or lines.count("FOCOS_PANIC") != 1 or "FOCOS_BOOT_OK" in lines:
+                raise ValueError("deadlock did not take the expected failure exit")
+        else:
+            validate_result(result.stdout, result.returncode)
+            if lines.count("FocOS init exit=0") != 1:
+                raise ValueError("PID 1 did not exit successfully")
         verify(lines)
     except ValueError as error:
         write_log(log, version, cmd, result.stdout, f"FAIL: {error}")
@@ -54,6 +62,9 @@ def verify_processes(lines):
                  "timer: initial SIE=1 restored, pending delivered once", "user: preempted",
                  "user: registers, TLS and FCSR restored", "user: atomic pipe writev",
                  "user: child groups and automatic reaping",
+                 "user: mmap pid and mkdir ABI PASS", "user: clone exit signal PASS",
+                 "user: stripped ELF PASS", "user: shared ELF page and loader placement PASS",
+                 "user: cross-suite exec PASS", "irq: masked unhandled user interrupt 1",
                  "user: large write PASS", "user: large writev PASS",
                  "user: poll and select PASS", "user: pipe edges PASS", "user: byte argv/envp PASS",
                  "user: fork/exec/pipe/wait", "user: fault isolated", "user: process checks passed"):
@@ -64,17 +75,77 @@ def verify_processes(lines):
         raise ValueError("no timer-driven switch to a second runnable task")
 
 
+def build_user(source, target, *options):
+    subprocess.run(["rustc", "--edition=2024", "--target=riscv64gc-unknown-none-elf",
+                    "-Cpanic=abort", "-Copt-level=s", "-Cstrip=debuginfo", *options, "-o", str(target),
+                    str(ROOT / "tests/process" / source)], check=True)
+
+
+def elf_fixtures(root):
+    header = struct.Struct("<IIQQQQQQ")  # Elf64_Phdr
+
+    def offsets(data):
+        start, = struct.unpack_from("<Q", data, 32)
+        size, count = struct.unpack_from("<HH", data, 54)
+        assert size == header.size
+        return range(start, start + size * count, size)
+
+    stripped = bytearray((root / "init").read_bytes())
+    struct.pack_into("<Q", stripped, 40, 0)  # e_shoff
+    struct.pack_into("<HHH", stripped, 58, 0, 0, 0)
+    for at in offsets(stripped):
+        if header.unpack_from(stripped, at)[0] == 1:
+            struct.pack_into("<I", stripped, at + 4, 7)
+    (root / "stripped").write_bytes(stripped)
+    (root / "stripped").chmod(0o755)
+
+    build_user("loader.rs", root / "test-ld", "-Crelocation-model=pic", "-Clink-arg=-pie",
+               "-Clink-arg=--no-dynamic-linker")
+    build_user("init.rs", root / "high-app", "-Crelocation-model=static", "-Clink-arg=-Ttext=0x40000000")
+    for source, target in (("init", "overlap"), ("high-app", "high-app")):
+        image = bytearray((root / source).read_bytes())
+        entries = {header.unpack_from(image, pos)[0]: pos for pos in offsets(image)}
+        entry, = struct.unpack_from("<Q", image, 24)
+        text = next(h for pos in offsets(image) if (h := header.unpack_from(image, pos))[0] == 1
+                    and h[3] <= entry < h[3] + h[5])
+        path = b"/test-ld\0"
+        # GNU_STACK 与 RISC-V attributes 两个槽改作 PT_INTERP 和一字节 RW 段。
+        header.pack_into(image, entries[0x6474e551], 3, 4, len(image), 0, 0, len(path), len(path), 1)
+        shared = entry + 16
+        header.pack_into(image, entries[0x70000003], 1, 6, text[2] + shared - text[3],
+                         shared, shared, 1, 1, 1)
+        (root / target).write_bytes(image + path)
+        (root / target).chmod(0o755)
+
+
+def verify_deadlock(lines):
+    for expected in ("user: waiting on own empty pipe", "FocOS deadlock: 1 blocked tasks, no wake source",
+                     "cannot run /init: errno 35"):
+        if lines.count(expected) != 1:
+            raise ValueError(f"missing deadlock evidence: {expected}")
+
+
+def verify_seedless(lines):
+    if lines.count("user: seedless auxv and getrandom PASS") != 1:
+        raise ValueError("seedless libc startup data or getrandom result is incorrect")
+
+
 def local_fixture():
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         root = work / "root"
         root.mkdir()
-        subprocess.run([
-            "rustc", "--edition=2024", "--target=riscv64gc-unknown-none-elf",
-            "-Cpanic=abort", "-Copt-level=s", "-Crelocation-model=static",
-            "-Clink-arg=-Ttext=0x20000", "-o", str(root / "init"),
-            str(ROOT / "tests/process/init.rs"),
-        ], check=True)
+        build_user("init.rs", root / "init", "-Crelocation-model=static", "-Clink-arg=-Ttext=0x20000")
+        elf_fixtures(root)
+        for suite, marker in (("musl", b"M"), ("glibc", b"G")):
+            lib = root / suite / "lib"
+            lib.mkdir(parents=True)
+            (lib / "suite-id").write_bytes(marker)
+            os.link(root / "init", root / suite / "app")
+        (root / "no-newline").write_bytes(b"#!/init")
+        (root / "no-newline").chmod(0o755)
+        (root / "long-shebang").write_bytes(b"#!/init " + b"x" * 256)
+        (root / "long-shebang").chmod(0o755)
         (root / "broken").write_bytes(b"invalid ELF")
         (root / "broken").chmod(0o755)
         (root / "byte-script").write_bytes(b"#!/init\n")
@@ -86,11 +157,25 @@ def local_fixture():
         (root / "letters").write_bytes(b"AB")
         disk = work / "process.img"
         with disk.open("wb") as stream:
-            stream.truncate(8 * 1024 * 1024)
+            stream.truncate(16 * 1024 * 1024)
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(root), str(disk)],
                        env={**os.environ, "LC_ALL": "C"}, check=True)
         run_qemu(disk, "focos.check-irq", "128M", "process-qemu-rv.log",
                  verify_processes, "PASS: CORE-001 user processes")
+        run_qemu(disk, "init=/init -- deadlock", "128M", "process-deadlock.log", verify_deadlock,
+                 "PASS: scheduler reported deadlock and shut down", deadlock=True)
+        dtb = work / "seedless.dtb"
+        subprocess.run(["qemu-system-riscv64", "-machine", f"virt,dumpdtb={dtb}", "-m", "128M",
+                        "-smp", "1", "-nographic"], stdin=subprocess.DEVNULL, check=True)
+        # 等长替换 FDT 字符串表中的属性名，保留其余设备、偏移与硬件配置。
+        tree = dtb.read_bytes()
+        names_at, = struct.unpack_from(">I", tree, 12)   # off_dt_strings
+        names_len, = struct.unpack_from(">I", tree, 32)  # size_dt_strings
+        end = names_at + names_len
+        names = tree[names_at:end].replace(b"rng-seed\0", b"no--seed\0")
+        dtb.write_bytes(tree[:names_at] + names + tree[end:])
+        run_qemu(disk, "init=/init -- seedless", "128M", "process-seedless.log", verify_seedless,
+                 "PASS: startup without a DTB RNG seed", dtb=dtb)
 
 
 def verify_pipeline(lines):

@@ -36,7 +36,7 @@ make check
 | `make fmt` / `make lint` | 格式检查与 riscv64 / host Clippy（`-D warnings`） |
 | `make test` | 运行 Rust 开发机单测与 `scripts/test_*.py` |
 | `make smoke` | 在 QEMU `128M`/`1G` 下运行启动冒烟，并验收 VirtIO-MMIO 块设备读写落盘（[scripts/smoke.py](../scripts/smoke.py)） |
-| `make process-smoke` | 构建临时 Ext4 盘与静态用户 ELF，实测抢占、异常隔离、fork/exec/wait、描述符继承和管道 |
+| `make process-smoke` | 构建临时 Ext4 盘，实测中断、进程、管道与 ELF 装载。另两次启动验证死锁诊断和无设备树随机种子时的行为，串口见 `target/evidence/process-{deadlock,seedless}.log` |
 | `make check` | 一次执行 `fmt`、`lint`、`test`、`smoke` 与 `process-smoke` |
 
 运行官方 2025 测试镜像入口见 [scripts/official_test.py](../scripts/official_test.py) 与 [官方入口核查记录](reference/official-test-entry.md)。

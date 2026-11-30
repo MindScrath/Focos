@@ -83,7 +83,8 @@ unsafe extern "C" {
     fn focos_enter_user(ctx: *mut UserContext, satp: usize) -> RawTrap;
 }
 
-const TIMER_IRQ: usize = (1 << (usize::BITS - 1)) | 5;
+const INTERRUPT: usize = 1 << (usize::BITS - 1);
+const TIMER_IRQ: usize = INTERRUPT | 5;
 const STIE: usize = 1 << 5;
 static SUPERVISOR_TICKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -116,13 +117,21 @@ pub unsafe fn install_traps() {
 /// # Safety
 /// satp 必须是存活的用户页表，内核槽位须保持有效，调用时 SIE 关闭。
 pub unsafe fn enter_user(ctx: &mut UserContext, satp: usize) -> UserEvent {
-    let event = unsafe { focos_enter_user(ctx, satp) };
+    let event = loop {
+        let event = unsafe { focos_enter_user(ctx, satp) };
+        if event.cause & INTERRUPT == 0 {
+            break event;
+        }
+        if event.cause == TIMER_IRQ {
+            return UserEvent::Timer;
+        }
+        mask_unhandled_irq(event.cause, "user");
+    };
     match event.cause {
         8 => UserEvent::Syscall {
             number: ctx.regs[17],
             args: core::array::from_fn(|n| ctx.regs[10 + n]),
         },
-        TIMER_IRQ => UserEvent::Timer,
         cause => UserEvent::Fault {
             signal: match cause {
                 2 => 4,
@@ -135,6 +144,16 @@ pub unsafe fn enter_user(ctx: &mut UserContext, satp: usize) -> UserEvent {
             instruction_page_fault: cause == 12,
         },
     }
+}
+
+fn mask_unhandled_irq(cause: usize, origin: &str) {
+    let irq = cause & !INTERRUPT;
+    assert!(irq < usize::BITS as usize, "unsupported interrupt {irq}");
+    // 尚无设备处理器的中断先在本 hart 屏蔽，避免 sret 回到同一条指令时反复触发。
+    unsafe { asm!("csrc sie, {}", in(reg) 1usize << irq, options(nostack)) };
+    crate::hal::console_write_fmt(format_args!(
+        "irq: masked unhandled {origin} interrupt {irq}\n"
+    ));
 }
 
 fn set_deadline(deadline: u64) {
@@ -195,6 +214,10 @@ impl Timer {
 
 #[unsafe(no_mangle)]
 extern "C" fn focos_kernel_trap(cause: usize, address: usize, pc: usize) {
+    if cause & INTERRUPT != 0 && cause != TIMER_IRQ {
+        mask_unhandled_irq(cause, "kernel");
+        return;
+    }
     if cause != TIMER_IRQ {
         panic!("kernel trap cause={cause:#x} sepc={pc:#x} stval={address:#x}");
     }
@@ -276,4 +299,8 @@ pub unsafe fn check_irq_delivery(frequency: u64) {
         asm!("csrc sie, {}", in(reg) STIE);
     }
     crate::hal::console_write("timer: pending masked and delivered\n");
+    // 自检时挂起一个真实 SSIP。下一次进入用户态应屏蔽该源并从原 PC 继续。
+    unsafe {
+        asm!("csrsi sip, 2", "csrsi sie, 2", options(nostack));
+    }
 }

@@ -1,6 +1,7 @@
 //! RISC-V Linux 系统调用分派。阻塞时保留 ecall，唤醒后重新验证参数与资源。
 use super::{
     Action, Pending, Scheduler, Task, Wait,
+    abi::{self, nr},
     error::*,
     fd::{NONBLOCK, OpenFile, PIPE_BUF},
     files::Info,
@@ -10,7 +11,7 @@ use crate::hal;
 use alloc::{borrow::Cow, rc::Rc, vec::Vec};
 use core::cell::RefCell;
 
-impl Scheduler<'_> {
+impl Scheduler {
     pub(super) fn syscall(
         &mut self,
         task: &mut Task,
@@ -19,7 +20,7 @@ impl Scheduler<'_> {
     ) -> Result<Action> {
         let [a, b, c, d, e, f] = args;
         let result = match number {
-            17 => {
+            nr::GETCWD => {
                 // getcwd
                 let len = task.cwd.len() + 1;
                 if len > b {
@@ -31,20 +32,25 @@ impl Scheduler<'_> {
                 mem.write(a + len - 1, &[0])?;
                 len
             }
-            23 => task.fds.dup(a, 0, false)?,
-            24 => task.fds.dup3(a, b, c)?,
-            25 => task.fds.fcntl(a, b, c)?,
-            29 => {
+            nr::DUP => task.fds.dup(a, 0, false)?,
+            nr::DUP3 => task.fds.dup3(a, b, c)?,
+            nr::FCNTL => task.fds.fcntl(a, b, c)?,
+            nr::IOCTL => {
                 task.fds.get(a)?;
                 return Err(ENOTTY);
             }
-            48 | 439 => {
+            nr::MKDIRAT => {
+                let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                task.files.mkdir(&path, c)?;
+                0
+            }
+            nr::FACCESSAT | nr::FACCESSAT2 => {
                 // faccessat / faccessat2
-                if c & !7 != 0 || (number == 439 && d != 0) {
+                if c & !7 != 0 || (number == nr::FACCESSAT2 && d != 0) {
                     return Err(EINVAL);
                 }
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                let info = self.fs.info(&path)?;
+                let info = task.files.info(&path)?;
                 if c & 2 != 0 {
                     return Err(EROFS);
                 }
@@ -53,24 +59,24 @@ impl Scheduler<'_> {
                 }
                 0
             }
-            49 => {
+            nr::CHDIR => {
                 let path =
                     task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
-                if !self.fs.info(&path)?.directory() {
+                if !task.files.info(&path)?.directory() {
                     return Err(ENOTDIR);
                 }
-                task.cwd = self.fs.canonical(&path)?;
+                task.cwd = task.files.canonical(&path)?;
                 0
             }
-            56 => {
+            nr::OPENAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                task.fds.open(self.fs, &path, c)?
+                task.fds.open(task.files.as_ref(), &path, c)?
             }
-            57 => {
+            nr::CLOSE => {
                 task.fds.close(a)?;
                 0
             }
-            59 => {
+            nr::PIPE2 => {
                 let mem = task.memory.borrow();
                 mem.check(a, 8, true)?;
                 let [read, write] = task.fds.pipe(b)?;
@@ -78,22 +84,22 @@ impl Scheduler<'_> {
                 mem.write(a + 4, &write.to_le_bytes())?;
                 0
             }
-            61 => {
+            nr::GETDENTS64 => {
                 // getdents64 需要每个目录项的 inode 编号，由完整 VFS 提供。
                 task.fds.get(a)?.path()?;
                 return Err(EOPNOTSUPP);
             }
-            62 => task.fds.get(a)?.seek(b as i64, c)?,
-            63 | 64 => {
+            nr::LSEEK => task.fds.get(a)?.seek(b as i64, c)?,
+            nr::READ | nr::WRITE => {
                 return io(
                     task,
                     a,
                     Cow::Borrowed(&[(b, c)]),
-                    number == 64,
+                    number == nr::WRITE,
                     self.timer.frequency,
                 );
             }
-            65 | 66 => {
+            nr::READV | nr::WRITEV => {
                 task.fds.get(a)?;
                 if c > 1024 {
                     return Err(EINVAL);
@@ -112,26 +118,28 @@ impl Scheduler<'_> {
                     task,
                     a,
                     Cow::Owned(vectors),
-                    number == 66,
+                    number == nr::WRITEV,
                     self.timer.frequency,
                 );
             }
-            72 | 73 => return super::poll::start(task, number, args, self.timer.frequency),
-            79 => {
+            nr::PSELECT6 | nr::PPOLL => {
+                return super::poll::start(task, number, args, self.timer.frequency);
+            }
+            nr::NEWFSTATAT => {
                 self.info_at(task, a, b, d)?;
                 return Err(EOPNOTSUPP);
             }
-            80 => {
+            nr::FSTAT => {
                 task.fds.get(a)?;
                 // fstat 的旧 ABI 无法标记缺失字段；不要伪造磁盘 inode 或链接数。
                 return Err(EOPNOTSUPP);
             }
-            93 | 94 => return Ok(Action::Exit(((a as i32) & 255) << 8)),
-            96 => {
+            nr::EXIT | nr::EXIT_GROUP => return Ok(Action::Exit(((a as i32) & 255) << 8)),
+            nr::SET_TID_ADDRESS => {
                 task.clear_tid = a;
                 task.pid
             }
-            101 => {
+            nr::NANOSLEEP => {
                 let mut time = [0u8; 16];
                 task.memory.borrow().read(a, &mut time)?;
                 let sec = i64::from_le_bytes(time[..8].try_into().unwrap());
@@ -146,7 +154,7 @@ impl Scheduler<'_> {
                     hal::read_time().saturating_add(u64::try_from(ticks).map_err(|_| EINVAL)?);
                 return Ok(Action::Block(Wait::Until(until)));
             }
-            113 => {
+            nr::CLOCK_GETTIME => {
                 if matches!(a, 0 | 5) {
                     let ns = super::runtime::realtime_ns().ok_or(ENOSYS)?;
                     time_pair(task, b, ns / 1_000_000_000, ns % 1_000_000_000)?;
@@ -161,12 +169,12 @@ impl Scheduler<'_> {
                 self.write_time(task, b, ticks, 1_000_000_000)?;
                 0
             }
-            124 => return Ok(Action::Yield),
-            134 => {
+            nr::SCHED_YIELD => return Ok(Action::Yield),
+            nr::RT_SIGACTION => {
                 signal_action(task, a, b, c, d)?;
                 0
             }
-            135 => {
+            nr::RT_SIGPROCMASK => {
                 if d != 8 {
                     return Err(EINVAL);
                 }
@@ -183,7 +191,7 @@ impl Scheduler<'_> {
                         2 => bits,
                         _ => return Err(EINVAL),
                     };
-                    new &= !((1 << 8) | (1 << 18));
+                    new &= !abi::UNMASKABLE_SIGNALS;
                 }
                 if c != 0 {
                     mem.check(c, 8, true)?;
@@ -192,7 +200,7 @@ impl Scheduler<'_> {
                 task.signal_mask = new;
                 0
             }
-            153 => {
+            nr::TIMES => {
                 let clock = |ticks: u64| {
                     (u128::from(ticks) * 100 / u128::from(self.timer.frequency)) as u64
                 };
@@ -208,11 +216,12 @@ impl Scheduler<'_> {
                 }
                 clock(hal::read_time()) as usize
             }
-            154 => {
+            nr::SETPGID => {
                 self.set_group(task, a, b)?;
                 0
             }
-            155 => {
+            nr::GETPGID => {
+                let a = usize::try_from(a as i32).map_err(|_| ESRCH)?;
                 if a == 0 || a == task.pid {
                     task.group
                 } else {
@@ -223,7 +232,7 @@ impl Scheduler<'_> {
                         .ok_or(ESRCH)?
                 }
             }
-            160 => {
+            nr::UNAME => {
                 let mut data = [0u8; 65 * 6];
                 // release 表示 RISC-V Linux 用户 ABI 目标，version 保留 FocOS 自身版本。
                 for (i, text) in [
@@ -242,7 +251,7 @@ impl Scheduler<'_> {
                 task.memory.borrow().write(a, &data)?;
                 0
             }
-            165 => {
+            nr::GETRUSAGE => {
                 let usage = match a as isize {
                     0 | 1 => &task.usage,
                     -1 => &task.children_usage,
@@ -251,7 +260,7 @@ impl Scheduler<'_> {
                 usage.write(&task.memory.borrow(), b, self.timer.frequency)?;
                 0
             }
-            169 => {
+            nr::GETTIMEOFDAY => {
                 if a != 0 {
                     let ns = super::runtime::realtime_ns().ok_or(ENOSYS)?;
                     time_pair(task, a, ns / 1_000_000_000, (ns % 1_000_000_000) / 1000)?;
@@ -261,27 +270,29 @@ impl Scheduler<'_> {
                 }
                 0
             }
-            172 | 178 => task.pid,
-            173 => task.parent,
-            174..=177 => 0, // 启动进程与子进程使用同一组 root UID/GID。
-            214 => task.memory.borrow_mut().brk(a),
-            215 => {
+            nr::GETPID | nr::GETTID => task.pid,
+            nr::GETPPID => task.parent,
+            nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0, // 启动进程与子进程使用同一组 root UID/GID。
+            nr::BRK => task.memory.borrow_mut().brk(a),
+            nr::MUNMAP => {
                 task.memory.borrow_mut().munmap(a, b)?;
                 0
             }
-            220 => return self.fork(task, args),
-            221 => {
+            nr::CLONE => return self.fork(task, args),
+            nr::EXECVE => {
                 let mem = task.memory.borrow();
                 let path = task.path((-100isize) as usize, &mem.string(a, 4096)?)?;
                 let mut budget = 0;
                 let argv = mem.strings(b, &mut budget)?;
                 let env = mem.strings(c, &mut budget)?;
                 drop(mem);
-                let (memory, context) = load_program(self.fs, &path, argv, &env)?;
-                task.memory = Rc::new(RefCell::new(memory));
-                task.context = context;
+                let program = load_program(task.files.clone(), &path, argv, &env)?;
+                task.memory = Rc::new(RefCell::new(program.memory));
+                task.context = program.context;
+                task.files = program.files;
                 task.clear_tid = 0;
                 task.did_exec = true;
+                task.exit_signal = super::SIGCHLD;
                 task.signal_actions.retain(|_, action| {
                     action.flags = 0;
                     action.mask = 0;
@@ -290,23 +301,27 @@ impl Scheduler<'_> {
                 task.fds.on_exec();
                 return Ok(Action::Exec);
             }
-            222 => {
+            nr::MMAP => {
                 // 当前支持私有匿名映射。文件映射与共享写回交给完整 VFS。
-                if d & 0x23 != 0x22
-                    || d & !(0x22 | 0x20000 | 0x4000) != 0
+                if d & abi::MAP_TYPE != abi::MAP_PRIVATE
+                    || d & abi::MAP_ANONYMOUS == 0
+                    || d & !(abi::MAP_PRIVATE
+                        | abi::MAP_ANONYMOUS
+                        | abi::MAP_STACK
+                        | abi::MAP_NORESERVE)
+                        != 0
                     || f != 0
-                    || e != usize::MAX
                 {
                     return Err(ENOSYS);
                 }
                 task.memory.borrow_mut().anonymous(a, b, c)?
             }
-            226 => {
+            nr::MPROTECT => {
                 task.memory.borrow_mut().protect(a, b, c)?;
                 0
             }
-            260 => return self.wait4(task, args),
-            278 => {
+            nr::WAIT4 => return self.wait4(task, args),
+            nr::GETRANDOM => {
                 if c & !3 != 0 {
                     return Err(EINVAL);
                 }
@@ -314,13 +329,13 @@ impl Scheduler<'_> {
                 let n = b.min(buffer.len());
                 let mem = task.memory.borrow();
                 mem.check(a, n, true)?;
-                if !super::runtime::random(&mut buffer[..n]) {
-                    return Err(EAGAIN);
+                if n != 0 && !super::runtime::random(&mut buffer[..n]) {
+                    return Err(ENOSYS);
                 }
                 mem.write(a, &buffer[..n])?;
                 n
             }
-            291 => {
+            nr::STATX => {
                 // statx 的结果掩码可准确标记启动文件源已提供的字段。
                 if d & 0x8000_0000 != 0 || c & 0x6000 == 0x6000 {
                     return Err(EINVAL);
@@ -343,24 +358,23 @@ impl Scheduler<'_> {
         let name = task.memory.borrow().string(address, 4096)?;
         if name.is_empty() && flags & EMPTY_PATH != 0 {
             return if dirfd as isize == -100 {
-                self.fs.info(&task.cwd)
+                task.files.info(&task.cwd)
             } else {
                 Ok(task.fds.get(dirfd)?.info)
             };
         }
         let path = task.path(dirfd, &name)?;
         if flags & NOFOLLOW != 0 {
-            self.fs.symlink_info(&path)
+            task.files.symlink_info(&path)
         } else {
-            self.fs.info(&path)
+            task.files.info(&path)
         }
     }
 
     fn set_group(&mut self, task: &mut Task, pid: usize, pgid: usize) -> Result<()> {
+        let pid = usize::try_from(pid as i32).map_err(|_| ESRCH)?;
+        let pgid = usize::try_from(pgid as i32).map_err(|_| EINVAL)?;
         let pid = if pid == 0 { task.pid } else { pid };
-        if (pgid as i32) < 0 {
-            return Err(EINVAL);
-        }
         let group = if pgid == 0 { pid } else { pgid };
         let exists = group == pid
             || group == task.group
@@ -432,8 +446,8 @@ fn io(
         return Pending::Write(op).start(task, frequency);
     }
     let mem = task.memory.borrow();
-    let mut buf = [0u8; PIPE_BUF];
-    let cap = file.pipe_read_len().unwrap_or(buf.len());
+    let cap = file.pipe_read_len().unwrap_or(PIPE_BUF).min(len);
+    let mut buf = io_buffer(cap)?;
     let mut filled = 0;
     for &(addr, size) in vectors.iter() {
         let n = size.min(cap - filled);
@@ -482,7 +496,17 @@ pub(super) struct PipeWrite {
     written: usize,
 }
 
+fn io_buffer(len: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
 impl PipeWrite {
+    pub(super) fn written(&self) -> usize {
+        self.written
+    }
     pub(super) fn advance(&mut self, task: &mut Task) -> Result<Option<usize>> {
         if self.total == 0 {
             return Ok(Some(0));
@@ -504,7 +528,10 @@ impl PipeWrite {
             };
         }
         let limit = space.min(self.total - self.written);
-        let mut buf = [0; PIPE_BUF];
+        let mut buf = match io_buffer(limit) {
+            Ok(buf) => buf,
+            Err(e) => return self.partial_or_error(e),
+        };
         let mut n = 0;
         let mem = task.memory.borrow();
         // 按页取数：后续页故障时，大写入可报告已提交前缀，小写入仍整体提交。
@@ -592,7 +619,7 @@ fn signal_action(
     let update = if new == 0 {
         None
     } else {
-        if signal == 9 || signal == 19 {
+        if matches!(signal, abi::SIGKILL | abi::SIGSTOP) {
             return Err(EINVAL);
         }
         let mut data = [0; 24];
@@ -603,10 +630,10 @@ fn signal_action(
             return Err(ENOSYS);
         }
         // RV64 通用 SA_* 位。没有用户回调时，回调专用标志只参与查询。
-        if action.flags & !0xd800_0007 != 0 {
+        if action.flags & !abi::SUPPORTED_SA_FLAGS != 0 {
             return Err(EOPNOTSUPP);
         }
-        action.mask &= !((1 << 8) | (1 << 18)); // SIGKILL / SIGSTOP
+        action.mask &= !abi::UNMASKABLE_SIGNALS; // SIGKILL / SIGSTOP
         Some(action)
     };
     if old != 0 {

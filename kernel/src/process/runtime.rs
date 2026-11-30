@@ -24,6 +24,17 @@ pub fn random(dst: &mut [u8]) -> bool {
     }
 }
 
+/// 无 DTB 种子时仍提供 libc 要求的 16 字节 AT_RANDOM。时钟只作启动兜底，
+/// 不初始化熵池，应用请求 getrandom 时仍会收到永久不可用的错误。
+pub fn startup_bytes() -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    if !random(&mut bytes) {
+        let mut rng = ChaCha20Rng::seed_from_u64(crate::hal::read_time());
+        rng.fill_bytes(&mut bytes);
+    }
+    bytes
+}
+
 pub fn realtime_ns() -> Option<u64> {
     let &(epoch, start, freq) = WALL_CLOCK.get()?;
     let elapsed = u128::from(crate::hal::read_time().saturating_sub(start)) * 1_000_000_000

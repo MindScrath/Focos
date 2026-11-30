@@ -1,4 +1,5 @@
 //! 单 hart 用户进程：就绪队列、阻塞唤醒、退出回收及 Linux 系统调用。
+mod abi;
 mod error;
 mod fd;
 mod files;
@@ -68,7 +69,6 @@ impl Usage {
 
 const SIGPIPE: i32 = 13;
 const SIGCHLD: usize = 17;
-const SA_NOCLDWAIT: usize = 2;
 const PIPE_SIGNAL_BIT: u64 = 1 << (SIGPIPE - 1);
 
 struct Task {
@@ -76,6 +76,8 @@ struct Task {
     parent: usize,
     group: usize,
     did_exec: bool,
+    exit_signal: usize,
+    files: Rc<dyn ProgramFiles>,
     context: UserContext,
     memory: Rc<RefCell<Memory>>,
     fds: Fds,
@@ -98,7 +100,7 @@ impl Task {
 
     fn auto_reap_children(&self) -> bool {
         let action = self.signal_action(SIGCHLD);
-        action.handler == 1 || action.flags & SA_NOCLDWAIT != 0
+        action.handler == 1 || action.flags & abi::SA_NOCLDWAIT != 0
     }
 
     fn path(&self, dirfd: usize, path: &str) -> Result<String> {
@@ -125,9 +127,20 @@ impl Task {
 enum Wait {
     Read(usize),
     Pending(Pending),
-    Child(isize),
+    Child(ChildWait),
     Vfork(usize),
     Until(u64),
+}
+
+impl Wait {
+    fn external_wakeup(&self, fds: &Fds) -> bool {
+        match self {
+            Self::Until(_) => true,
+            Self::Read(fd) => fds.get(*fd).is_ok_and(|f| f.is_console_input()),
+            Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
+            _ => false,
+        }
+    }
 }
 
 enum Pending {
@@ -136,6 +149,12 @@ enum Pending {
 }
 
 impl Pending {
+    fn written(&self) -> usize {
+        match self {
+            Self::Write(write) => write.written(),
+            Self::Poll(_) => 0,
+        }
+    }
     fn advance(&mut self, task: &mut Task, frequency: u64) -> Result<Option<usize>> {
         match self {
             Self::Write(write) => write.advance(task),
@@ -164,12 +183,12 @@ struct Zombie {
     parent: usize,
     group: usize,
     did_exec: bool,
+    exit_signal: usize,
     status: i32,
     total_usage: Usage,
 }
 
-struct Scheduler<'a> {
-    fs: &'a dyn ProgramFiles,
+struct Scheduler {
     timer: Timer,
     ready: VecDeque<Task>,
     blocked: Vec<(Task, Wait)>,
@@ -179,50 +198,69 @@ struct Scheduler<'a> {
     trace: bool,
 }
 
-fn matches_child(pid: usize, pgid: usize, selector: isize, parent_group: usize) -> bool {
-    match selector {
-        -1 => true,
-        0 => pgid == parent_group,
-        n if n > 0 => pid == n as usize,
-        n => pgid == n.unsigned_abs(),
+#[derive(Clone, Copy)]
+struct ChildWait {
+    selector: isize,
+    options: u32,
+}
+
+impl ChildWait {
+    fn matches(self, pid: usize, pgid: usize, exit_signal: usize, parent_group: usize) -> bool {
+        if self.options & abi::WALL == 0
+            && (self.options & abi::WCLONE != 0) != (exit_signal != SIGCHLD)
+        {
+            return false;
+        }
+        match self.selector {
+            -1 => true,
+            0 => pgid == parent_group,
+            n if n > 0 => pid == n as usize,
+            n => pgid == n.unsigned_abs(),
+        }
     }
 }
 
-impl Scheduler<'_> {
+impl Scheduler {
     fn live(&self) -> impl Iterator<Item = &Task> {
         self.ready.iter().chain(self.blocked.iter().map(|(t, _)| t))
     }
 
-    fn wake(&mut self, running: Option<&Task>) {
+    fn wake(&mut self, running: Option<&Task>) -> bool {
         let mut i = 0;
+        let mut wrote = false;
         while i < self.blocked.len() {
             let (task, wait) = &mut self.blocked[i];
             let ready = match wait {
                 Wait::Read(fd) => task.fds.get(*fd).is_ok_and(|f| f.read_ready()),
                 Wait::Until(until) => hal::read_time() >= *until,
-                Wait::Pending(op) => match op.advance(task, self.timer.frequency) {
-                    Ok(None) => false,
-                    Ok(Some(n)) => {
-                        task.finish(n as isize);
-                        true
+                Wait::Pending(op) => {
+                    let before = op.written();
+                    let result = op.advance(task, self.timer.frequency);
+                    wrote |= op.written() != before;
+                    match result {
+                        Ok(None) => false,
+                        Ok(Some(n)) => {
+                            task.finish(n as isize);
+                            true
+                        }
+                        Err(e) => {
+                            task.finish(-e);
+                            true
+                        }
                     }
-                    Err(e) => {
-                        task.finish(-e);
-                        true
-                    }
-                },
+                }
                 Wait::Child(wanted) => {
                     let (parent_pid, parent_group, wanted) = (task.pid, task.group, *wanted);
-                    let matches = |parent, pid, group| {
-                        parent == parent_pid && matches_child(pid, group, wanted, parent_group)
+                    let matches = |parent, pid, group, signal| {
+                        parent == parent_pid && wanted.matches(pid, group, signal, parent_group)
                     };
                     self.zombies
                         .iter()
-                        .any(|z| matches(z.parent, z.pid, z.group))
+                        .any(|z| matches(z.parent, z.pid, z.group, z.exit_signal))
                         || !self
                             .live()
                             .chain(running)
-                            .any(|t| matches(t.parent, t.pid, t.group))
+                            .any(|t| matches(t.parent, t.pid, t.group, t.exit_signal))
                 }
                 Wait::Vfork(_) => false,
             };
@@ -233,6 +271,7 @@ impl Scheduler<'_> {
                 i += 1;
             }
         }
+        wrote
     }
 
     fn release_vfork(&mut self, child: usize) {
@@ -248,15 +287,18 @@ impl Scheduler<'_> {
     fn fork(&mut self, task: &Task, args: [usize; 6]) -> Result<Action> {
         self.ready.try_reserve(1).map_err(|_| EAGAIN)?;
         let [flags, sp, parent_tid, tls, child_tid, _] = args;
-        const VFORK_VM: usize = 0x4100;
+        const VFORK_VM: usize = abi::CLONE_VFORK | abi::CLONE_VM;
         const SETTLS: usize = 0x0008_0000;
         const PARENT_SETTID: usize = 0x0010_0000;
         const CHILD_CLEARTID: usize = 0x0020_0000;
         const CHILD_SETTID: usize = 0x0100_0000;
         let vf = flags & VFORK_VM == VFORK_VM;
-        if flags & !(0xff | VFORK_VM | SETTLS | PARENT_SETTID | CHILD_CLEARTID | CHILD_SETTID) != 0
+        let exit_signal = flags & abi::CSIGNAL;
+        if flags
+            & !(abi::CSIGNAL | VFORK_VM | SETTLS | PARENT_SETTID | CHILD_CLEARTID | CHILD_SETTID)
+            != 0
             || (flags & VFORK_VM != 0 && !vf)
-            || flags & 0xff != 17
+            || !matches!(exit_signal, 0 | SIGCHLD)
         {
             return Err(EINVAL);
         }
@@ -300,6 +342,8 @@ impl Scheduler<'_> {
             parent: task.pid,
             group: task.group,
             did_exec: false,
+            exit_signal,
+            files: task.files.clone(),
             context,
             memory,
             fds: task.fds.clone(),
@@ -324,15 +368,20 @@ impl Scheduler<'_> {
 
     fn wait4(&mut self, task: &mut Task, args: [usize; 6]) -> Result<Action> {
         let [wanted, address, flags, usage, _, _] = args;
-        if flags & !(1 | 2 | 8) != 0 {
+        let flags = flags as u32;
+        if flags & !(abi::WNOHANG | abi::WUNTRACED | abi::WCONTINUED | abi::WCLONE | abi::WALL) != 0
+        {
             return Err(EINVAL);
         }
-        let wanted = wanted as i32 as isize;
-        let matches = |pid, group| matches_child(pid, group, wanted, task.group);
+        let wanted = ChildWait {
+            selector: wanted as i32 as isize,
+            options: flags,
+        };
+        let matches = |pid, group, signal| wanted.matches(pid, group, signal, task.group);
         if let Some(i) = self
             .zombies
             .iter()
-            .position(|z| z.parent == task.pid && matches(z.pid, z.group))
+            .position(|z| z.parent == task.pid && matches(z.pid, z.group, z.exit_signal))
         {
             let z = &self.zombies[i];
             let m = task.memory.borrow();
@@ -351,11 +400,11 @@ impl Scheduler<'_> {
         }
         if !self
             .live()
-            .any(|t| t.parent == task.pid && matches(t.pid, t.group))
+            .any(|t| t.parent == task.pid && matches(t.pid, t.group, t.exit_signal))
         {
             return Err(ECHILD);
         }
-        if flags & 1 != 0 {
+        if flags & abi::WNOHANG != 0 {
             Ok(Action::Return(0))
         } else {
             Ok(Action::Block(Wait::Child(wanted)))
@@ -377,19 +426,22 @@ impl Scheduler<'_> {
         {
             if child.parent == task.pid {
                 child.parent = 1;
+                child.exit_signal = SIGCHLD;
             }
         }
         let init_auto_reaps = self.live().any(|t| t.pid == 1 && t.auto_reap_children());
         self.zombies.retain_mut(|z| {
             if z.parent == task.pid {
                 z.parent = 1;
+                z.exit_signal = SIGCHLD;
                 return !init_auto_reaps;
             }
             true
         });
-        if self
-            .live()
-            .any(|t| t.pid == task.parent && t.auto_reap_children())
+        if task.exit_signal == SIGCHLD
+            && self
+                .live()
+                .any(|t| t.pid == task.parent && t.auto_reap_children())
         {
             return;
         }
@@ -400,6 +452,7 @@ impl Scheduler<'_> {
             parent: task.parent,
             group: task.group,
             did_exec: task.did_exec,
+            exit_signal: task.exit_signal,
             status,
             total_usage,
         });
@@ -408,8 +461,23 @@ impl Scheduler<'_> {
 
     fn run(&mut self) -> Result<i32> {
         loop {
-            self.wake(None);
+            let wrote = self.wake(None);
             let Some(mut task) = self.ready.pop_front() else {
+                // 晚扫描的写者可能刚填入数据，先让所有读者重新检查一次。
+                if wrote {
+                    continue;
+                }
+                if !self
+                    .blocked
+                    .iter()
+                    .any(|(task, w)| w.external_wakeup(&task.fds))
+                {
+                    hal::console_write_fmt(format_args!(
+                        "FocOS deadlock: {} blocked tasks, no wake source\n",
+                        self.blocked.len()
+                    ));
+                    return Err(EDEADLK);
+                }
                 let alarm = self
                     .blocked
                     .iter()
@@ -486,12 +554,12 @@ impl Scheduler<'_> {
                         break;
                     }
                     UserEvent::Syscall { number, args } => {
-                        let sectors = self.fs.sectors_read();
+                        let sectors = task.files.sectors_read();
                         let result = self.syscall(&mut task, number, args);
                         task.usage.input_blocks = task
                             .usage
                             .input_blocks
-                            .saturating_add(self.fs.sectors_read().saturating_sub(sectors));
+                            .saturating_add(task.files.sectors_read().saturating_sub(sectors));
                         task.usage.system = task
                             .usage
                             .system
@@ -546,21 +614,35 @@ impl Scheduler<'_> {
     }
 }
 
+struct Program {
+    memory: Memory,
+    context: UserContext,
+    files: Rc<dyn ProgramFiles>,
+}
+
 fn load_program(
-    fs: &dyn ProgramFiles,
+    mut fs: Rc<dyn ProgramFiles>,
     path: &str,
     mut argv: Vec<Vec<u8>>,
     env: &[Vec<u8>],
-) -> Result<(Memory, UserContext)> {
+) -> Result<Program> {
     let mut name = path.to_string();
     for _ in 0..4 {
-        let bytes = fs.executable(&name)?;
+        let canonical = fs.canonical(&name)?;
+        fs = fs.for_program(&canonical);
+        let bytes = fs.executable(&canonical)?;
         if !bytes.starts_with(b"#!") {
-            return Memory::load(fs, &name, &bytes, &argv, env);
+            let (memory, context) = Memory::load(fs.as_ref(), &name, &bytes, &argv, env)?;
+            return Ok(Program {
+                memory,
+                context,
+                files: fs,
+            });
         }
         let end = bytes[..bytes.len().min(256)]
             .iter()
             .position(|b| *b == b'\n')
+            .or_else(|| (bytes.len() <= 256).then_some(bytes.len()))
             .ok_or(ENOEXEC)?;
         let line = bytes[2..end].trim_ascii();
         let split = line
@@ -589,7 +671,7 @@ fn load_program(
 /// # Safety
 /// 仅限单 hart，调用前必须安装异常向量、初始化内核页表、关闭本核中断并独占时钟。
 pub unsafe fn run(
-    fs: &dyn ProgramFiles,
+    fs: Rc<dyn ProgramFiles>,
     program: &str,
     argv: Vec<String>,
     cwd: &str,
@@ -602,14 +684,17 @@ pub unsafe fn run(
         format!("PWD={cwd}").into_bytes(),
         b"HOME=/".to_vec(),
     ];
-    let (memory, context) = load_program(
+    let Program {
+        memory,
+        context,
+        files,
+    } = load_program(
         fs,
         program,
         argv.into_iter().map(String::into_bytes).collect(),
         &env,
     )?;
     let mut sched = Scheduler {
-        fs,
         timer: Timer::start(frequency),
         ready: VecDeque::new(),
         blocked: Vec::new(),
@@ -623,6 +708,8 @@ pub unsafe fn run(
         parent: 0,
         group: 1,
         did_exec: true,
+        exit_signal: SIGCHLD,
+        files,
         context,
         memory: Rc::new(RefCell::new(memory)),
         fds: Fds::stdio(),

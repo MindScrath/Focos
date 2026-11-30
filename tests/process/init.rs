@@ -362,7 +362,8 @@ fn check_poll() {
 }
 
 fn check_byte_exec() {
-    for path in [c"/init", c"/byte-script"] {
+    assert_eq!(call(221, c"/long-shebang".as_ptr() as usize, 0, 0), -8);
+    for path in [c"/init", c"/byte-script", c"/no-newline"] {
         let child = fork();
         if child == 0 {
             let args = [
@@ -388,6 +389,61 @@ fn check_byte_exec() {
         assert_eq!(wait(child), 38 << 8);
     }
 }
+
+fn exec_check(path: &core::ffi::CStr, arg: &core::ffi::CStr, expected: i32) {
+    let child = fork();
+    if child == 0 {
+        let name = path.as_ptr() as usize;
+        let argv = [name, arg.as_ptr() as usize, 0];
+        call(221, name, argv.as_ptr() as usize, 0);
+        exit(115);
+    }
+    assert_eq!(wait(child), expected << 8);
+}
+
+fn check_review_abi() {
+    for fd in [0, u32::MAX as usize, usize::MAX] {
+        let page = syscall(222, [0, 4096, 3, 0x22, fd, 0]);
+        assert!(page > 0);
+        assert_eq!(call(215, page as usize, 4096, 0), 0);
+    }
+    let high = 1usize << 40;
+    let pid = call(172, 0, 0, 0) as usize;
+    assert_eq!(call(154, high | pid, high | pid, 0), 0);
+    assert_eq!(call(155, high | pid, 0, 0), pid as isize);
+    assert_eq!(call(154, pid, u32::MAX as usize, 0), -22);
+    let dirfd = (-100isize) as usize;
+    assert_eq!(call(34, dirfd, c"/new".as_ptr() as usize, 0o755), -30);
+    assert_eq!(call(34, dirfd, c"/letters".as_ptr() as usize, 0o755), -17);
+    assert_eq!(
+        call(34, dirfd, c"/missing/new".as_ptr() as usize, 0o755),
+        -2
+    );
+}
+
+fn check_clone_wait() {
+    for options in [0x8000_0000, 0x4000_0000] {
+        if options == 0x4000_0000 {
+            // 无退出信号的子进程不受父进程忽略 SIGCHLD 的自动回收规则影响。
+            let ignore = [1usize, 0, 0];
+            assert_eq!(syscall(134, [17, ignore.as_ptr() as usize, 0, 8, 0, 0]), 0);
+        }
+        let child = call(220, 0, 0, 0);
+        if child == 0 {
+            exit(42);
+        }
+        assert!(child > 0);
+        assert_eq!(call(260, child as usize, 0, 0), -10);
+        let mut status = 0i32;
+        assert_eq!(
+            call(260, child as usize, (&raw mut status) as usize, options),
+            child
+        );
+        assert_eq!(status, 42 << 8);
+    }
+}
+
+static mut LAYOUT_DATA: u8 = 1;
 
 fn probe(label: &[u8], test: fn()) -> bool {
     let child = fork();
@@ -457,16 +513,82 @@ extern "C" fn start(stack: *const usize) -> ! {
     // argc 和 argv 来自内核建立的、16 字节对齐的初始用户栈。
     assert!((stack as usize).is_multiple_of(16));
     let argc = unsafe { *stack };
+    let string = |i: usize| unsafe {
+        core::ffi::CStr::from_ptr(*stack.add(i) as *const core::ffi::c_char).to_bytes()
+    };
+    if argc == 2 {
+        match string(2) {
+            b"layout" => {
+                let data = &raw mut LAYOUT_DATA;
+                unsafe {
+                    data.write_volatile(42);
+                    assert_eq!(data.read_volatile(), 42);
+                }
+                exit(39);
+            }
+            b"suite" => {
+                let fd = call(
+                    56,
+                    (-100isize) as usize,
+                    c"/lib/suite-id".as_ptr() as usize,
+                    0,
+                );
+                assert!(fd >= 0);
+                let mut id = [0];
+                assert_eq!(read(fd as usize, &mut id), 1);
+                if string(1) == b"/musl/app" {
+                    assert_eq!(id, *b"M");
+                    exec_check(c"/glibc/app", c"suite", 40);
+                    let again = call(
+                        56,
+                        (-100isize) as usize,
+                        c"/lib/suite-id".as_ptr() as usize,
+                        0,
+                    );
+                    assert_eq!(read(again as usize, &mut id), 1);
+                    assert_eq!(id, *b"M");
+                } else {
+                    assert_eq!(id, *b"G");
+                }
+                exit(40);
+            }
+            b"deadlock" => {
+                let mut fds = [0i32; 2];
+                assert_eq!(call(59, fds.as_mut_ptr() as usize, 0, 0), 0);
+                write(1, b"user: waiting on own empty pipe\n");
+                read(fds[0] as usize, &mut [0]);
+                exit(116);
+            }
+            b"seedless" => {
+                let mut p = unsafe { stack.add(argc + 2) };
+                unsafe {
+                    while *p != 0 {
+                        p = p.add(1);
+                    }
+                    p = p.add(1);
+                    while *p != 0 && *p != 25 {
+                        p = p.add(2);
+                    }
+                    assert_eq!(*p, 25);
+                    let bytes = core::slice::from_raw_parts(*p.add(1) as *const u8, 16);
+                    assert!(bytes.iter().any(|&b| b != 0));
+                }
+                let mut bytes = [0xa5; 8];
+                assert_eq!(call(278, bytes.as_mut_ptr() as usize, 8, 0), -38);
+                assert_eq!(bytes, [0xa5; 8]);
+                write(1, b"user: seedless auxv and getrandom PASS\n");
+                exit(0);
+            }
+            _ => {}
+        }
+    }
     if argc == 3 || argc == 4 {
-        let string = |i: usize| unsafe {
-            core::ffi::CStr::from_ptr(*stack.add(i) as *const core::ffi::c_char).to_bytes()
-        };
         assert_eq!(string(argc - 1), b"arg\xff");
         assert!(string(argc).is_empty());
         assert_eq!(unsafe { *stack.add(argc + 1) }, 0);
         assert_eq!(string(argc + 2), b"X=\x80\xff");
         if argc == 4 {
-            assert_eq!(string(2), b"/byte-script");
+            assert!(matches!(string(2), b"/byte-script" | b"/no-newline"));
         }
         exit(38);
     }
@@ -478,6 +600,18 @@ extern "C" fn start(stack: *const usize) -> ! {
     }
     assert_eq!(call(9999, 0, 0, 0), -38);
     let checks = [
+        probe(b"user: mmap pid and mkdir ABI", check_review_abi),
+        probe(b"user: clone exit signal", check_clone_wait),
+        probe(b"user: stripped ELF", || {
+            exec_check(c"/stripped", c"layout", 39)
+        }),
+        probe(b"user: shared ELF page and loader placement", || {
+            exec_check(c"/overlap", c"layout", 39);
+            exec_check(c"/high-app", c"layout", 39)
+        }),
+        probe(b"user: cross-suite exec", || {
+            exec_check(c"/musl/app", c"suite", 40)
+        }),
         probe(b"user: large write", || large_pipe_write(false)),
         probe(b"user: large writev", || large_pipe_write(true)),
         probe(b"user: pipe edges", check_pipe_edges),

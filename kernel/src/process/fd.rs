@@ -48,6 +48,9 @@ impl Drop for OpenFile {
 }
 
 impl OpenFile {
+    pub fn is_console_input(&self) -> bool {
+        matches!(self.kind, Kind::Input(_))
+    }
     pub fn pipe_space(&self) -> Option<Result<usize>> {
         let Kind::WritePipe(pipe) = &self.kind else {
             return None;
