@@ -3,6 +3,7 @@ mod error;
 mod fd;
 mod files;
 mod memory;
+mod poll;
 pub mod runtime;
 mod syscall;
 
@@ -122,10 +123,32 @@ impl Task {
 }
 
 enum Wait {
-    Io { fd: usize, write: bool, len: usize },
+    Read(usize),
+    Pending(Pending),
     Child(isize),
     Vfork(usize),
     Until(u64),
+}
+
+enum Pending {
+    Write(syscall::PipeWrite),
+    Poll(poll::WaitSet),
+}
+
+impl Pending {
+    fn advance(&mut self, task: &mut Task, frequency: u64) -> Result<Option<usize>> {
+        match self {
+            Self::Write(write) => write.advance(task),
+            Self::Poll(poll) => poll.advance(task, frequency),
+        }
+    }
+
+    fn start(mut self, task: &mut Task, frequency: u64) -> Result<Action> {
+        Ok(match self.advance(task, frequency)? {
+            Some(n) => Action::Return(n),
+            None => Action::Block(Wait::Pending(self)),
+        })
+    }
 }
 
 enum Action {
@@ -173,13 +196,25 @@ impl Scheduler<'_> {
     fn wake(&mut self, running: Option<&Task>) {
         let mut i = 0;
         while i < self.blocked.len() {
-            let (task, wait) = &self.blocked[i];
-            let ready = match *wait {
-                Wait::Io { fd, write, len } => task.fds.get(fd).is_ok_and(|f| f.ready(write, len)),
-                Wait::Until(until) => hal::read_time() >= until,
+            let (task, wait) = &mut self.blocked[i];
+            let ready = match wait {
+                Wait::Read(fd) => task.fds.get(*fd).is_ok_and(|f| f.read_ready()),
+                Wait::Until(until) => hal::read_time() >= *until,
+                Wait::Pending(op) => match op.advance(task, self.timer.frequency) {
+                    Ok(None) => false,
+                    Ok(Some(n)) => {
+                        task.finish(n as isize);
+                        true
+                    }
+                    Err(e) => {
+                        task.finish(-e);
+                        true
+                    }
+                },
                 Wait::Child(wanted) => {
+                    let (parent_pid, parent_group, wanted) = (task.pid, task.group, *wanted);
                     let matches = |parent, pid, group| {
-                        parent == task.pid && matches_child(pid, group, wanted, task.group)
+                        parent == parent_pid && matches_child(pid, group, wanted, parent_group)
                     };
                     self.zombies
                         .iter()
@@ -378,12 +413,10 @@ impl Scheduler<'_> {
                 let alarm = self
                     .blocked
                     .iter()
-                    .filter_map(|(_, w)| {
-                        if let Wait::Until(d) = w {
-                            Some(*d)
-                        } else {
-                            None
-                        }
+                    .filter_map(|(_, w)| match w {
+                        Wait::Until(d) => Some(*d),
+                        Wait::Pending(Pending::Poll(p)) => p.deadline(),
+                        _ => None,
                     })
                     .min();
                 // 控制台使用非阻塞 SBI 读取，在下一个时钟 tick 重新检查输入。
@@ -477,11 +510,6 @@ impl Scheduler<'_> {
                             }
                         }
                         match result {
-                            Err(EPIPE) => {
-                                task.pipe_signal_pending =
-                                    task.signal_action(SIGPIPE as usize).handler != 1;
-                                task.finish(-EPIPE);
-                            }
                             Err(e) => task.finish(-e),
                             Ok(Action::Return(value)) => task.finish(value as isize),
                             Ok(Action::Exec) => {
@@ -521,8 +549,8 @@ impl Scheduler<'_> {
 fn load_program(
     fs: &dyn ProgramFiles,
     path: &str,
-    mut argv: Vec<String>,
-    env: &[String],
+    mut argv: Vec<Vec<u8>>,
+    env: &[Vec<u8>],
 ) -> Result<(Memory, UserContext)> {
     let mut name = path.to_string();
     for _ in 0..4 {
@@ -534,18 +562,21 @@ fn load_program(
             .iter()
             .position(|b| *b == b'\n')
             .ok_or(ENOEXEC)?;
-        let line = core::str::from_utf8(&bytes[2..end])
-            .map_err(|_| ENOEXEC)?
-            .trim();
-        let (interp, option) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let line = bytes[2..end].trim_ascii();
+        let split = line
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(line.len());
+        let interp = core::str::from_utf8(&line[..split]).map_err(|_| ENOEXEC)?;
+        let option = line[split..].trim_ascii();
         if !interp.starts_with('/') {
             return Err(ENOEXEC);
         }
-        let mut args = vec![interp.to_string()];
-        if !option.trim().is_empty() {
-            args.push(option.trim().to_string());
+        let mut args = vec![interp.as_bytes().to_vec()];
+        if !option.is_empty() {
+            args.push(option.to_vec());
         }
-        args.push(name);
+        args.push(name.into_bytes());
         args.extend(argv.into_iter().skip(1));
         name = interp.to_string();
         argv = args;
@@ -567,11 +598,16 @@ pub unsafe fn run(
 ) -> Result<i32> {
     let before = mm::available_frames();
     let env = vec![
-        format!("PATH={cwd}:/bin:/usr/bin"),
-        format!("PWD={cwd}"),
-        "HOME=/".to_string(),
+        format!("PATH={cwd}:/bin:/usr/bin").into_bytes(),
+        format!("PWD={cwd}").into_bytes(),
+        b"HOME=/".to_vec(),
     ];
-    let (memory, context) = load_program(fs, program, argv, &env)?;
+    let (memory, context) = load_program(
+        fs,
+        program,
+        argv.into_iter().map(String::into_bytes).collect(),
+        &env,
+    )?;
     let mut sched = Scheduler {
         fs,
         timer: Timer::start(frequency),

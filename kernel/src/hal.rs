@@ -2,7 +2,7 @@
 
 #[cfg(target_arch = "riscv64")]
 pub use crate::arch::{
-    activate_satp, flush_tlb, flush_tlb_addr, local_irqs_enabled, read_time,
+    activate_satp, device_read_barrier, flush_tlb, flush_tlb_addr, local_irqs_enabled, read_time,
     sync_instruction_cache, with_local_irqs_disabled,
 };
 

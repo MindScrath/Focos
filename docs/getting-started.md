@@ -43,7 +43,7 @@ make check
 
 已有固定版本的 `sdcard-rv.img` 时，可在 `make build` 后运行 `python3 scripts/process_smoke.py --image /path/to/sdcard-rv.img`。脚本核对镜像 SHA-256，以只读方式挂载。它分别让 musl/glibc 的 BusyBox 执行并核对真实 shell 管道，再显式用 `sh ./run-all.sh` 读取镜像中的 basic 脚本。后者只记录逐项输出，完整串口见 `target/evidence/basic-process-{musl,glibc}.log`。未指定启动程序时，内核优先运行 `/init`；比赛盘上运行两个原版 `basic_testcode.sh`。
 
-要取得逐项成绩，在同一命令后加 `--judge-dir /path/to/autotest-for-oskernel/kernel/judge`。脚本核对判分器 SHA-256，将两套完整 JSON 写入 `target/evidence/basic-{musl,glibc}-judge.json`，同时显示完整通过的用例数与通过的断言数。[固定版官方判分器](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge)
+要取得 basic、BusyBox、Lua 的逐项成绩，在同一命令后加 `--groups basic busybox lua --judge-dir /path/to/autotest-for-oskernel/kernel/judge`。BusyBox 和 Lua 运行原盘的 `*_testcode.sh`。脚本核对判分器 SHA-256，将六份 JSON 写入 `target/evidence/<组名>-<libc>-judge.json`，同时显示完整通过的用例数和断言数。单独的 shell 管道回归还会核对 `while read` 是否依次输出 `one`、`two`。[固定版官方判分器](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge)
 
 `pre-20250615` 比赛盘内，两份 `basic/run-all.sh` 的权限都是 `0644`。原版外层脚本执行 `./run-all.sh` 会收到 `Permission denied`，随后仍打印组结束标记。核对成绩时要看组内逐项输出。可用 `debugfs -R 'stat /musl/basic/run-all.sh' sdcard-rv.img` 查看原盘权限。
 

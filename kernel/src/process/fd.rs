@@ -13,7 +13,7 @@ use core::cell::{Cell, RefCell};
 
 pub const CLOEXEC: usize = 0x80000;
 pub const NONBLOCK: usize = 0x800;
-const FD_LIMIT: usize = 1024;
+pub(super) const FD_LIMIT: usize = 1024;
 pub const PIPE_BUF: usize = 4096;
 
 struct Pipe {
@@ -48,6 +48,38 @@ impl Drop for OpenFile {
 }
 
 impl OpenFile {
+    pub fn pipe_space(&self) -> Option<Result<usize>> {
+        let Kind::WritePipe(pipe) = &self.kind else {
+            return None;
+        };
+        let p = pipe.borrow();
+        Some(if p.reader {
+            Ok(PIPE_BUF - p.bytes.len())
+        } else {
+            Err(EPIPE)
+        })
+    }
+
+    pub fn poll_events(&self, requested: i16) -> i16 {
+        use super::poll::{ERR, HUP, IN, OUT, RDNORM, WRNORM};
+        let (read, write) = (IN | RDNORM, OUT | WRNORM);
+        let available = match &self.kind {
+            Kind::Input(_) if requested & read != 0 && self.read_ready() => read,
+            Kind::Input(_) => 0,
+            Kind::Console => write,
+            Kind::Regular(_) | Kind::Directory(_) => read | write,
+            Kind::ReadPipe(pipe) => {
+                let p = pipe.borrow();
+                (if p.bytes.is_empty() { 0 } else { read }) | (if p.writer { 0 } else { HUP })
+            }
+            Kind::WritePipe(pipe) => {
+                let p = pipe.borrow();
+                (if p.bytes.len() < PIPE_BUF { write } else { 0 })
+                    | (if p.reader { 0 } else { ERR })
+            }
+        };
+        available & (requested | HUP | ERR)
+    }
     fn new(kind: Kind, mode: u32, flags: usize) -> Rc<Self> {
         Rc::new(Self {
             kind,
@@ -71,21 +103,23 @@ impl OpenFile {
         self.flags
             .set((self.flags.get() & !NONBLOCK) | (flags & NONBLOCK));
     }
-    pub fn ready(&self, writing: bool, len: usize) -> bool {
-        match (&self.kind, writing) {
-            (Kind::Input(next), false) => {
+    pub fn pipe_read_len(&self) -> Option<usize> {
+        let Kind::ReadPipe(pipe) = &self.kind else {
+            return None;
+        };
+        Some(pipe.borrow().bytes.len())
+    }
+    pub fn read_ready(&self) -> bool {
+        match &self.kind {
+            Kind::Input(next) => {
                 if next.get().is_none() {
                     next.set(crate::hal::console_try_read());
                 }
                 next.get().is_some()
             }
-            (Kind::ReadPipe(p), false) => {
+            Kind::ReadPipe(p) => {
                 let p = p.borrow();
                 !p.bytes.is_empty() || !p.writer
-            }
-            (Kind::WritePipe(p), true) => {
-                let p = p.borrow();
-                !p.reader || PIPE_BUF - p.bytes.len() >= if len <= PIPE_BUF { len } else { 1 }
             }
             _ => true,
         }
@@ -238,8 +272,10 @@ impl Fds {
         if flags & !(CLOEXEC | NONBLOCK) != 0 {
             return Err(EINVAL);
         }
+        let mut bytes = VecDeque::new();
+        bytes.try_reserve_exact(PIPE_BUF).map_err(|_| ENOMEM)?;
         let shared = Rc::new(RefCell::new(Pipe {
-            bytes: VecDeque::new(),
+            bytes,
             reader: true,
             writer: true,
         }));

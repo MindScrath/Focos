@@ -6,13 +6,12 @@ pub mod virtio_blk;
 /// Goldfish RTC 先读低字以锁存高字，返回 Unix 时间（纳秒）。
 ///
 /// # Safety
-/// base 必须是板级 DTB 验证过的 RTC 寄存器地址，起始 8 字节可读且对齐。
-#[cfg(target_arch = "riscv64")]
-pub unsafe fn goldfish_time_ns(base: usize) -> u64 {
+/// base 的起始 8 字节须为对齐的 RTC 寄存器，read_barrier 须按当前平台的 MMIO 语义排序两次读。
+pub unsafe fn goldfish_time_ns(base: usize, read_barrier: impl FnOnce()) -> u64 {
     let reg = base as *const u32;
     unsafe {
         let low = reg.read_volatile();
-        core::arch::asm!("fence i,i", options(nostack));
+        read_barrier();
         (u64::from(reg.add(1).read_volatile()) << 32) | u64::from(low)
     }
 }

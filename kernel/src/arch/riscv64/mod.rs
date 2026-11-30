@@ -55,6 +55,12 @@ pub fn sync_instruction_cache() {
     unsafe { asm!("fence.i", options(nostack)) };
 }
 
+/// 先前的设备输入须先于随后的设备输入，由 RISC-V I/O 域保证顺序。
+#[inline]
+pub fn device_read_barrier() {
+    unsafe { asm!("fence i, i", options(nostack)) };
+}
+
 /// 切换 `satp` 页表根并刷新本核 TLB。
 ///
 /// # Safety

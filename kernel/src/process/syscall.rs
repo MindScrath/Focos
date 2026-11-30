@@ -1,13 +1,13 @@
 //! RISC-V Linux 系统调用分派。阻塞时保留 ecall，唤醒后重新验证参数与资源。
 use super::{
-    Action, Scheduler, Task, Wait,
+    Action, Pending, Scheduler, Task, Wait,
     error::*,
-    fd::{NONBLOCK, PIPE_BUF},
+    fd::{NONBLOCK, OpenFile, PIPE_BUF},
     files::Info,
     load_program,
 };
 use crate::hal;
-use alloc::{rc::Rc, vec::Vec};
+use alloc::{borrow::Cow, rc::Rc, vec::Vec};
 use core::cell::RefCell;
 
 impl Scheduler<'_> {
@@ -84,7 +84,15 @@ impl Scheduler<'_> {
                 return Err(EOPNOTSUPP);
             }
             62 => task.fds.get(a)?.seek(b as i64, c)?,
-            63 | 64 => return io(task, a, &[(b, c)], number == 64),
+            63 | 64 => {
+                return io(
+                    task,
+                    a,
+                    Cow::Borrowed(&[(b, c)]),
+                    number == 64,
+                    self.timer.frequency,
+                );
+            }
             65 | 66 => {
                 task.fds.get(a)?;
                 if c > 1024 {
@@ -100,8 +108,15 @@ impl Scheduler<'_> {
                     let len = usize::from_le_bytes(pair[8..].try_into().unwrap());
                     vectors.push((addr, len));
                 }
-                return io(task, a, &vectors, number == 66);
+                return io(
+                    task,
+                    a,
+                    Cow::Owned(vectors),
+                    number == 66,
+                    self.timer.frequency,
+                );
             }
+            72 | 73 => return super::poll::start(task, number, args, self.timer.frequency),
             79 => {
                 self.info_at(task, a, b, d)?;
                 return Err(EOPNOTSUPP);
@@ -392,34 +407,51 @@ impl Scheduler<'_> {
     }
 }
 
-fn io(task: &Task, fd: usize, vectors: &[(usize, usize)], write: bool) -> Result<Action> {
+fn io(
+    task: &mut Task,
+    fd: usize,
+    vectors: Cow<'_, [(usize, usize)]>,
+    write: bool,
+    frequency: u64,
+) -> Result<Action> {
     let file = task.fds.get(fd)?;
-    let mem = task.memory.borrow();
     let len = vectors.iter().try_fold(0usize, |n, &(_, size)| {
         n.checked_add(size)
             .filter(|v| *v <= isize::MAX as usize)
             .ok_or(EINVAL)
     })?;
+    if write && file.pipe_space().is_some() {
+        let op = PipeWrite {
+            file: file.clone(),
+            vectors: vectors.into_owned(),
+            index: 0,
+            offset: 0,
+            total: len,
+            written: 0,
+        };
+        return Pending::Write(op).start(task, frequency);
+    }
+    let mem = task.memory.borrow();
     let mut buf = [0u8; PIPE_BUF];
+    let cap = file.pipe_read_len().unwrap_or(buf.len());
     let mut filled = 0;
-    for &(addr, size) in vectors {
-        let n = size.min(buf.len() - filled);
+    for &(addr, size) in vectors.iter() {
+        let n = size.min(cap - filled);
         if write {
             mem.read(addr, &mut buf[filled..filled + n])?;
         } else {
             mem.check(addr, n, true)?;
         }
         filled += n;
-        if filled == buf.len() {
+        if filled == cap {
             break;
         }
     }
-    // 整次 writev 参与 PIPE_BUF 的原子性判断；阻塞重试前没有写入任何前缀。
-    if len != 0 && !file.ready(write, len) {
+    if !write && len != 0 && !file.read_ready() {
         return if file.flags() & NONBLOCK != 0 {
             Err(EAGAIN)
         } else {
-            Ok(Action::Block(Wait::Io { fd, write, len }))
+            Ok(Action::Block(Wait::Read(fd)))
         };
     }
     let n = if write {
@@ -427,7 +459,7 @@ fn io(task: &Task, fd: usize, vectors: &[(usize, usize)], write: bool) -> Result
     } else {
         let n = file.read(&mut buf[..filled])?;
         let mut copied = 0;
-        for &(addr, size) in vectors {
+        for &(addr, size) in vectors.iter() {
             if copied == n {
                 break;
             }
@@ -438,6 +470,84 @@ fn io(task: &Task, fd: usize, vectors: &[(usize, usize)], write: bool) -> Result
         n
     };
     Ok(Action::Return(n))
+}
+
+/// 大写入在内核中保留原始 iovec 和游标。唤醒后只提交尚未写入的字节。
+pub(super) struct PipeWrite {
+    file: Rc<OpenFile>,
+    vectors: Vec<(usize, usize)>,
+    index: usize,
+    offset: usize,
+    total: usize,
+    written: usize,
+}
+
+impl PipeWrite {
+    pub(super) fn advance(&mut self, task: &mut Task) -> Result<Option<usize>> {
+        if self.total == 0 {
+            return Ok(Some(0));
+        }
+        let space = match self.file.pipe_space().expect("pipe writer") {
+            Ok(n) => n,
+            Err(e) => {
+                task.pipe_signal_pending = task.signal_action(super::SIGPIPE as usize).handler != 1;
+                return self.partial_or_error(e);
+            }
+        };
+        let nonblocking = self.file.flags() & NONBLOCK != 0;
+        let atomic = self.total <= PIPE_BUF;
+        if space == 0 || (atomic && space < self.total) {
+            return if nonblocking {
+                self.partial_or_error(EAGAIN)
+            } else {
+                Ok(None)
+            };
+        }
+        let limit = space.min(self.total - self.written);
+        let mut buf = [0; PIPE_BUF];
+        let mut n = 0;
+        let mem = task.memory.borrow();
+        // 按页取数：后续页故障时，大写入可报告已提交前缀，小写入仍整体提交。
+        while n < limit {
+            let (base, len) = self.vectors[self.index];
+            if self.offset == len {
+                self.index += 1;
+                self.offset = 0;
+                continue;
+            }
+            let copied = base
+                .checked_add(self.offset)
+                .ok_or(EFAULT)
+                .and_then(|addr| {
+                    let size = (len - self.offset)
+                        .min(limit - n)
+                        .min(crate::mm::PAGE_SIZE - addr % crate::mm::PAGE_SIZE);
+                    mem.read(addr, &mut buf[n..n + size])?;
+                    Ok(size)
+                });
+            match copied {
+                Ok(size) => {
+                    n += size;
+                    self.offset += size;
+                }
+                Err(e) => {
+                    if !atomic && n != 0 {
+                        self.written += self.file.write(&buf[..n])?;
+                    }
+                    return self.partial_or_error(e);
+                }
+            }
+        }
+        self.written += self.file.write(&buf[..n])?;
+        Ok((nonblocking || self.written == self.total).then_some(self.written))
+    }
+    fn partial_or_error(&self, err: isize) -> Result<Option<usize>> {
+        if self.written == 0 {
+            Err(err)
+        } else {
+            Ok(Some(self.written))
+        }
+    }
 }
 
 fn time_pair(task: &Task, address: usize, seconds: u64, fraction: u64) -> Result<()> {

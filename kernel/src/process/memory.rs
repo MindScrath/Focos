@@ -283,8 +283,8 @@ impl Memory {
         fs: &dyn super::files::ProgramFiles,
         name: &str,
         bytes: &[u8],
-        argv: &[String],
-        env: &[String],
+        argv: &[Vec<u8>],
+        env: &[Vec<u8>],
     ) -> Result<(Self, UserContext)> {
         let mut space = Self::empty()?;
         let image = space.map_elf(bytes, 0x40_0000)?;
@@ -324,7 +324,7 @@ impl Memory {
                     .checked_sub(arg.len() + 1)
                     .filter(|p| *p >= STACK_BASE)
                     .ok_or(E2BIG)?;
-                space.write(cursor, arg.as_bytes()).map_err(|_| E2BIG)?;
+                space.write(cursor, arg).map_err(|_| E2BIG)?;
                 words.push(cursor);
             }
             words.push(0);
@@ -416,6 +416,10 @@ impl Memory {
     }
 
     pub fn string(&self, addr: usize, limit: usize) -> Result<String> {
+        String::from_utf8(self.c_bytes(addr, limit)?).map_err(|_| EINVAL)
+    }
+
+    fn c_bytes(&self, addr: usize, limit: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut buf = [0u8; 128];
         while bytes.len() < limit {
@@ -426,14 +430,14 @@ impl Memory {
             self.read(at, &mut buf[..count])?;
             if let Some(n) = buf[..count].iter().position(|b| *b == 0) {
                 bytes.extend_from_slice(&buf[..n]);
-                return String::from_utf8(bytes).map_err(|_| EINVAL);
+                return Ok(bytes);
             }
             bytes.extend_from_slice(&buf[..count]);
         }
         Err(ENAMETOOLONG)
     }
 
-    pub fn strings(&self, base: usize, budget: &mut usize) -> Result<Vec<String>> {
+    pub fn strings(&self, base: usize, budget: &mut usize) -> Result<Vec<Vec<u8>>> {
         let mut values = Vec::new();
         if base == 0 {
             return Ok(values);
@@ -447,7 +451,7 @@ impl Memory {
                 return Ok(values);
             }
             let text = self
-                .string(addr, ARG_MAX.saturating_sub(*budget))
+                .c_bytes(addr, ARG_MAX.saturating_sub(*budget))
                 .map_err(|e| if e == ENAMETOOLONG { E2BIG } else { e })?;
             *budget += text.len() + 9;
             if *budget > ARG_MAX {

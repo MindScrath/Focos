@@ -163,6 +163,244 @@ fn check_pipe_writev() {
     write(1, b"user: atomic pipe writev\n");
 }
 
+fn large_pipe_write(vectored: bool) {
+    let mut fds = [0i32; 2];
+    assert_eq!(call(59, fds.as_mut_ptr() as usize, 0, 0), 0);
+    let [rd, wr] = fds.map(|n| n as usize);
+    let data: [u8; 8192] = core::array::from_fn(|i| ((i * 13 + i / 251) % 251) as u8);
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(57, wr, 0, 0), 0);
+        let mut buf = [0; 971];
+        let mut offset = 0;
+        loop {
+            let n = read(rd, &mut buf);
+            if n == 0 {
+                break;
+            }
+            assert!(n > 0);
+            let end = offset + n as usize;
+            assert_eq!(&buf[..n as usize], &data[offset..end]);
+            offset = end;
+        }
+        assert_eq!(offset, data.len());
+        exit(0);
+    }
+    assert_eq!(call(57, rd, 0, 0), 0);
+    let written = if vectored {
+        let iov = [
+            [data.as_ptr() as usize, 1733],
+            [0, 0],
+            [data[1733..].as_ptr() as usize, 4711],
+            [data[6444..].as_ptr() as usize, 1748],
+        ];
+        call(66, wr, iov.as_ptr() as usize, iov.len())
+    } else {
+        write(wr, &data)
+    };
+    assert_eq!(call(57, wr, 0, 0), 0);
+    let status = wait(child);
+    assert_eq!(written, 8192);
+    assert_eq!(status, 0);
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+fn check_pipe_edges() {
+    let mut pipe = [0i32; 2];
+    assert_eq!(call(59, pipe.as_mut_ptr() as usize, 0x800, 0), 0);
+    let [rd, wr] = pipe.map(|fd| fd as usize);
+    let data = [0x5a; 8192];
+    assert_eq!(write(wr, &data), 4096);
+    assert_eq!(write(wr, &data), -11);
+    let mut p = PollFd {
+        fd: wr as i32,
+        events: 4,
+        revents: -1,
+    };
+    let mut zero = [0u64; 2];
+    let mut poll = |p: &mut PollFd| {
+        syscall(
+            73,
+            [
+                p as *mut PollFd as usize,
+                1,
+                (&raw mut zero) as usize,
+                0,
+                8,
+                0,
+            ],
+        )
+    };
+    assert_eq!(poll(&mut p), 0);
+    assert_eq!(read(rd, &mut [0; 4096]), 4096);
+    assert_eq!(poll(&mut p), 1);
+    assert_eq!(p.revents, 4);
+    let page = syscall(222, [0, 8192, 3, 0x22, usize::MAX, 0]) as usize;
+    assert!((page as isize) > 0);
+    assert_eq!(call(226, page + 4096, 4096, 0), 0);
+    assert_eq!(write(wr, b"Q"), 1);
+    // 实际只会读一个字节，后一字节落在保护页不能使这次短读失败。
+    assert_eq!(call(63, rd, page + 4095, 2), 1);
+    assert_eq!(unsafe { *((page + 4095) as *const u8) }, b'Q');
+    assert_eq!(call(215, page, 8192, 0), 0);
+    assert_eq!(call(25, wr, 4, 0), 0);
+    let ignore = [1usize, 0, 0];
+    assert_eq!(syscall(134, [13, ignore.as_ptr() as usize, 0, 8, 0, 0]), 0);
+    let child = fork();
+    if child == 0 {
+        call(57, wr, 0, 0);
+        let mut input = PollFd {
+            fd: rd as i32,
+            events: 1,
+            revents: 0,
+        };
+        assert_eq!(syscall(73, [(&raw mut input) as usize, 1, 0, 0, 8, 0]), 1);
+        // 已经有一页数据。保持缓冲区全满直到读端关闭。
+        call(57, rd, 0, 0);
+        exit(0);
+    }
+    call(57, rd, 0, 0);
+    assert_eq!(write(wr, &data), 4096);
+    assert_eq!(wait(child), 0);
+    assert_eq!(write(wr, b"x"), -32);
+    p.events = 0;
+    assert_eq!(poll(&mut p), 1);
+    assert_eq!(p.revents, 8);
+    call(57, wr, 0, 0);
+}
+
+fn check_poll() {
+    let mut fds = [0i32; 2];
+    assert_eq!(call(59, fds.as_mut_ptr() as usize, 0, 0), 0);
+    let [rd, wr] = fds.map(|n| n as usize);
+    let mut p = [
+        PollFd {
+            fd: fds[0],
+            events: 1,
+            revents: -1,
+        },
+        PollFd {
+            fd: -1,
+            events: 1,
+            revents: -1,
+        },
+        PollFd {
+            fd: 999,
+            events: 0,
+            revents: -1,
+        },
+    ];
+    let ppoll = |p: &mut [PollFd], timeout| {
+        syscall(73, [p.as_mut_ptr() as usize, p.len(), timeout, 0, 8, 0])
+    };
+    let mut zero = [0u64; 2];
+    assert_eq!(ppoll(&mut p, zero.as_mut_ptr() as usize), 1);
+    assert_eq!((p[0].revents, p[1].revents, p[2].revents), (0, 0, 32));
+    let mut rset = 1u64 << rd;
+    let mut wset = 1u64 << wr;
+    let temp_mask = 1u64 << 12;
+    let packed = [(&raw const temp_mask) as usize, 8];
+    assert_eq!(
+        syscall(
+            72,
+            [
+                wr + 1,
+                (&raw mut rset) as usize,
+                (&raw mut wset) as usize,
+                0,
+                zero.as_mut_ptr() as usize,
+                packed.as_ptr() as usize
+            ]
+        ),
+        1
+    );
+    assert_eq!((rset, wset), (0, 1 << wr));
+    let mut restored = u64::MAX;
+    assert_eq!(
+        syscall(135, [2, 0, (&raw mut restored) as usize, 8, 0, 0]),
+        0
+    );
+    assert_eq!(restored, 0);
+    let child = fork();
+    if child == 0 {
+        call(57, rd, 0, 0);
+        assert_eq!(write(wr, b"x"), 1);
+        exit(0);
+    }
+    call(57, wr, 0, 0);
+    assert_eq!(ppoll(&mut p[..1], 0), 1);
+    assert_ne!(p[0].revents & 1, 0);
+    assert_eq!(wait(child), 0);
+    assert_eq!(ppoll(&mut p[..1], 0), 1);
+    assert_eq!(p[0].revents, 1 | 16);
+    assert_eq!(read(rd, &mut [0]), 1);
+    p[0].events = 0;
+    assert_eq!(ppoll(&mut p[..1], 0), 1);
+    assert_eq!(p[0].revents, 16);
+    let mut bits = 1u64 << rd;
+    assert_eq!(
+        syscall(72, [rd + 1, (&raw mut bits) as usize, 0, 0, 0, 0]),
+        1
+    );
+    assert_eq!(bits, 1u64 << rd);
+    call(57, rd, 0, 0);
+    assert_eq!(
+        syscall(72, [rd + 1, (&raw mut bits) as usize, 0, 0, 0, 0]),
+        -9
+    );
+    let mut timeout = [0i64, 3_000_000];
+    let before = ticks();
+    assert_eq!(ppoll(&mut [], timeout.as_mut_ptr() as usize), 0);
+    assert!(ticks() - before >= 30_000); // QEMU virt 的时钟为 10 MHz。
+    assert_eq!(timeout, [0, 0]);
+}
+
+fn check_byte_exec() {
+    for path in [c"/init", c"/byte-script"] {
+        let child = fork();
+        if child == 0 {
+            let args = [
+                path.as_ptr() as usize,
+                b"arg\xff\0".as_ptr() as usize,
+                c"".as_ptr() as usize,
+                0,
+            ];
+            let env = [b"X=\x80\xff\0".as_ptr() as usize, 0];
+            syscall(
+                221,
+                [
+                    path.as_ptr() as usize,
+                    args.as_ptr() as usize,
+                    env.as_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            exit(115);
+        }
+        assert_eq!(wait(child), 38 << 8);
+    }
+}
+
+fn probe(label: &[u8], test: fn()) -> bool {
+    let child = fork();
+    if child == 0 {
+        test();
+        exit(0);
+    }
+    let ok = wait(child) == 0;
+    write(1, label);
+    write(1, if ok { b" PASS\n" } else { b" FAIL\n" });
+    ok
+}
+
 fn check_child_reaping() {
     // 显式忽略 SIGCHLD 或指定 SA_NOCLDWAIT 时，子进程退出应唤醒 wait 并返回 ECHILD。
     let default = [0usize; 3];
@@ -218,6 +456,20 @@ fn check_child_reaping() {
 extern "C" fn start(stack: *const usize) -> ! {
     // argc 和 argv 来自内核建立的、16 字节对齐的初始用户栈。
     assert!((stack as usize).is_multiple_of(16));
+    let argc = unsafe { *stack };
+    if argc == 3 || argc == 4 {
+        let string = |i: usize| unsafe {
+            core::ffi::CStr::from_ptr(*stack.add(i) as *const core::ffi::c_char).to_bytes()
+        };
+        assert_eq!(string(argc - 1), b"arg\xff");
+        assert!(string(argc).is_empty());
+        assert_eq!(unsafe { *stack.add(argc + 1) }, 0);
+        assert_eq!(string(argc + 2), b"X=\x80\xff");
+        if argc == 4 {
+            assert_eq!(string(2), b"/byte-script");
+        }
+        exit(38);
+    }
     if unsafe { *stack } == 2 {
         assert_eq!(unsafe { *(stack.add(2).read() as *const u8) }, b'c');
         assert_eq!(write(1, b"exec"), 4);
@@ -225,6 +477,14 @@ extern "C" fn start(stack: *const usize) -> ! {
         exit(37);
     }
     assert_eq!(call(9999, 0, 0, 0), -38);
+    let checks = [
+        probe(b"user: large write", || large_pipe_write(false)),
+        probe(b"user: large writev", || large_pipe_write(true)),
+        probe(b"user: pipe edges", check_pipe_edges),
+        probe(b"user: poll and select", check_poll),
+        probe(b"user: byte argv/envp", check_byte_exec),
+    ];
+    assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
     check_child_reaping();
     assert_eq!(call(64, 1, usize::MAX, 4), -14);
@@ -297,6 +557,8 @@ extern "C" fn start(stack: *const usize) -> ! {
     assert_eq!(read(rd, &mut data), 0);
     assert_eq!(call(260, child as usize, usize::MAX, 0), -14);
     let mut usage = [0u64; 18];
+    assert_eq!(call(165, usize::MAX, usage.as_mut_ptr() as usize, 0), 0);
+    let previous_blocks = usage[11];
     let mut exit_status = -1i32;
     assert_eq!(
         syscall(
@@ -316,7 +578,7 @@ extern "C" fn start(stack: *const usize) -> ! {
     assert!(usage[4] > 0 && usage[11] > 0); // 实际驻留页及 exec 的块读取
     let child_blocks = usage[11];
     assert_eq!(call(165, usize::MAX, usage.as_mut_ptr() as usize, 0), 0);
-    assert_eq!(usage[11], child_blocks);
+    assert_eq!(usage[11] - previous_blocks, child_blocks);
     assert_eq!(call(25, 100, 1, 0), 1);
     assert_eq!(unsafe { (&raw const private).read_volatile() }, 19);
     assert_eq!(read(file as usize, &mut data[..1]), 1);

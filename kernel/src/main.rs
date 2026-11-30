@@ -138,8 +138,12 @@ fn boot_words(input: &str) -> Vec<String> {
     let mut word = String::new();
     let mut quoted = false;
     let mut started = false;
-    for ch in input.chars() {
-        if ch == '"' {
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && quoted && matches!(chars.peek(), Some('"' | '\\')) {
+            word.push(chars.next().expect("peeked escape"));
+            started = true;
+        } else if ch == '"' {
             quoted = !quoted;
             started = true;
         } else if ch.is_whitespace() && !quoted {

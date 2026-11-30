@@ -148,7 +148,12 @@ pub unsafe fn probe_boot_info(dtb_start: usize) -> BootInfo {
         .map(|r| {
             // SAFETY: QEMU 固件提供该控制器的 MMIO，分页尚未开启。
             (
-                unsafe { crate::drivers::goldfish_time_ns(r.starting_address as usize) },
+                unsafe {
+                    crate::drivers::goldfish_time_ns(
+                        r.starting_address as usize,
+                        crate::hal::device_read_barrier,
+                    )
+                },
                 crate::hal::read_time(),
             )
         });
