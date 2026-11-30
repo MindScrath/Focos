@@ -229,6 +229,13 @@ impl PageTable {
     /// 经页表逐页权限检查后从用户虚拟地址拷贝数据到内核缓冲区。
     #[cfg(target_arch = "riscv64")]
     pub fn copy_from_user(&self, user_va: usize, dst: &mut [u8]) -> Result<(), UserCopyError> {
+        if !dst.is_empty()
+            && user_va
+                .checked_add(dst.len())
+                .is_none_or(|end| end > super::address::USER_END)
+        {
+            return Err(UserCopyError);
+        }
         let mut copied = 0;
         while copied < dst.len() {
             let va = user_va.checked_add(copied).ok_or(UserCopyError)?;
@@ -254,6 +261,13 @@ impl PageTable {
     /// 经页表逐页权限检查后将内核缓冲区写入用户虚拟地址。
     #[cfg(target_arch = "riscv64")]
     pub fn copy_to_user(&self, user_va: usize, src: &[u8]) -> Result<(), UserCopyError> {
+        if !src.is_empty()
+            && user_va
+                .checked_add(src.len())
+                .is_none_or(|end| end > super::address::USER_END)
+        {
+            return Err(UserCopyError);
+        }
         let mut copied = 0;
         while copied < src.len() {
             let va = user_va.checked_add(copied).ok_or(UserCopyError)?;

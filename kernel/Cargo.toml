@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
+elf = { version = "0.8.0", default-features = false }
+ext4-view = { version = "1.0.0", default-features = false }
+rand_chacha = { version = "0.3.1", default-features = false }
 bitflags = "2.6"
 buddy_system_allocator = { version = "0.9", default-features = false, features = ["use_spin"] }
 fdt = "0.1"

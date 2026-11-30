@@ -1,4 +1,4 @@
-.PHONY: all build fmt lint test smoke check clean
+.PHONY: all build fmt lint test smoke process-smoke check clean
 
 TARGET := riscv64gc-unknown-none-elf
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
@@ -10,6 +10,7 @@ build:
 
 fmt:
 	cargo fmt --all -- --check
+	rustfmt --edition 2024 --check tests/process/init.rs
 
 lint:
 	cargo clippy --locked --release --target $(TARGET) -- -D warnings
@@ -22,7 +23,10 @@ test:
 smoke: build
 	python3 -B scripts/smoke.py
 
-check: fmt lint test smoke
+process-smoke: build
+	python3 -B scripts/process_smoke.py
+
+check: fmt lint test smoke process-smoke
 
 clean:
 	cargo clean

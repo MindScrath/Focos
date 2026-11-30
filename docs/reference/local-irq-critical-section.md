@@ -60,7 +60,7 @@ unsafe { asm!("csrsi sstatus, 2", options(nomem, nostack)); }
 - 只屏蔽当前 hart 的可屏蔽中断，不提供跨核互斥。
 - 入口汇编已清 `sie`；自检的 `unsafe` 调用方须保证整个调用期间 `sie` 为 0，返回前保持 SIE 关闭。
 - 内核 panic 的终止路径不承诺恢复后继续运行。
-- 真实定时中断验收仍须与 #2/#5 的 QEMU 时钟/异常入口联调；本次未实现，Issue #35 保持开放。
+- 上述记录保留早期状态自检的结果。当前 RISC-V 的真实待处理中断验收由 `make process-smoke` 运行，见 [CORE-001](../../specs/CORE-001.md)。
 - QEMU 结果不代表真板。
 
 依据：RISC-V Privileged Specification 的 `sstatus.SIE` 与 `csrrc`/`csrs`/`csrc` 语义；Rust `core::arch::asm!` 的 `nomem`/`nostack` 选项说明；Rust `core::sync::atomic::compiler_fence` 文档。涉及 HAL 与内存安全，需另外两名成员审阅。

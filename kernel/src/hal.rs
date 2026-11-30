@@ -3,8 +3,23 @@
 #[cfg(target_arch = "riscv64")]
 pub use crate::arch::{
     activate_satp, flush_tlb, flush_tlb_addr, local_irqs_enabled, read_time,
-    with_local_irqs_disabled,
+    sync_instruction_cache, with_local_irqs_disabled,
 };
+
+#[cfg(target_arch = "riscv64")]
+pub use crate::arch::riscv64::{ELF_MACHINE, MACHINE_NAME, USER_HWCAP, console_try_read};
+
+#[cfg(target_arch = "riscv64")]
+pub use crate::arch::riscv64::trap::{
+    Timer, UserContext, UserEvent, UserSignalAction, check_irq_delivery, enter_user, install_traps,
+};
+
+#[cfg(target_arch = "riscv64")]
+pub fn console_write_bytes(bytes: &[u8]) {
+    for &byte in bytes {
+        crate::arch::console_putchar(byte);
+    }
+}
 
 /// 按字节输出字符串，不申请堆内存。
 #[cfg(target_arch = "riscv64")]

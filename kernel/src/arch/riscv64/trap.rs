@@ -1,0 +1,279 @@
+//! 单 hart 的 S/U 异常入口、Linux RISC-V 寄存器约定与 SBI TIME。
+
+use core::arch::{asm, global_asm};
+use core::mem::offset_of;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use super::{local_irqs_enabled, read_time, with_local_irqs_disabled};
+
+#[repr(C)]
+#[derive(Clone, Default)]
+pub struct UserContext {
+    regs: [usize; 32],
+    pc: usize,
+    fp: [u64; 32],
+    fcsr: usize,
+    kernel_sp: usize,
+}
+
+impl UserContext {
+    pub fn set_tls(&mut self, address: usize) {
+        self.regs[4] = address;
+    }
+    pub fn new(entry: usize, sp: usize) -> Self {
+        let mut context = Self {
+            pc: entry,
+            ..Self::default()
+        };
+        context.set_stack(sp);
+        context
+    }
+
+    pub fn set_stack(&mut self, sp: usize) {
+        self.regs[2] = sp;
+    }
+    pub fn set_result(&mut self, value: isize) {
+        self.regs[10] = value as usize;
+    }
+    pub fn finish_syscall(&mut self) {
+        self.pc += 4;
+    }
+    pub fn pc(&self) -> usize {
+        self.pc
+    }
+}
+
+#[repr(C)]
+struct RawTrap {
+    cause: usize,
+    value: usize,
+}
+
+global_asm!(include_str!("trap.S"), pc = const offset_of!(UserContext, pc),
+    fp = const offset_of!(UserContext, fp), fcsr = const offset_of!(UserContext, fcsr),
+    kernel_sp = const offset_of!(UserContext, kernel_sp));
+
+/// Linux RV64 的 rt_sigaction 使用三个 64 位字段，没有 sa_restorer 槽。
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct UserSignalAction {
+    pub handler: usize,
+    pub flags: usize,
+    pub mask: u64,
+}
+
+impl UserSignalAction {
+    pub fn decode(bytes: [u8; 24]) -> Self {
+        Self {
+            handler: usize::from_le_bytes(bytes[..8].try_into().unwrap()),
+            flags: usize::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            mask: u64::from_le_bytes(bytes[16..].try_into().unwrap()),
+        }
+    }
+    pub fn encode(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[..8].copy_from_slice(&self.handler.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[16..].copy_from_slice(&self.mask.to_le_bytes());
+        bytes
+    }
+}
+
+unsafe extern "C" {
+    fn focos_trap_entry();
+    fn focos_enter_user(ctx: *mut UserContext, satp: usize) -> RawTrap;
+}
+
+const TIMER_IRQ: usize = (1 << (usize::BITS - 1)) | 5;
+const STIE: usize = 1 << 5;
+static SUPERVISOR_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+pub enum UserEvent {
+    Syscall {
+        number: usize,
+        args: [usize; 6],
+    },
+    Timer,
+    Fault {
+        signal: i32,
+        cause: usize,
+        address: usize,
+        instruction_page_fault: bool,
+    },
+}
+
+/// 安装共享异常入口；启动时保持 S 模式全局中断关闭。
+///
+/// # Safety
+/// 仅限启动 hart，在有效内核栈上、关中断时初始化一次。
+pub unsafe fn install_traps() {
+    unsafe {
+        asm!("csrw sscratch, zero", "csrw stvec, {}", in(reg) focos_trap_entry as *const () as usize);
+    }
+}
+
+/// 在用户页表中运行到下一个异常，返回前恢复内核页表与栈。
+///
+/// # Safety
+/// satp 必须是存活的用户页表，内核槽位须保持有效，调用时 SIE 关闭。
+pub unsafe fn enter_user(ctx: &mut UserContext, satp: usize) -> UserEvent {
+    let event = unsafe { focos_enter_user(ctx, satp) };
+    match event.cause {
+        8 => UserEvent::Syscall {
+            number: ctx.regs[17],
+            args: core::array::from_fn(|n| ctx.regs[10 + n]),
+        },
+        TIMER_IRQ => UserEvent::Timer,
+        cause => UserEvent::Fault {
+            signal: match cause {
+                2 => 4,
+                3 => 5,
+                0 | 4 | 6 => 7,
+                _ => 11,
+            },
+            cause,
+            address: event.value,
+            instruction_page_fault: cause == 12,
+        },
+    }
+}
+
+fn set_deadline(deadline: u64) {
+    let error: isize;
+    // SBI v0.2+ TIME.set_timer 使用绝对 tick；成功也会清除旧的 STIP。
+    unsafe {
+        asm!("ecall", inlateout("a0") deadline as usize => error,
+        lateout("a1") _, in("a6") 0usize, in("a7") 0x54494d45usize, options(nostack));
+    }
+    assert_eq!(error, 0, "SBI TIME.set_timer failed");
+}
+
+pub struct Timer {
+    pub frequency: u64,
+    slice: u64,
+}
+
+impl Timer {
+    pub fn start(frequency: u64) -> Self {
+        assert!(frequency > 0);
+        let timer = Self {
+            frequency,
+            slice: (frequency / 100).max(1),
+        };
+        timer.rearm();
+        unsafe {
+            asm!("csrs sie, {}", in(reg) STIE);
+        }
+        timer
+    }
+
+    pub fn rearm(&self) {
+        set_deadline(self.next_tick());
+    }
+
+    pub fn next_tick(&self) -> u64 {
+        read_time().saturating_add(self.slice)
+    }
+
+    pub fn idle_until(&self, deadline: u64) {
+        set_deadline(deadline);
+        while read_time() < deadline {
+            // STIE 已开启，SIE 保持关闭。pending 会唤醒 WFI，避免开中断与休眠间漏唤醒。
+            unsafe {
+                asm!("wfi", options(nostack));
+            }
+        }
+        self.rearm();
+    }
+
+    pub fn stop(&self) {
+        unsafe {
+            asm!("csrc sie, {}", in(reg) STIE);
+        }
+        set_deadline(u64::MAX);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn focos_kernel_trap(cause: usize, address: usize, pc: usize) {
+    if cause != TIMER_IRQ {
+        panic!("kernel trap cause={cause:#x} sepc={pc:#x} stval={address:#x}");
+    }
+    set_deadline(u64::MAX);
+    SUPERVISOR_TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn timer_pending() -> bool {
+    let pending: usize;
+    unsafe {
+        asm!("csrr {}, sip", out(reg) pending, options(nomem, nostack));
+    }
+    pending & STIE != 0
+}
+
+/// CORE-001 QEMU 专项：在嵌套临界区等到真实 STIP，分别核对进入时 SIE 开/关。
+///
+/// # Safety
+/// 仅限单 hart 启动时，已安装异常向量、SIE 关闭且定时器尚未被调度器占用。
+pub unsafe fn check_irq_delivery(frequency: u64) {
+    unsafe {
+        asm!("csrs sie, {}", in(reg) STIE);
+    }
+    for initially_enabled in [false, true] {
+        if initially_enabled {
+            unsafe {
+                asm!("csrsi sstatus, 2");
+            }
+        }
+        let before = SUPERVISOR_TICKS.load(Ordering::Relaxed);
+        let limit = read_time().saturating_add(frequency);
+        assert_eq!(local_irqs_enabled(), initially_enabled);
+        let mut entries = 0;
+        let once = with_local_irqs_disabled(|| {
+            entries += 1;
+            assert!(!local_irqs_enabled());
+            entries
+        });
+        assert_eq!(once, 1);
+        assert_eq!(local_irqs_enabled(), initially_enabled);
+        let returned = with_local_irqs_disabled(|| {
+            entries += 1;
+            assert!(!local_irqs_enabled());
+            set_deadline(read_time().saturating_add((frequency / 1000).max(1)));
+            let inner = with_local_irqs_disabled(|| {
+                entries += 1;
+                assert!(!local_irqs_enabled());
+                while !timer_pending() {
+                    assert!(read_time() < limit, "timer never became pending");
+                }
+                42
+            });
+            assert!(!local_irqs_enabled());
+            assert_eq!(SUPERVISOR_TICKS.load(Ordering::Relaxed), before);
+            inner
+        });
+        assert_eq!((entries, returned), (3, 42));
+        assert_eq!(local_irqs_enabled(), initially_enabled);
+        if !initially_enabled {
+            assert!(timer_pending());
+            assert_eq!(SUPERVISOR_TICKS.load(Ordering::Relaxed), before);
+            unsafe {
+                asm!("csrsi sstatus, 2");
+            }
+        }
+        while SUPERVISOR_TICKS.load(Ordering::Relaxed) == before {
+            assert!(read_time() < limit, "pending timer not delivered");
+        }
+        unsafe {
+            asm!("csrci sstatus, 2");
+        }
+        assert_eq!(SUPERVISOR_TICKS.load(Ordering::Relaxed), before + 1);
+        crate::hal::console_write_fmt(format_args!(
+            "timer: initial SIE={} restored, pending delivered once\n",
+            usize::from(initially_enabled)
+        ));
+    }
+    unsafe {
+        asm!("csrc sie, {}", in(reg) STIE);
+    }
+    crate::hal::console_write("timer: pending masked and delivered\n");
+}

@@ -3,10 +3,16 @@
 use core::arch::{asm, global_asm};
 
 mod irq;
+pub mod trap;
 
 global_asm!(include_str!("entry.S"));
 
 pub use irq::{local_irqs_enabled, with_local_irqs_disabled};
+
+pub const ELF_MACHINE: u16 = elf::abi::EM_RISCV;
+pub const MACHINE_NAME: &str = "riscv64";
+/// Linux AT_HWCAP 的字母位，对应内核目标 rv64gc 支持的 I/M/A/F/D/C。
+pub const USER_HWCAP: usize = (1 << 8) | (1 << 12) | 1 | (1 << 5) | (1 << 3) | (1 << 2);
 
 /// 通过 OpenSBI 控制台输出一个字节。
 pub fn console_putchar(byte: u8) {
@@ -22,6 +28,16 @@ pub fn console_putchar(byte: u8) {
     }
 }
 
+/// 从 SBI 控制台非阻塞读取一个字节。
+pub fn console_try_read() -> Option<u8> {
+    let value: isize;
+    // SBI legacy console_getchar 以 -1 表示当前无输入，没有指针参数。
+    unsafe {
+        asm!("ecall", lateout("a0") value, lateout("a1") _, in("a7") 2usize, options(nostack));
+    }
+    u8::try_from(value).ok()
+}
+
 /// 读取 RISC-V 硬件单调时钟计数器（`time` CSR），关中断时仍持续递增。
 #[inline]
 pub fn read_time() -> u64 {
@@ -31,6 +47,12 @@ pub fn read_time() -> u64 {
         asm!("csrr {t}, time", t = out(reg) ticks, options(nomem, nostack));
     }
     ticks
+}
+
+/// 使本 hart 后续取指可见刚写入的代码。
+#[inline]
+pub fn sync_instruction_cache() {
+    unsafe { asm!("fence.i", options(nostack)) };
 }
 
 /// 切换 `satp` 页表根并刷新本核 TLB。

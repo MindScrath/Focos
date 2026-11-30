@@ -2,6 +2,8 @@
 
 pub const PAGE_SIZE: usize = 4096;
 pub const PAGE_SIZE_BITS: usize = 12;
+/// 用户根页表私有的两个低地址槽位。2 GiB 及以上与内核共享。
+pub const USER_END: usize = 2 * HUGE_PAGE_1G;
 
 /// 2 MiB 大页大小（Sv39 Level 1）。
 pub const HUGE_PAGE_2M: usize = 1 << 21;

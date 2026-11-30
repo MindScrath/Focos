@@ -1,0 +1,614 @@
+//! 单 hart 用户进程：就绪队列、阻塞唤醒、退出回收及 Linux 系统调用。
+mod error;
+mod fd;
+mod files;
+mod memory;
+pub mod runtime;
+mod syscall;
+
+use crate::{
+    hal::{self, Timer, UserContext, UserEvent, UserSignalAction},
+    mm,
+};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    format,
+    rc::Rc,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::cell::RefCell;
+use error::*;
+use fd::Fds;
+pub use files::{BootVolume, Info, InputFile, ProgramFiles};
+use memory::Memory;
+
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    user: u64,
+    system: u64,
+    peak_kib: u64,
+    minor_faults: u64,
+    input_blocks: u64,
+    voluntary: u64,
+    involuntary: u64,
+}
+
+impl Usage {
+    fn accumulate(&mut self, other: Self) {
+        self.user = self.user.saturating_add(other.user);
+        self.system = self.system.saturating_add(other.system);
+        self.peak_kib = self.peak_kib.max(other.peak_kib);
+        self.minor_faults = self.minor_faults.saturating_add(other.minor_faults);
+        self.input_blocks = self.input_blocks.saturating_add(other.input_blocks);
+        self.voluntary = self.voluntary.saturating_add(other.voluntary);
+        self.involuntary = self.involuntary.saturating_add(other.involuntary);
+    }
+
+    /// Linux RV64 struct rusage。当前单 hart、无交换，磁盘只读，按实际调度与块读取记账。
+    fn write(&self, memory: &Memory, address: usize, frequency: u64) -> Result<()> {
+        let mut words = [0u64; 18];
+        for (i, ticks) in [(0, self.user), (2, self.system)] {
+            words[i] = ticks / frequency;
+            words[i + 1] =
+                (u128::from(ticks % frequency) * 1_000_000 / u128::from(frequency)) as u64;
+        }
+        words[4] = self.peak_kib;
+        words[8] = self.minor_faults;
+        words[11] = self.input_blocks;
+        words[16] = self.voluntary;
+        words[17] = self.involuntary;
+        let encoded = words.map(u64::to_le_bytes);
+        memory.check(address, encoded.as_flattened().len(), true)?;
+        memory.write(address, encoded.as_flattened())
+    }
+}
+
+const SIGPIPE: i32 = 13;
+const SIGCHLD: usize = 17;
+const SA_NOCLDWAIT: usize = 2;
+const PIPE_SIGNAL_BIT: u64 = 1 << (SIGPIPE - 1);
+
+struct Task {
+    pid: usize,
+    parent: usize,
+    group: usize,
+    did_exec: bool,
+    context: UserContext,
+    memory: Rc<RefCell<Memory>>,
+    fds: Fds,
+    cwd: String,
+    clear_tid: usize,
+    signal_mask: u64,
+    signal_actions: BTreeMap<usize, UserSignalAction>,
+    pipe_signal_pending: bool,
+    usage: Usage,
+    children_usage: Usage,
+}
+
+impl Task {
+    fn signal_action(&self, signal: usize) -> UserSignalAction {
+        self.signal_actions
+            .get(&signal)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn auto_reap_children(&self) -> bool {
+        let action = self.signal_action(SIGCHLD);
+        action.handler == 1 || action.flags & SA_NOCLDWAIT != 0
+    }
+
+    fn path(&self, dirfd: usize, path: &str) -> Result<String> {
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        if path.starts_with('/') {
+            return Ok(path.to_string());
+        }
+        let base = if dirfd as isize == -100 {
+            &self.cwd
+        } else {
+            self.fds.get(dirfd)?.path()?
+        };
+        Ok(format!("{}/{}", base.trim_end_matches('/'), path))
+    }
+
+    fn finish(&mut self, value: isize) {
+        self.context.set_result(value);
+        self.context.finish_syscall();
+    }
+}
+
+enum Wait {
+    Io { fd: usize, write: bool, len: usize },
+    Child(isize),
+    Vfork(usize),
+    Until(u64),
+}
+
+enum Action {
+    Return(usize),
+    Yield,
+    Exec,
+    Block(Wait),
+    Exit(i32),
+}
+
+struct Zombie {
+    pid: usize,
+    parent: usize,
+    group: usize,
+    did_exec: bool,
+    status: i32,
+    total_usage: Usage,
+}
+
+struct Scheduler<'a> {
+    fs: &'a dyn ProgramFiles,
+    timer: Timer,
+    ready: VecDeque<Task>,
+    blocked: Vec<(Task, Wait)>,
+    zombies: Vec<Zombie>,
+    next_pid: usize,
+    preemptions: usize,
+    trace: bool,
+}
+
+fn matches_child(pid: usize, pgid: usize, selector: isize, parent_group: usize) -> bool {
+    match selector {
+        -1 => true,
+        0 => pgid == parent_group,
+        n if n > 0 => pid == n as usize,
+        n => pgid == n.unsigned_abs(),
+    }
+}
+
+impl Scheduler<'_> {
+    fn live(&self) -> impl Iterator<Item = &Task> {
+        self.ready.iter().chain(self.blocked.iter().map(|(t, _)| t))
+    }
+
+    fn wake(&mut self, running: Option<&Task>) {
+        let mut i = 0;
+        while i < self.blocked.len() {
+            let (task, wait) = &self.blocked[i];
+            let ready = match *wait {
+                Wait::Io { fd, write, len } => task.fds.get(fd).is_ok_and(|f| f.ready(write, len)),
+                Wait::Until(until) => hal::read_time() >= until,
+                Wait::Child(wanted) => {
+                    let matches = |parent, pid, group| {
+                        parent == task.pid && matches_child(pid, group, wanted, task.group)
+                    };
+                    self.zombies
+                        .iter()
+                        .any(|z| matches(z.parent, z.pid, z.group))
+                        || !self
+                            .live()
+                            .chain(running)
+                            .any(|t| matches(t.parent, t.pid, t.group))
+                }
+                Wait::Vfork(_) => false,
+            };
+            if ready {
+                let (task, _) = self.blocked.swap_remove(i);
+                self.ready.push_back(task);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn release_vfork(&mut self, child: usize) {
+        if let Some(i) = self
+            .blocked
+            .iter()
+            .position(|(_, w)| matches!(w, Wait::Vfork(pid) if *pid == child))
+        {
+            self.ready.push_back(self.blocked.swap_remove(i).0);
+        }
+    }
+
+    fn fork(&mut self, task: &Task, args: [usize; 6]) -> Result<Action> {
+        self.ready.try_reserve(1).map_err(|_| EAGAIN)?;
+        let [flags, sp, parent_tid, tls, child_tid, _] = args;
+        const VFORK_VM: usize = 0x4100;
+        const SETTLS: usize = 0x0008_0000;
+        const PARENT_SETTID: usize = 0x0010_0000;
+        const CHILD_CLEARTID: usize = 0x0020_0000;
+        const CHILD_SETTID: usize = 0x0100_0000;
+        let vf = flags & VFORK_VM == VFORK_VM;
+        if flags & !(0xff | VFORK_VM | SETTLS | PARENT_SETTID | CHILD_CLEARTID | CHILD_SETTID) != 0
+            || (flags & VFORK_VM != 0 && !vf)
+            || flags & 0xff != 17
+        {
+            return Err(EINVAL);
+        }
+        for (bit, ptr) in [(PARENT_SETTID, parent_tid), (CHILD_SETTID, child_tid)] {
+            if flags & bit != 0 {
+                task.memory.borrow().check(ptr, 4, true)?;
+            }
+        }
+        let memory = if vf {
+            task.memory.clone()
+        } else {
+            Rc::new(RefCell::new(task.memory.borrow().fork()?))
+        };
+        let pid = self.next_pid;
+        let next = pid
+            .checked_add(1)
+            .filter(|p| *p <= i32::MAX as usize)
+            .ok_or(EAGAIN)?;
+        let mut context = task.context.clone();
+        if flags & SETTLS != 0 {
+            context.set_tls(tls);
+        }
+        if sp != 0 {
+            context.set_stack(sp);
+        }
+        context.set_result(0);
+        context.finish_syscall();
+        if flags & CHILD_SETTID != 0 {
+            memory
+                .borrow()
+                .write(child_tid, &(pid as i32).to_le_bytes())?;
+        }
+        if flags & PARENT_SETTID != 0 {
+            task.memory
+                .borrow()
+                .write(parent_tid, &(pid as i32).to_le_bytes())?;
+        }
+        self.next_pid = next;
+        self.ready.push_back(Task {
+            pid,
+            parent: task.pid,
+            group: task.group,
+            did_exec: false,
+            context,
+            memory,
+            fds: task.fds.clone(),
+            cwd: task.cwd.clone(),
+            clear_tid: if flags & CHILD_CLEARTID != 0 {
+                child_tid
+            } else {
+                0
+            },
+            signal_mask: task.signal_mask,
+            signal_actions: task.signal_actions.clone(),
+            pipe_signal_pending: false,
+            usage: Usage::default(),
+            children_usage: Usage::default(),
+        });
+        if vf {
+            Ok(Action::Block(Wait::Vfork(pid)))
+        } else {
+            Ok(Action::Return(pid))
+        }
+    }
+
+    fn wait4(&mut self, task: &mut Task, args: [usize; 6]) -> Result<Action> {
+        let [wanted, address, flags, usage, _, _] = args;
+        if flags & !(1 | 2 | 8) != 0 {
+            return Err(EINVAL);
+        }
+        let wanted = wanted as i32 as isize;
+        let matches = |pid, group| matches_child(pid, group, wanted, task.group);
+        if let Some(i) = self
+            .zombies
+            .iter()
+            .position(|z| z.parent == task.pid && matches(z.pid, z.group))
+        {
+            let z = &self.zombies[i];
+            let m = task.memory.borrow();
+            if address != 0 {
+                m.check(address, 4, true)?;
+            }
+            if usage != 0 {
+                z.total_usage.write(&m, usage, self.timer.frequency)?;
+            }
+            if address != 0 {
+                m.write(address, &z.status.to_le_bytes())?;
+            }
+            let child = self.zombies.swap_remove(i);
+            task.children_usage.accumulate(child.total_usage);
+            return Ok(Action::Return(child.pid));
+        }
+        if !self
+            .live()
+            .any(|t| t.parent == task.pid && matches(t.pid, t.group))
+        {
+            return Err(ECHILD);
+        }
+        if flags & 1 != 0 {
+            Ok(Action::Return(0))
+        } else {
+            Ok(Action::Block(Wait::Child(wanted)))
+        }
+    }
+
+    fn exit_task(&mut self, task: Task, status: i32) {
+        self.release_vfork(task.pid);
+        if task.clear_tid != 0 {
+            let _ = task
+                .memory
+                .borrow()
+                .write(task.clear_tid, &0i32.to_le_bytes());
+        }
+        for child in self
+            .ready
+            .iter_mut()
+            .chain(self.blocked.iter_mut().map(|(t, _)| t))
+        {
+            if child.parent == task.pid {
+                child.parent = 1;
+            }
+        }
+        let init_auto_reaps = self.live().any(|t| t.pid == 1 && t.auto_reap_children());
+        self.zombies.retain_mut(|z| {
+            if z.parent == task.pid {
+                z.parent = 1;
+                return !init_auto_reaps;
+            }
+            true
+        });
+        if self
+            .live()
+            .any(|t| t.pid == task.parent && t.auto_reap_children())
+        {
+            return;
+        }
+        let mut total_usage = task.usage;
+        total_usage.accumulate(task.children_usage);
+        self.zombies.push(Zombie {
+            pid: task.pid,
+            parent: task.parent,
+            group: task.group,
+            did_exec: task.did_exec,
+            status,
+            total_usage,
+        });
+        // task 离开作用域立即释放用户页和描述符，父进程等到的是退出记录。
+    }
+
+    fn run(&mut self) -> Result<i32> {
+        loop {
+            self.wake(None);
+            let Some(mut task) = self.ready.pop_front() else {
+                let alarm = self
+                    .blocked
+                    .iter()
+                    .filter_map(|(_, w)| {
+                        if let Wait::Until(d) = w {
+                            Some(*d)
+                        } else {
+                            None
+                        }
+                    })
+                    .min();
+                // 控制台使用非阻塞 SBI 读取，在下一个时钟 tick 重新检查输入。
+                let next = self.timer.next_tick();
+                self.timer.idle_until(alarm.unwrap_or(next).min(next));
+                continue;
+            };
+            loop {
+                if task.pipe_signal_pending && task.signal_mask & PIPE_SIGNAL_BIT == 0 {
+                    task.pipe_signal_pending = false;
+                    if task.signal_action(SIGPIPE as usize).handler != 1 {
+                        if task.pid == 1 {
+                            return Ok(SIGPIPE);
+                        }
+                        self.exit_task(task, SIGPIPE);
+                        break;
+                    }
+                }
+                let token = {
+                    let m = task.memory.borrow();
+                    task.usage.peak_kib = task.usage.peak_kib.max(m.resident_kib());
+                    m.token()
+                };
+                let start = hal::read_time();
+                // SAFETY: task 持有根表、用户数据页和共享内核槽位，返回时已恢复内核页表。
+                let event = unsafe { hal::enter_user(&mut task.context, token) };
+                let trap_time = hal::read_time();
+                task.usage.user = task
+                    .usage
+                    .user
+                    .saturating_add(trap_time.wrapping_sub(start));
+                match event {
+                    UserEvent::Timer => {
+                        self.timer.rearm();
+                        self.wake(Some(&task));
+                        if self.ready.is_empty() {
+                            continue;
+                        }
+                        self.preemptions += 1;
+                        task.usage.involuntary += 1;
+                        self.ready.push_back(task);
+                        break;
+                    }
+                    UserEvent::Fault {
+                        signal,
+                        cause,
+                        address,
+                        instruction_page_fault,
+                    } => {
+                        if instruction_page_fault
+                            && task.memory.borrow_mut().finish_relocation(address)
+                        {
+                            task.usage.minor_faults += 1;
+                            continue;
+                        }
+                        hal::console_write_fmt(format_args!(
+                            "FocOS pid={} fault={} pc={:#x} address={:#x}\n",
+                            task.pid,
+                            cause,
+                            task.context.pc(),
+                            address
+                        ));
+                        if task.pid == 1 {
+                            return Ok(signal);
+                        }
+                        self.exit_task(task, signal);
+                        break;
+                    }
+                    UserEvent::Syscall { number, args } => {
+                        let sectors = self.fs.sectors_read();
+                        let result = self.syscall(&mut task, number, args);
+                        task.usage.input_blocks = task
+                            .usage
+                            .input_blocks
+                            .saturating_add(self.fs.sectors_read().saturating_sub(sectors));
+                        task.usage.system = task
+                            .usage
+                            .system
+                            .saturating_add(hal::read_time().wrapping_sub(trap_time));
+                        if self.trace {
+                            match &result {
+                                Err(e) => hal::console_write_fmt(format_args!(
+                                    "pid={} sys={} a0={:#x} err={}\n",
+                                    task.pid, number, args[0], e
+                                )),
+                                Ok(Action::Return(n)) => hal::console_write_fmt(format_args!(
+                                    "pid={} sys={} -> {:#x}\n",
+                                    task.pid, number, n
+                                )),
+                                _ => {}
+                            }
+                        }
+                        match result {
+                            Err(EPIPE) => {
+                                task.pipe_signal_pending =
+                                    task.signal_action(SIGPIPE as usize).handler != 1;
+                                task.finish(-EPIPE);
+                            }
+                            Err(e) => task.finish(-e),
+                            Ok(Action::Return(value)) => task.finish(value as isize),
+                            Ok(Action::Exec) => {
+                                self.release_vfork(task.pid);
+                            }
+                            Ok(Action::Yield) => {
+                                task.finish(0);
+                                task.usage.voluntary += u64::from(!self.ready.is_empty());
+                                self.ready.push_back(task);
+                                break;
+                            }
+                            Ok(Action::Block(wait)) => {
+                                task.usage.voluntary += 1;
+                                match wait {
+                                    Wait::Vfork(pid) => task.finish(pid as isize),
+                                    Wait::Until(_) => task.finish(0),
+                                    _ => {}
+                                }
+                                self.blocked.push((task, wait));
+                                break;
+                            }
+                            Ok(Action::Exit(status)) => {
+                                if task.pid == 1 {
+                                    return Ok(status);
+                                }
+                                self.exit_task(task, status);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn load_program(
+    fs: &dyn ProgramFiles,
+    path: &str,
+    mut argv: Vec<String>,
+    env: &[String],
+) -> Result<(Memory, UserContext)> {
+    let mut name = path.to_string();
+    for _ in 0..4 {
+        let bytes = fs.executable(&name)?;
+        if !bytes.starts_with(b"#!") {
+            return Memory::load(fs, &name, &bytes, &argv, env);
+        }
+        let end = bytes[..bytes.len().min(256)]
+            .iter()
+            .position(|b| *b == b'\n')
+            .ok_or(ENOEXEC)?;
+        let line = core::str::from_utf8(&bytes[2..end])
+            .map_err(|_| ENOEXEC)?
+            .trim();
+        let (interp, option) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if !interp.starts_with('/') {
+            return Err(ENOEXEC);
+        }
+        let mut args = vec![interp.to_string()];
+        if !option.trim().is_empty() {
+            args.push(option.trim().to_string());
+        }
+        args.push(name);
+        args.extend(argv.into_iter().skip(1));
+        name = interp.to_string();
+        argv = args;
+    }
+    Err(40)
+}
+
+/// 在启动文件源上运行真正的 PID 1，返回 Linux wait 状态。所有任务退出后回收其页。
+///
+/// # Safety
+/// 仅限单 hart，调用前必须安装异常向量、初始化内核页表、关闭本核中断并独占时钟。
+pub unsafe fn run(
+    fs: &dyn ProgramFiles,
+    program: &str,
+    argv: Vec<String>,
+    cwd: &str,
+    frequency: u64,
+    trace: bool,
+) -> Result<i32> {
+    let before = mm::available_frames();
+    let env = vec![
+        format!("PATH={cwd}:/bin:/usr/bin"),
+        format!("PWD={cwd}"),
+        "HOME=/".to_string(),
+    ];
+    let (memory, context) = load_program(fs, program, argv, &env)?;
+    let mut sched = Scheduler {
+        fs,
+        timer: Timer::start(frequency),
+        ready: VecDeque::new(),
+        blocked: Vec::new(),
+        zombies: Vec::new(),
+        next_pid: 2,
+        preemptions: 0,
+        trace,
+    };
+    sched.ready.push_back(Task {
+        pid: 1,
+        parent: 0,
+        group: 1,
+        did_exec: true,
+        context,
+        memory: Rc::new(RefCell::new(memory)),
+        fds: Fds::stdio(),
+        cwd: cwd.to_string(),
+        clear_tid: 0,
+        signal_mask: 0,
+        signal_actions: BTreeMap::new(),
+        pipe_signal_pending: false,
+        usage: Usage::default(),
+        children_usage: Usage::default(),
+    });
+    let result = sched.run();
+    sched.timer.stop();
+    hal::console_write_fmt(format_args!(
+        "FocOS tasks: preemptions={}\n",
+        sched.preemptions
+    ));
+    drop(sched);
+    assert_eq!(
+        before,
+        mm::available_frames(),
+        "process frames not reclaimed"
+    );
+    result
+}

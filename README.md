@@ -20,6 +20,7 @@ FocOS（读作 Focus）是 Rust `no_std` 操作系统。我们要在 VisionFive2
 - **内存与分页（M0）**：引入 `buddy_system_allocator`（16 MiB 内核全局堆）、`fdt`、`spin`、`bitflags`；通过 DTB 动态读取物理 RAM 与时钟基频，实现 $O(1)$ 页帧分配与简洁 Sv39 页表（2 MiB 大页加速、高地址 MMIO 映射、支持 `copy_from_user`/`copy_to_user`）。运行 `make check` 可同时验证 `128M` 与 `1G` 启动。
 - **块设备与驱动**：已有统一 512 字节 `BlockDevice` trait、内存盘（[HAL-001](specs/HAL-001.md)）及 QEMU VirtIO-MMIO 块设备驱动（[PR #71](https://github.com/MindScrath/Focos/pull/71)，`drivers/virtio_blk.rs`，基于 `virtio-drivers`，支持 DTB 发现、有界超时读写与落盘验收）；VisionFive2 SD 驱动待 M3 接入（`#3`）。
 - **官方测试入口**：宿主入口 [scripts/official_test.py](scripts/official_test.py) 已合入，保留比赛固定镜像的原始串口与运行日志（[TEST-001](specs/TEST-001.md)）。
+- **用户进程（#5）**：QEMU 单核运行磁盘中的 RISC-V ELF。用户任务可被时钟抢占，能创建子进程、执行另一个程序、通过管道通信并等待退出。运行 `make process-smoke` 可检查真实中断、用户异常隔离与页帧回收。启动文件由只读 Ext4 适配器提供，统一 VFS 与磁盘写入由 #7/#22 跟进。见 [CORE-001](specs/CORE-001.md)。
 
 接下来继续推进 **M1 最小用户态垂直闭环**（Trap/Timer/Syscall + 进程/ELF + Ext4 + 最小 VFS，跑通官方 `basic`），再依次推进 M2–M4（详见 [路线](docs/roadmap.md) 与 [任务导航](docs/backlog.md)）。
 
@@ -51,10 +52,10 @@ Focos/
 ├── rust-toolchain.toml                # 固定 Rust 版本、组件与目标
 ├── kernel/                            # Rust no_std 内核
 │   ├── Cargo.toml / build.rs          # 内核构建与平台配置
-│   └── src/                           # arch（架构）/ platform（板级）/ drivers（驱动）/ mm / block / hal
+│   └── src/                           # arch / platform / drivers / mm / block / hal / process（用户进程）
 ├── scripts/                           # 官方测试入口（official_test.py）、QEMU 冒烟与构建检查脚本
-├── specs/                             # 核心规格与区域赛交付范围（REGION-001 / TEST-001 等）
-├── tests/                             # 往届测例清单与固定来源提交
+├── specs/                             # 用户进程 CORE-001、测试入口 TEST-001 与区域赛范围 REGION-001 等
+├── tests/                             # 往届测例清单、固定来源与用户态验收程序
 └── docs/                              # 上手指南、架构设计、路线、实验与参考资料
 ```
 

@@ -8,6 +8,10 @@ use crate::mm::PAGE_SIZE;
 /// 启动阶段从 DTB 与链接符号汇总的平台内存、时钟与设备信息。
 #[derive(Debug, Clone)]
 pub struct BootInfo {
+    /// 固件 /chosen/bootargs 的副本，在分页开启后仍有效。
+    pub bootargs: alloc::string::String,
+    pub random_seed: Option<[u8; 32]>,
+    pub realtime: Option<(u64, u64)>,
     /// 完整物理 RAM 区间 `[ram_start, ram_end)`。
     pub ram: Range<usize>,
     /// 内核末尾之后可用于页帧分配的物理区间 `[usable_start, usable_end)`。
@@ -130,7 +134,33 @@ pub unsafe fn probe_boot_info(dtb_start: usize) -> BootInfo {
         }
     }
 
+    let random_seed = fdt
+        .find_node("/chosen")
+        .and_then(|n| n.property("rng-seed"))
+        .and_then(|p| p.value.get(..32))
+        .and_then(|bytes| bytes.try_into().ok());
+    let realtime = fdt
+        .find_compatible(&["google,goldfish-rtc"])
+        .and_then(|n| n.reg()?.next())
+        .filter(|r| {
+            r.size.is_some_and(|n| n >= 8) && (r.starting_address as usize).is_multiple_of(4)
+        })
+        .map(|r| {
+            // SAFETY: QEMU 固件提供该控制器的 MMIO，分页尚未开启。
+            (
+                unsafe { crate::drivers::goldfish_time_ns(r.starting_address as usize) },
+                crate::hal::read_time(),
+            )
+        });
     BootInfo {
+        random_seed,
+        realtime,
+        bootargs: fdt
+            .find_node("/chosen")
+            .and_then(|n| n.property("bootargs"))
+            .and_then(|p| p.as_str())
+            .unwrap_or_default()
+            .into(),
         ram,
         usable,
         code,

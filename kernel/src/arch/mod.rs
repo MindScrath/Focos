@@ -6,5 +6,5 @@ pub mod riscv64;
 #[cfg(target_arch = "riscv64")]
 pub use riscv64::{
     activate_satp, console_putchar, flush_tlb, flush_tlb_addr, local_irqs_enabled, read_time,
-    shutdown, with_local_irqs_disabled,
+    shutdown, sync_instruction_cache, with_local_irqs_disabled,
 };

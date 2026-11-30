@@ -104,3 +104,7 @@ Codex 核查固定上游 README、BusyBox/LTP judge 与镜像脚本，重新提�
 ## 2026-11-30：冲刺期策略重整、M0 底座瘦身重构与文档同步
 
 Antigravity（Gemini）辅助盘点项目进度与代码复杂度后，按负责人决策执行：合入官方测试入口 PR #64，关闭旧流程 PR #62/#66/#67，按 M0–M4 原生里程碑重排 Issues，通过 PR #68 切换至轻量冲刺协作规范，并通过 PR #69 完成 M0 底座瘦身重构（`+1,040 / -8,761`，接入 `buddy_system_allocator`/`fdt`/`spin`/`bitflags`，实现 O(1) 页帧分配、DTB 动态 128M/1G 内存与简洁 Sv39 页表，`make check` 全部通过）。本轮同步更新 `README.md`、`docs/backlog.md`、`docs/getting-started.md`、`docs/collaboration.md` 与 `docs/roadmap.md`，使仓库文档与最新里程碑和构建入口保持一致。尚未运行官方兼容测例，无兼容成绩新增。
+
+## 2026-11-30 单核用户进程与管道
+
+Codex 辅助实现并复核了 [CORE-001](../specs/CORE-001.md)。QEMU 8.2.2 上通过 `make check`，并实测了中断恢复、用户任务切换、退出回收和两套 BusyBox 的管道。固定比赛盘的默认入口因内层脚本缺少执行权限，两套 basic 均执行 0 项。显式用 `sh` 运行原脚本后，官方判分器对 musl 和 glibc 均给出 21/32 项完整通过、65/102 条断言通过。跨模块联调和真板验证待完成。

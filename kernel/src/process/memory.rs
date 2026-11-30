@@ -1,0 +1,617 @@
+//! 进程独占的数据页、按 ELF 段权限装载及 Linux 初始用户栈。
+use super::error::*;
+use crate::hal::UserContext;
+use crate::mm::address::USER_END;
+use crate::mm::{
+    self, FrameTracker, PAGE_SIZE, PTEFlags as Flags, PageTable, VirtAddr, VirtPageNum,
+};
+use alloc::{string::String, vec::Vec};
+use core::ops::Range;
+use elf::{ElfBytes, abi, endian::LittleEndian, file::Class};
+
+const STACK_TOP: usize = USER_END - PAGE_SIZE;
+const STACK_BASE: usize = STACK_TOP - 256 * 1024;
+const MMAP_END: usize = STACK_BASE - PAGE_SIZE;
+const ARG_MAX: usize = 128 * 1024;
+const USER_MIN: usize = 64 * 1024;
+
+/// 旧版 basic 把代码和数据放进同一 PT_LOAD。用已分配的 ELF 节缩小页权限；
+/// 代码与数据同页时使用 RX，写该页仍产生用户异常，不给用户可写可执行页。
+fn elf_page_flags(
+    elf: &ElfBytes<'_, LittleEndian>,
+    page: u64,
+    flags: Flags,
+) -> Result<(Flags, bool)> {
+    if !flags.contains(Flags::W | Flags::X) {
+        return Ok((flags, false));
+    }
+    let sections = elf.section_headers().ok_or(ENOEXEC)?;
+    let mut writable = false;
+    let mut executable = false;
+    for s in sections.iter() {
+        if s.sh_size == 0 || s.sh_flags & u64::from(abi::SHF_ALLOC) == 0 {
+            continue;
+        }
+        let end = s.sh_addr.checked_add(s.sh_size).ok_or(ENOEXEC)?;
+        if s.sh_addr < page + PAGE_SIZE as u64 && end > page {
+            writable |= s.sh_flags & u64::from(abi::SHF_WRITE) != 0;
+            executable |= s.sh_flags & u64::from(abi::SHF_EXECINSTR) != 0;
+        }
+    }
+    Ok((
+        if executable {
+            Flags::R | Flags::X
+        } else if writable {
+            Flags::R | Flags::W
+        } else {
+            Flags::R
+        },
+        executable && writable,
+    ))
+}
+
+struct Page {
+    vpn: VirtPageNum,
+    frame: FrameTracker,
+    flags: Flags,
+}
+
+struct LoadedElf<'a> {
+    entry: usize,
+    base: usize,
+    end: usize,
+    phdr: usize,
+    phent: usize,
+    phnum: usize,
+    interpreter: Option<&'a str>,
+}
+
+pub struct Memory {
+    table: PageTable,
+    pages: Vec<Page>,
+    heap_base: usize,
+    brk: usize,
+    /// 主程序的混合页先供解释器重定位，首次取指时完成 RW -> RX 的单向切换。
+    relocation_pages: Vec<VirtPageNum>,
+}
+
+impl Memory {
+    fn empty() -> Result<Self> {
+        Ok(Self {
+            table: PageTable::new_user(mm::kernel_root_ppn()).ok_or(ENOMEM)?,
+            pages: Vec::new(),
+            heap_base: 0,
+            brk: 0,
+            relocation_pages: Vec::new(),
+        })
+    }
+
+    pub fn token(&self) -> usize {
+        self.table.token()
+    }
+
+    pub fn resident_kib(&self) -> u64 {
+        (self.pages.len() * (PAGE_SIZE / 1024)) as u64
+    }
+
+    fn index(&self, vpn: VirtPageNum) -> core::result::Result<usize, usize> {
+        self.pages.binary_search_by_key(&vpn, |p| p.vpn)
+    }
+
+    fn insert(&mut self, vpn: VirtPageNum, flags: Flags) -> Result<()> {
+        let address = vpn.start_addr().0;
+        if !(USER_MIN..USER_END).contains(&address) {
+            return Err(EINVAL);
+        }
+        let at = self.index(vpn).err().ok_or(EINVAL)?;
+        self.pages.try_reserve(1).map_err(|_| ENOMEM)?;
+        let frame = mm::alloc_frame().ok_or(ENOMEM)?;
+        let pte_flags = if flags.is_empty() { Flags::R } else { flags };
+        if !self.table.map(vpn, frame.ppn, pte_flags | Flags::U) {
+            return Err(ENOMEM);
+        }
+        if flags.is_empty() {
+            assert!(self.table.unmap(vpn));
+        }
+        self.pages.insert(at, Page { vpn, frame, flags });
+        Ok(())
+    }
+
+    pub fn fork(&self) -> Result<Self> {
+        let mut new = Self::empty()?;
+        new.heap_base = self.heap_base;
+        new.brk = self.brk;
+        new.relocation_pages = self.relocation_pages.clone();
+        new.pages
+            .try_reserve_exact(self.pages.len())
+            .map_err(|_| ENOMEM)?;
+        for page in &self.pages {
+            new.insert(page.vpn, page.flags)?;
+            let dest = new.pages.last().ok_or(ENOMEM)?;
+            // SAFETY: 两个 RAII 句柄分别拥有父/子物理页，内核恒等映射有效。
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    page.frame.ppn.start_addr().0 as *const u8,
+                    dest.frame.ppn.start_addr().0 as *mut u8,
+                    PAGE_SIZE,
+                );
+            }
+        }
+        // fork 的代码页也使用新物理帧；同一 hart 可能已执行过该帧的旧内容。
+        crate::hal::sync_instruction_cache();
+        Ok(new)
+    }
+
+    fn map_elf<'a>(&mut self, bytes: &'a [u8], dyn_base: usize) -> Result<LoadedElf<'a>> {
+        let elf = ElfBytes::<LittleEndian>::minimal_parse(bytes).map_err(|_| ENOEXEC)?;
+        if elf.ehdr.class != Class::ELF64 || elf.ehdr.e_machine != crate::hal::ELF_MACHINE {
+            return Err(ENOEXEC);
+        }
+        let base: usize = match elf.ehdr.e_type {
+            abi::ET_EXEC => 0,
+            abi::ET_DYN => dyn_base,
+            _ => return Err(ENOEXEC),
+        };
+        let entry = base.checked_add(elf.ehdr.e_entry as usize).ok_or(ENOEXEC)?;
+        let headers = elf.segments().ok_or(ENOEXEC)?;
+        let relocatable = headers.iter().any(|h| h.p_type == abi::PT_INTERP);
+        let space = self;
+        let mut image_end = 0;
+        let mut interpreter = None;
+        // 同一 ELF 的段可以共享一页，解释器不能覆盖主程序已发布的页。
+        let occupied: Vec<_> = space.pages.iter().map(|p| p.vpn).collect();
+        let mut phdr = 0;
+        let mut has_entry = false;
+        for segment in headers.iter() {
+            if segment.p_type == abi::PT_INTERP {
+                let data = elf.segment_data(&segment).map_err(|_| ENOEXEC)?;
+                let path = core::ffi::CStr::from_bytes_with_nul(data)
+                    .map_err(|_| ENOEXEC)?
+                    .to_str()
+                    .map_err(|_| ENOEXEC)?;
+                if !path.starts_with('/') || interpreter.replace(path).is_some() {
+                    return Err(ENOEXEC);
+                }
+                continue;
+            }
+            if segment.p_type != abi::PT_LOAD {
+                continue;
+            }
+            if segment.p_filesz > segment.p_memsz {
+                return Err(ENOEXEC);
+            }
+            if segment.p_memsz == 0 {
+                continue;
+            }
+            let begin = base.checked_add(segment.p_vaddr as usize).ok_or(ENOEXEC)?;
+            let end = begin.checked_add(segment.p_memsz as usize).ok_or(ENOEXEC)?;
+            if begin < USER_MIN
+                || end > MMAP_END
+                || (segment.p_align > 1
+                    && (!segment.p_align.is_power_of_two()
+                        || segment.p_vaddr % segment.p_align != segment.p_offset % segment.p_align))
+            {
+                return Err(ENOEXEC);
+            }
+            let mut flags = Flags::empty();
+            if segment.p_flags & abi::PF_R != 0 {
+                flags |= Flags::R;
+            }
+            if segment.p_flags & abi::PF_W != 0 {
+                flags |= Flags::R | Flags::W;
+            }
+            if segment.p_flags & abi::PF_X != 0 {
+                flags |= Flags::X;
+            }
+            if flags.is_empty() {
+                return Err(ENOEXEC);
+            }
+            let data = elf.segment_data(&segment).map_err(|_| ENOEXEC)?;
+            has_entry |= (begin..end).contains(&entry) && flags.contains(Flags::X);
+            let file_end = segment
+                .p_offset
+                .checked_add(segment.p_filesz)
+                .ok_or(ENOEXEC)?;
+            let ph_end = elf
+                .ehdr
+                .e_phoff
+                .checked_add(u64::from(elf.ehdr.e_phentsize) * u64::from(elf.ehdr.e_phnum))
+                .ok_or(ENOEXEC)?;
+            if elf.ehdr.e_phoff >= segment.p_offset && ph_end <= file_end {
+                phdr = begin + (elf.ehdr.e_phoff - segment.p_offset) as usize;
+            }
+            for n in begin / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
+                let vpn = VirtPageNum(n);
+                let (mut flags, mixed) =
+                    elf_page_flags(&elf, (n * PAGE_SIZE - base) as u64, flags)?;
+                if mixed && relocatable {
+                    flags = Flags::R | Flags::W;
+                    if !space.relocation_pages.contains(&vpn) {
+                        space.relocation_pages.push(vpn);
+                    }
+                }
+                if occupied.binary_search(&vpn).is_ok() {
+                    return Err(ENOEXEC);
+                }
+                if let Ok(i) = space.index(vpn) {
+                    let p = &mut space.pages[i];
+                    p.flags |= flags;
+                    if p.flags.contains(Flags::X) {
+                        p.flags.remove(Flags::W);
+                    }
+                    if !space.table.map(vpn, p.frame.ppn, p.flags | Flags::U) {
+                        return Err(ENOEXEC);
+                    }
+                } else {
+                    space.insert(vpn, flags)?;
+                }
+                let page = &space.pages[space.index(vpn).map_err(|_| ENOEXEC)?];
+                let addr = n * PAGE_SIZE;
+                let lo = begin.max(addr);
+                let hi = end.min(addr + PAGE_SIZE);
+                let data_end = (begin + data.len()).clamp(lo, hi);
+                // SAFETY: 当前正在构造未发布的独占页，填充文件数据及段尾 BSS。
+                let dest = unsafe { page.frame.ppn.as_bytes_mut() };
+                if lo < data_end {
+                    dest[lo - addr..data_end - addr]
+                        .copy_from_slice(&data[lo - begin..data_end - begin]);
+                }
+                dest[data_end - addr..hi - addr].fill(0);
+            }
+            image_end = image_end.max(end.next_multiple_of(PAGE_SIZE));
+        }
+        if !has_entry
+            || !space.index(VirtAddr(entry).floor()).is_ok_and(|i| {
+                space.pages[i].flags.contains(Flags::X)
+                    || space.relocation_pages.contains(&space.pages[i].vpn)
+            })
+        {
+            return Err(ENOEXEC);
+        }
+        Ok(LoadedElf {
+            entry,
+            base,
+            end: image_end,
+            phdr,
+            phent: elf.ehdr.e_phentsize as usize,
+            phnum: elf.ehdr.e_phnum as usize,
+            interpreter,
+        })
+    }
+
+    pub fn load(
+        fs: &dyn super::files::ProgramFiles,
+        name: &str,
+        bytes: &[u8],
+        argv: &[String],
+        env: &[String],
+    ) -> Result<(Self, UserContext)> {
+        let mut space = Self::empty()?;
+        let image = space.map_elf(bytes, 0x40_0000)?;
+        space.heap_base = image.end;
+        space.brk = image.end;
+        let (entry, loader_base) = if let Some(path) = image.interpreter {
+            let loader = fs.executable(path)?;
+            let ld = space.map_elf(&loader, 0x4000_0000)?;
+            if ld.interpreter.is_some() {
+                return Err(ENOEXEC);
+            }
+            (ld.entry, ld.base)
+        } else {
+            (image.entry, 0)
+        };
+        space.allocate(STACK_BASE..STACK_TOP, Flags::R | Flags::W)?;
+        let mut cursor = STACK_TOP;
+        let mut words = Vec::new();
+        let mut random = [0u8; 16];
+        let random_addr = if super::runtime::random(&mut random) {
+            cursor -= random.len();
+            space.write(cursor, &random)?;
+            Some(cursor)
+        } else {
+            None
+        };
+        cursor = cursor
+            .checked_sub(name.len() + 1)
+            .filter(|p| *p >= STACK_BASE)
+            .ok_or(E2BIG)?;
+        space.write(cursor, name.as_bytes())?;
+        let execfn = cursor;
+        words.push(argv.len());
+        for group in [argv, env] {
+            for arg in group {
+                cursor = cursor
+                    .checked_sub(arg.len() + 1)
+                    .filter(|p| *p >= STACK_BASE)
+                    .ok_or(E2BIG)?;
+                space.write(cursor, arg.as_bytes()).map_err(|_| E2BIG)?;
+                words.push(cursor);
+            }
+            words.push(0);
+        }
+        if image.phdr != 0 {
+            words.extend([3, image.phdr, 4, image.phent, 5, image.phnum]);
+        }
+        if let Some(addr) = random_addr {
+            words.extend([25, addr]);
+        }
+        words.extend([
+            6,
+            PAGE_SIZE,
+            7,
+            loader_base,
+            9,
+            image.entry,
+            11,
+            0,
+            12,
+            0,
+            13,
+            0,
+            14,
+            0,
+            16,
+            crate::hal::USER_HWCAP,
+            17,
+            100,
+            23,
+            0,
+            31,
+            execfn,
+            0,
+            0,
+        ]);
+        let sp = cursor.checked_sub(words.len() * 8).ok_or(E2BIG)? & !15;
+        if sp < STACK_BASE {
+            return Err(E2BIG);
+        }
+        for (i, word) in words.iter().enumerate() {
+            space.write(sp + i * 8, &word.to_le_bytes())?;
+        }
+        // 新写入的可执行物理页将在同一 hart 取指。
+        crate::hal::sync_instruction_cache();
+        Ok((space, UserContext::new(entry, sp)))
+    }
+
+    pub fn check(&self, addr: usize, len: usize, writable: bool) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr
+            .checked_add(len)
+            .filter(|v| *v <= USER_END)
+            .ok_or(EFAULT)?;
+        let flags = if writable { Flags::W } else { Flags::R };
+        for n in addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
+            let i = self.index(VirtPageNum(n)).map_err(|_| EFAULT)?;
+            if !self.pages[i].flags.contains(flags) {
+                return Err(EFAULT);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish_relocation(&mut self, address: usize) -> bool {
+        if !self.relocation_pages.contains(&VirtAddr(address).floor()) {
+            return false;
+        }
+        let pending = core::mem::take(&mut self.relocation_pages);
+        for vpn in pending {
+            let i = self.index(vpn).expect("staged ELF page missing");
+            let page = &mut self.pages[i];
+            page.flags = Flags::R | Flags::X;
+            assert!(self.table.map(vpn, page.frame.ppn, page.flags | Flags::U));
+        }
+        // 解释器刚写过数据/重定位，重新取指前保证本 hart I/D 可见。
+        crate::hal::sync_instruction_cache();
+        true
+    }
+
+    pub fn read(&self, addr: usize, dst: &mut [u8]) -> Result<()> {
+        self.table.copy_from_user(addr, dst).map_err(|_| EFAULT)
+    }
+
+    pub fn write(&self, addr: usize, src: &[u8]) -> Result<()> {
+        self.table.copy_to_user(addr, src).map_err(|_| EFAULT)
+    }
+
+    pub fn string(&self, addr: usize, limit: usize) -> Result<String> {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 128];
+        while bytes.len() < limit {
+            let at = addr.checked_add(bytes.len()).ok_or(EFAULT)?;
+            let count = (limit - bytes.len())
+                .min(PAGE_SIZE - VirtAddr(at).page_offset())
+                .min(buf.len());
+            self.read(at, &mut buf[..count])?;
+            if let Some(n) = buf[..count].iter().position(|b| *b == 0) {
+                bytes.extend_from_slice(&buf[..n]);
+                return String::from_utf8(bytes).map_err(|_| EINVAL);
+            }
+            bytes.extend_from_slice(&buf[..count]);
+        }
+        Err(ENAMETOOLONG)
+    }
+
+    pub fn strings(&self, base: usize, budget: &mut usize) -> Result<Vec<String>> {
+        let mut values = Vec::new();
+        if base == 0 {
+            return Ok(values);
+        }
+        let mut at = base;
+        loop {
+            let mut ptr = [0; 8];
+            self.read(at, &mut ptr)?;
+            let addr = usize::from_le_bytes(ptr);
+            if addr == 0 {
+                return Ok(values);
+            }
+            let text = self
+                .string(addr, ARG_MAX.saturating_sub(*budget))
+                .map_err(|e| if e == ENAMETOOLONG { E2BIG } else { e })?;
+            *budget += text.len() + 9;
+            if *budget > ARG_MAX {
+                return Err(E2BIG);
+            }
+            values.push(text);
+            at = at.checked_add(8).ok_or(EFAULT)?;
+        }
+    }
+
+    fn allocate(&mut self, range: Range<usize>, flags: Flags) -> Result<()> {
+        let first = range.start / PAGE_SIZE;
+        let end = range.end.div_ceil(PAGE_SIZE);
+        if end - first > mm::available_frames() {
+            return Err(ENOMEM);
+        }
+        self.pages.try_reserve(end - first).map_err(|_| ENOMEM)?;
+        for n in first..end {
+            if let Err(e) = self.insert(VirtPageNum(n), flags) {
+                self.release(first * PAGE_SIZE..n * PAGE_SIZE);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, range: Range<usize>) {
+        self.relocation_pages
+            .retain(|vpn| !range.contains(&vpn.start_addr().0));
+        let lo = self
+            .pages
+            .partition_point(|p| p.vpn.0 < range.start / PAGE_SIZE);
+        let hi = self
+            .pages
+            .partition_point(|p| p.vpn.0 < range.end.div_ceil(PAGE_SIZE));
+        for p in self.pages.drain(lo..hi) {
+            if !p.flags.is_empty() {
+                assert!(self.table.unmap(p.vpn));
+            }
+        }
+    }
+
+    pub fn brk(&mut self, requested: usize) -> usize {
+        if (self.heap_base..MMAP_END).contains(&requested) {
+            let old = self.brk.next_multiple_of(PAGE_SIZE);
+            let new = requested.next_multiple_of(PAGE_SIZE);
+            if new < old {
+                self.release(new..old);
+            }
+            if new <= old || self.allocate(old..new, Flags::R | Flags::W).is_ok() {
+                self.brk = requested;
+            }
+        }
+        self.brk
+    }
+
+    pub fn anonymous(&mut self, hint: usize, len: usize, prot: usize) -> Result<usize> {
+        if prot & 6 == 6 {
+            return Err(EACCES);
+        }
+        if len == 0 || prot & !7 != 0 {
+            return Err(EINVAL);
+        }
+        let len = len.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
+        let floor = self.brk.next_multiple_of(PAGE_SIZE);
+        let free = |lo: usize, hi: usize| {
+            !self
+                .pages
+                .iter()
+                .any(|p| (lo..hi).contains(&p.vpn.start_addr().0))
+        };
+        let hint = hint & !(PAGE_SIZE - 1);
+        let mut top = MMAP_END;
+        let addr = if hint >= floor
+            && hint
+                .checked_add(len)
+                .is_some_and(|end| end <= top && free(hint, end))
+        {
+            hint
+        } else {
+            for p in self.pages.iter().rev() {
+                let at = p.vpn.start_addr().0;
+                if at >= top {
+                    continue;
+                }
+                if at < floor || top - (at + PAGE_SIZE) >= len {
+                    break;
+                }
+                top = at;
+            }
+            top.checked_sub(len)
+                .filter(|lo| *lo >= floor)
+                .ok_or(ENOMEM)?
+        };
+        let mut flags = Flags::empty();
+        if prot & 3 != 0 {
+            flags |= Flags::R;
+        }
+        if prot & 2 != 0 {
+            flags |= Flags::W;
+        }
+        if prot & 4 != 0 {
+            flags |= Flags::X;
+        }
+        self.allocate(addr..addr + len, flags)?;
+        if flags.contains(Flags::X) {
+            crate::hal::sync_instruction_cache();
+        }
+        Ok(addr)
+    }
+
+    pub fn munmap(&mut self, addr: usize, len: usize) -> Result<()> {
+        let end = addr
+            .checked_add(len)
+            .filter(|v| *v <= USER_END)
+            .ok_or(EINVAL)?;
+        if !addr.is_multiple_of(PAGE_SIZE) || len == 0 {
+            return Err(EINVAL);
+        }
+        self.release(addr..end);
+        Ok(())
+    }
+
+    pub fn protect(&mut self, addr: usize, len: usize, prot: usize) -> Result<()> {
+        if prot & 6 == 6 {
+            return Err(EACCES);
+        }
+        if !addr.is_multiple_of(PAGE_SIZE) || prot & !7 != 0 {
+            return Err(EINVAL);
+        }
+        let end = addr
+            .checked_add(len)
+            .filter(|v| *v <= USER_END)
+            .ok_or(ENOMEM)?;
+        let range = addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
+        for n in range.clone() {
+            self.index(VirtPageNum(n)).map_err(|_| ENOMEM)?;
+        }
+        self.relocation_pages.retain(|vpn| !range.contains(&vpn.0));
+        let mut flags = Flags::empty();
+        if prot & 3 != 0 {
+            flags |= Flags::R;
+        }
+        if prot & 2 != 0 {
+            flags |= Flags::W;
+        }
+        if prot & 4 != 0 {
+            flags |= Flags::X;
+        }
+        for n in range {
+            let i = self.index(VirtPageNum(n)).map_err(|_| ENOMEM)?;
+            let page = &mut self.pages[i];
+            if flags.is_empty() {
+                if !page.flags.is_empty() {
+                    assert!(self.table.unmap(page.vpn));
+                }
+            } else {
+                assert!(self.table.map(page.vpn, page.frame.ppn, flags | Flags::U));
+            }
+            page.flags = flags;
+        }
+        if flags.contains(Flags::X) {
+            crate::hal::sync_instruction_cache();
+        }
+        Ok(())
+    }
+}

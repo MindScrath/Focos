@@ -1,0 +1,518 @@
+//! RISC-V Linux 系统调用分派。阻塞时保留 ecall，唤醒后重新验证参数与资源。
+use super::{
+    Action, Scheduler, Task, Wait,
+    error::*,
+    fd::{NONBLOCK, PIPE_BUF},
+    files::Info,
+    load_program,
+};
+use crate::hal;
+use alloc::{rc::Rc, vec::Vec};
+use core::cell::RefCell;
+
+impl Scheduler<'_> {
+    pub(super) fn syscall(
+        &mut self,
+        task: &mut Task,
+        number: usize,
+        args: [usize; 6],
+    ) -> Result<Action> {
+        let [a, b, c, d, e, f] = args;
+        let result = match number {
+            17 => {
+                // getcwd
+                let len = task.cwd.len() + 1;
+                if len > b {
+                    return Err(ERANGE);
+                }
+                let mem = task.memory.borrow();
+                mem.check(a, len, true)?;
+                mem.write(a, task.cwd.as_bytes())?;
+                mem.write(a + len - 1, &[0])?;
+                len
+            }
+            23 => task.fds.dup(a, 0, false)?,
+            24 => task.fds.dup3(a, b, c)?,
+            25 => task.fds.fcntl(a, b, c)?,
+            29 => {
+                task.fds.get(a)?;
+                return Err(ENOTTY);
+            }
+            48 | 439 => {
+                // faccessat / faccessat2
+                if c & !7 != 0 || (number == 439 && d != 0) {
+                    return Err(EINVAL);
+                }
+                let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                let info = self.fs.info(&path)?;
+                if c & 2 != 0 {
+                    return Err(EROFS);
+                }
+                if c & 1 != 0 && info.mode & 0o111 == 0 {
+                    return Err(EACCES);
+                }
+                0
+            }
+            49 => {
+                let path =
+                    task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
+                if !self.fs.info(&path)?.directory() {
+                    return Err(ENOTDIR);
+                }
+                task.cwd = self.fs.canonical(&path)?;
+                0
+            }
+            56 => {
+                let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                task.fds.open(self.fs, &path, c)?
+            }
+            57 => {
+                task.fds.close(a)?;
+                0
+            }
+            59 => {
+                let mem = task.memory.borrow();
+                mem.check(a, 8, true)?;
+                let [read, write] = task.fds.pipe(b)?;
+                mem.write(a, &read.to_le_bytes())?;
+                mem.write(a + 4, &write.to_le_bytes())?;
+                0
+            }
+            61 => {
+                // getdents64 需要每个目录项的 inode 编号，由完整 VFS 提供。
+                task.fds.get(a)?.path()?;
+                return Err(EOPNOTSUPP);
+            }
+            62 => task.fds.get(a)?.seek(b as i64, c)?,
+            63 | 64 => return io(task, a, &[(b, c)], number == 64),
+            65 | 66 => {
+                task.fds.get(a)?;
+                if c > 1024 {
+                    return Err(EINVAL);
+                }
+                let mut vectors = Vec::new();
+                vectors.try_reserve_exact(c).map_err(|_| ENOMEM)?;
+                for idx in 0..c {
+                    let mut pair = [0u8; 16];
+                    let ptr = b.checked_add(idx * 16).ok_or(EFAULT)?;
+                    task.memory.borrow().read(ptr, &mut pair)?;
+                    let addr = usize::from_le_bytes(pair[..8].try_into().unwrap());
+                    let len = usize::from_le_bytes(pair[8..].try_into().unwrap());
+                    vectors.push((addr, len));
+                }
+                return io(task, a, &vectors, number == 66);
+            }
+            79 => {
+                self.info_at(task, a, b, d)?;
+                return Err(EOPNOTSUPP);
+            }
+            80 => {
+                task.fds.get(a)?;
+                // fstat 的旧 ABI 无法标记缺失字段；不要伪造磁盘 inode 或链接数。
+                return Err(EOPNOTSUPP);
+            }
+            93 | 94 => return Ok(Action::Exit(((a as i32) & 255) << 8)),
+            96 => {
+                task.clear_tid = a;
+                task.pid
+            }
+            101 => {
+                let mut time = [0u8; 16];
+                task.memory.borrow().read(a, &mut time)?;
+                let sec = i64::from_le_bytes(time[..8].try_into().unwrap());
+                let ns = i64::from_le_bytes(time[8..].try_into().unwrap());
+                if sec < 0 || !(0..1_000_000_000).contains(&ns) {
+                    return Err(EINVAL);
+                }
+                let ticks = ((sec as u128 * 1_000_000_000 + ns as u128)
+                    * u128::from(self.timer.frequency))
+                .div_ceil(1_000_000_000);
+                let until =
+                    hal::read_time().saturating_add(u64::try_from(ticks).map_err(|_| EINVAL)?);
+                return Ok(Action::Block(Wait::Until(until)));
+            }
+            113 => {
+                if matches!(a, 0 | 5) {
+                    let ns = super::runtime::realtime_ns().ok_or(ENOSYS)?;
+                    time_pair(task, b, ns / 1_000_000_000, ns % 1_000_000_000)?;
+                    return Ok(Action::Return(0));
+                }
+                // CLOCK_MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE, BOOTTIME
+                let ticks = match a {
+                    1 | 4 | 6 | 7 => hal::read_time(),
+                    2 | 3 => task.usage.user.saturating_add(task.usage.system),
+                    _ => return Err(EINVAL),
+                };
+                self.write_time(task, b, ticks, 1_000_000_000)?;
+                0
+            }
+            124 => return Ok(Action::Yield),
+            134 => {
+                signal_action(task, a, b, c, d)?;
+                0
+            }
+            135 => {
+                if d != 8 {
+                    return Err(EINVAL);
+                }
+                let mem = task.memory.borrow();
+                let old = task.signal_mask;
+                let mut new = old;
+                if b != 0 {
+                    let mut buf = [0u8; 8];
+                    mem.read(b, &mut buf)?;
+                    let bits = u64::from_le_bytes(buf);
+                    new = match a {
+                        0 => old | bits,
+                        1 => old & !bits,
+                        2 => bits,
+                        _ => return Err(EINVAL),
+                    };
+                    new &= !((1 << 8) | (1 << 18));
+                }
+                if c != 0 {
+                    mem.check(c, 8, true)?;
+                    mem.write(c, &old.to_le_bytes())?;
+                }
+                task.signal_mask = new;
+                0
+            }
+            153 => {
+                let clock = |ticks: u64| {
+                    (u128::from(ticks) * 100 / u128::from(self.timer.frequency)) as u64
+                };
+                if a != 0 {
+                    let times = [
+                        task.usage.user,
+                        task.usage.system,
+                        task.children_usage.user,
+                        task.children_usage.system,
+                    ]
+                    .map(|ticks| clock(ticks).to_le_bytes());
+                    task.memory.borrow().write(a, times.as_flattened())?;
+                }
+                clock(hal::read_time()) as usize
+            }
+            154 => {
+                self.set_group(task, a, b)?;
+                0
+            }
+            155 => {
+                if a == 0 || a == task.pid {
+                    task.group
+                } else {
+                    self.live()
+                        .find(|t| t.pid == a)
+                        .map(|t| t.group)
+                        .or_else(|| self.zombies.iter().find(|z| z.pid == a).map(|z| z.group))
+                        .ok_or(ESRCH)?
+                }
+            }
+            160 => {
+                let mut data = [0u8; 65 * 6];
+                // release 表示 RISC-V Linux 用户 ABI 目标，version 保留 FocOS 自身版本。
+                for (i, text) in [
+                    "FocOS",
+                    "focos",
+                    "4.15.0-focos",
+                    "FocOS 0.1",
+                    hal::MACHINE_NAME,
+                    "",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    data[i * 65..i * 65 + text.len()].copy_from_slice(text.as_bytes());
+                }
+                task.memory.borrow().write(a, &data)?;
+                0
+            }
+            165 => {
+                let usage = match a as isize {
+                    0 | 1 => &task.usage,
+                    -1 => &task.children_usage,
+                    _ => return Err(EINVAL),
+                };
+                usage.write(&task.memory.borrow(), b, self.timer.frequency)?;
+                0
+            }
+            169 => {
+                if a != 0 {
+                    let ns = super::runtime::realtime_ns().ok_or(ENOSYS)?;
+                    time_pair(task, a, ns / 1_000_000_000, (ns % 1_000_000_000) / 1000)?;
+                }
+                if b != 0 {
+                    task.memory.borrow().write(b, &[0; 8])?;
+                }
+                0
+            }
+            172 | 178 => task.pid,
+            173 => task.parent,
+            174..=177 => 0, // 启动进程与子进程使用同一组 root UID/GID。
+            214 => task.memory.borrow_mut().brk(a),
+            215 => {
+                task.memory.borrow_mut().munmap(a, b)?;
+                0
+            }
+            220 => return self.fork(task, args),
+            221 => {
+                let mem = task.memory.borrow();
+                let path = task.path((-100isize) as usize, &mem.string(a, 4096)?)?;
+                let mut budget = 0;
+                let argv = mem.strings(b, &mut budget)?;
+                let env = mem.strings(c, &mut budget)?;
+                drop(mem);
+                let (memory, context) = load_program(self.fs, &path, argv, &env)?;
+                task.memory = Rc::new(RefCell::new(memory));
+                task.context = context;
+                task.clear_tid = 0;
+                task.did_exec = true;
+                task.signal_actions.retain(|_, action| {
+                    action.flags = 0;
+                    action.mask = 0;
+                    action.handler == 1
+                });
+                task.fds.on_exec();
+                return Ok(Action::Exec);
+            }
+            222 => {
+                // 当前支持私有匿名映射。文件映射与共享写回交给完整 VFS。
+                if d & 0x23 != 0x22
+                    || d & !(0x22 | 0x20000 | 0x4000) != 0
+                    || f != 0
+                    || e != usize::MAX
+                {
+                    return Err(ENOSYS);
+                }
+                task.memory.borrow_mut().anonymous(a, b, c)?
+            }
+            226 => {
+                task.memory.borrow_mut().protect(a, b, c)?;
+                0
+            }
+            260 => return self.wait4(task, args),
+            278 => {
+                if c & !3 != 0 {
+                    return Err(EINVAL);
+                }
+                let mut buffer = [0; 256];
+                let n = b.min(buffer.len());
+                let mem = task.memory.borrow();
+                mem.check(a, n, true)?;
+                if !super::runtime::random(&mut buffer[..n]) {
+                    return Err(EAGAIN);
+                }
+                mem.write(a, &buffer[..n])?;
+                n
+            }
+            291 => {
+                // statx 的结果掩码可准确标记启动文件源已提供的字段。
+                if d & 0x8000_0000 != 0 || c & 0x6000 == 0x6000 {
+                    return Err(EINVAL);
+                }
+                let info = self.info_at(task, a, b, c & !0x6000)?;
+                statx(task, e, info)?;
+                0
+            }
+            _ => return Err(ENOSYS),
+        };
+        Ok(Action::Return(result))
+    }
+
+    fn info_at(&self, task: &Task, dirfd: usize, address: usize, flags: usize) -> Result<Info> {
+        const NOFOLLOW: usize = 0x100;
+        const EMPTY_PATH: usize = 0x1000;
+        if flags & !(NOFOLLOW | 0x800 | EMPTY_PATH) != 0 {
+            return Err(EINVAL);
+        }
+        let name = task.memory.borrow().string(address, 4096)?;
+        if name.is_empty() && flags & EMPTY_PATH != 0 {
+            return if dirfd as isize == -100 {
+                self.fs.info(&task.cwd)
+            } else {
+                Ok(task.fds.get(dirfd)?.info)
+            };
+        }
+        let path = task.path(dirfd, &name)?;
+        if flags & NOFOLLOW != 0 {
+            self.fs.symlink_info(&path)
+        } else {
+            self.fs.info(&path)
+        }
+    }
+
+    fn set_group(&mut self, task: &mut Task, pid: usize, pgid: usize) -> Result<()> {
+        let pid = if pid == 0 { task.pid } else { pid };
+        if (pgid as i32) < 0 {
+            return Err(EINVAL);
+        }
+        let group = if pgid == 0 { pid } else { pgid };
+        let exists = group == pid
+            || group == task.group
+            || self.live().any(|t| t.group == group)
+            || self.zombies.iter().any(|z| z.group == group);
+        let target = if pid == task.pid {
+            &mut task.group
+        } else {
+            let (parent, did_exec, group) = self
+                .ready
+                .iter_mut()
+                .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                .find(|t| t.pid == pid)
+                .map(|t| (t.parent, t.did_exec, &mut t.group))
+                .or_else(|| {
+                    self.zombies
+                        .iter_mut()
+                        .find(|z| z.pid == pid)
+                        .map(|z| (z.parent, z.did_exec, &mut z.group))
+                })
+                .ok_or(ESRCH)?;
+            if parent != task.pid {
+                return Err(ESRCH);
+            }
+            if did_exec {
+                return Err(EACCES);
+            }
+            group
+        };
+        if pid == 1 || !exists {
+            return Err(EPERM);
+        }
+        *target = group;
+        Ok(())
+    }
+
+    fn write_time(&self, task: &Task, address: usize, ticks: u64, unit: u64) -> Result<()> {
+        let freq = self.timer.frequency;
+        let mut data = [0u8; 16];
+        data[..8].copy_from_slice(&(ticks / freq).to_le_bytes());
+        let frac = (u128::from(ticks % freq) * u128::from(unit) / u128::from(freq)) as u64;
+        data[8..].copy_from_slice(&frac.to_le_bytes());
+        task.memory.borrow().write(address, &data)
+    }
+}
+
+fn io(task: &Task, fd: usize, vectors: &[(usize, usize)], write: bool) -> Result<Action> {
+    let file = task.fds.get(fd)?;
+    let mem = task.memory.borrow();
+    let len = vectors.iter().try_fold(0usize, |n, &(_, size)| {
+        n.checked_add(size)
+            .filter(|v| *v <= isize::MAX as usize)
+            .ok_or(EINVAL)
+    })?;
+    let mut buf = [0u8; PIPE_BUF];
+    let mut filled = 0;
+    for &(addr, size) in vectors {
+        let n = size.min(buf.len() - filled);
+        if write {
+            mem.read(addr, &mut buf[filled..filled + n])?;
+        } else {
+            mem.check(addr, n, true)?;
+        }
+        filled += n;
+        if filled == buf.len() {
+            break;
+        }
+    }
+    // 整次 writev 参与 PIPE_BUF 的原子性判断；阻塞重试前没有写入任何前缀。
+    if len != 0 && !file.ready(write, len) {
+        return if file.flags() & NONBLOCK != 0 {
+            Err(EAGAIN)
+        } else {
+            Ok(Action::Block(Wait::Io { fd, write, len }))
+        };
+    }
+    let n = if write {
+        file.write(&buf[..filled])?
+    } else {
+        let n = file.read(&mut buf[..filled])?;
+        let mut copied = 0;
+        for &(addr, size) in vectors {
+            if copied == n {
+                break;
+            }
+            let count = size.min(n - copied);
+            mem.write(addr, &buf[copied..copied + count])?;
+            copied += count;
+        }
+        n
+    };
+    Ok(Action::Return(n))
+}
+
+fn time_pair(task: &Task, address: usize, seconds: u64, fraction: u64) -> Result<()> {
+    let mut data = [0; 16];
+    data[..8].copy_from_slice(&seconds.to_le_bytes());
+    data[8..].copy_from_slice(&fraction.to_le_bytes());
+    task.memory.borrow().write(address, &data)
+}
+
+fn statx(task: &Task, address: usize, info: Info) -> Result<()> {
+    let mut data = [0u8; 256];
+    // TYPE, MODE, UID, GID, SIZE；Ext4 文件和目录额外提供 ATIME 与 MTIME。
+    let mut mask = 0x21bu32;
+    if matches!(info.mode & 0o170000, 0o040000 | 0o100000 | 0o120000) {
+        mask |= 0x60;
+    }
+    data[..4].copy_from_slice(&mask.to_le_bytes());
+    data[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    data[20..24].copy_from_slice(&info.uid.to_le_bytes());
+    data[24..28].copy_from_slice(&info.gid.to_le_bytes());
+    data[28..30].copy_from_slice(&(info.mode as u16).to_le_bytes());
+    data[40..48].copy_from_slice(&info.size.to_le_bytes());
+    for (offset, (sec, nsec)) in [(64, info.accessed), (112, info.modified)] {
+        data[offset..offset + 8].copy_from_slice(&sec.to_le_bytes());
+        data[offset + 8..offset + 12].copy_from_slice(&nsec.to_le_bytes());
+    }
+    task.memory.borrow().write(address, &data)
+}
+
+fn signal_action(
+    task: &mut Task,
+    signal: usize,
+    new: usize,
+    old: usize,
+    size: usize,
+) -> Result<()> {
+    if !(1..=64).contains(&signal) || size != 8 {
+        return Err(EINVAL);
+    }
+    let mem = task.memory.borrow();
+    let previous = task.signal_action(signal);
+    let update = if new == 0 {
+        None
+    } else {
+        if signal == 9 || signal == 19 {
+            return Err(EINVAL);
+        }
+        let mut data = [0; 24];
+        mem.read(new, &mut data)?;
+        let mut action = hal::UserSignalAction::decode(data);
+        // 用户回调及信号帧归 #23。这里只接受默认或忽略处置。
+        if action.handler > 1 {
+            return Err(ENOSYS);
+        }
+        // RV64 通用 SA_* 位。没有用户回调时，回调专用标志只参与查询。
+        if action.flags & !0xd800_0007 != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        action.mask &= !((1 << 8) | (1 << 18)); // SIGKILL / SIGSTOP
+        Some(action)
+    };
+    if old != 0 {
+        let bytes = previous.encode();
+        mem.check(old, bytes.len(), true)?;
+        mem.write(old, &bytes)?;
+    }
+    if let Some(action) = update {
+        if action == hal::UserSignalAction::default() {
+            task.signal_actions.remove(&signal);
+        } else {
+            task.signal_actions.insert(signal, action);
+        }
+        if signal == super::SIGPIPE as usize && action.handler == 1 {
+            task.pipe_signal_pending = false;
+        }
+    }
+    Ok(())
+}

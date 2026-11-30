@@ -4,11 +4,11 @@
 
 ## 1. 准备环境
 
-需要 Linux、Git、rustup、make、sed、Python 3 和 QEMU RISC-V。开发机测试还需要本机 C 链接工具（`cc`）。Ubuntu / Debian 安装示例：
+需要 Linux、Git、rustup、make、sed、Python 3.11 或更新版本、QEMU RISC-V 和 e2fsprogs（用 `mke2fs` 创建临时测试盘）。开发机测试还需要本机 C 链接工具（`cc`）。Ubuntu / Debian 安装示例：
 
 ```sh
 sudo apt update
-sudo apt install -y git build-essential binutils sed python3 qemu-system-misc
+sudo apt install -y git build-essential binutils sed python3 qemu-system-misc e2fsprogs
 ```
 
 按 [rustup 官方说明](https://www.rust-lang.org/tools/install) 安装 Rust 管理器。仓库的 `rust-toolchain.toml` 固定工具链；首次运行会自动下载。Fedora 使用对应系统包；WSL2 可用于 QEMU 开发，板卡连接需另配。
@@ -28,7 +28,7 @@ make check
 
 `origin` 是个人 fork，`upstream` 是团队仓库。分支名中的编号换成认领的 Issue 编号。
 
-`make check` 会依次执行格式检查、Clippy、Rust/Python 单元测试、RISC-V 裸机编译，以及 QEMU `128M`/`1G` 双配置启动与 VirtIO-MMIO 块设备读写落盘冒烟。全部通过时终端会显示 `PASS: BOOT-001 (128M, ...)`、`PASS: BOOT-001 (1G, ...)` 与 `PASS: IO-001 virtio-blk (...)`，日志保存在 `target/evidence/`（含 `blk-qemu-rv.log`）。
+`make check` 会依次执行格式检查、Clippy、Rust/Python 单元测试、RISC-V 裸机编译和 QEMU 实测。终端分别报告 `BOOT-001`（128M/1G 启动）、`IO-001`（虚拟块设备读写落盘）及 `CORE-001`（用户进程）。完整命令和串口在 `target/evidence/`。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -36,9 +36,18 @@ make check
 | `make fmt` / `make lint` | 格式检查与 riscv64 / host Clippy（`-D warnings`） |
 | `make test` | 运行 Rust 开发机单测与 `scripts/test_*.py` |
 | `make smoke` | 在 QEMU `128M`/`1G` 下运行启动冒烟，并验收 VirtIO-MMIO 块设备读写落盘（[scripts/smoke.py](../scripts/smoke.py)） |
-| `make check` | 一次性执行 `fmt` + `lint` + `test` + `smoke` |
+| `make process-smoke` | 构建临时 Ext4 盘与静态用户 ELF，实测抢占、异常隔离、fork/exec/wait、描述符继承和管道 |
+| `make check` | 一次执行 `fmt`、`lint`、`test`、`smoke` 与 `process-smoke` |
 
 运行官方 2025 测试镜像入口见 [scripts/official_test.py](../scripts/official_test.py) 与 [官方入口核查记录](reference/official-test-entry.md)。
+
+已有固定版本的 `sdcard-rv.img` 时，可在 `make build` 后运行 `python3 scripts/process_smoke.py --image /path/to/sdcard-rv.img`。脚本核对镜像 SHA-256，以只读方式挂载。它分别让 musl/glibc 的 BusyBox 执行并核对真实 shell 管道，再显式用 `sh ./run-all.sh` 读取镜像中的 basic 脚本。后者只记录逐项输出，完整串口见 `target/evidence/basic-process-{musl,glibc}.log`。未指定启动程序时，内核优先运行 `/init`；比赛盘上运行两个原版 `basic_testcode.sh`。
+
+要取得逐项成绩，在同一命令后加 `--judge-dir /path/to/autotest-for-oskernel/kernel/judge`。脚本核对判分器 SHA-256，将两套完整 JSON 写入 `target/evidence/basic-{musl,glibc}-judge.json`，同时显示完整通过的用例数与通过的断言数。[固定版官方判分器](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge)
+
+`pre-20250615` 比赛盘内，两份 `basic/run-all.sh` 的权限都是 `0644`。原版外层脚本执行 `./run-all.sh` 会收到 `Permission denied`，随后仍打印组结束标记。核对成绩时要看组内逐项输出。可用 `debugfs -R 'stat /musl/basic/run-all.sh' sdcard-rv.img` 查看原盘权限。
+
+进程层通过 `ProgramFiles` 读取程序和启动文件。`statx` 用结果掩码返回可用的权限、大小、所有者及时间。旧式 `fstat` 和目录枚举还需要后端提供 inode 编号与硬链接数，当前返回 `EOPNOTSUPP`。写文件、挂载以及文件映射留给 VFS、Ext4 和内存任务联调。
 
 | 遇到问题 | 先检查 |
 | --- | --- |
