@@ -7,15 +7,15 @@
 | 里程碑 | 模块 | 任务入口 | 核心职责与依赖策略 |
 | --- | --- | --- | --- |
 | **M0**（已完成） | 底座瘦身 | [PR #69](https://github.com/MindScrath/Focos/pull/69) | `alloc` 堆、`fdt` 动态 128M/1G 内存、O(1) 页帧分配、简洁 Sv39 页表 |
-| **M1**（12/06，进行中） | 执行与系统调用 | [#5 进程、ELF 与管道](https://github.com/MindScrath/Focos/issues/5)（[PR #72](https://github.com/MindScrath/Focos/pull/72)、[PR #77](https://github.com/MindScrath/Focos/pull/77) 已合入核心） | 通用 Trap/Timer/Syscall、单核进程/调度、`elf` 分段加载与管道已合入；已跑通官方 `basic` 32/32 |
+| **M1**（12/06，进行中） | 执行与系统调用 | [#5 进程、ELF 与管道](https://github.com/MindScrath/Focos/issues/5)（[PR #72](https://github.com/MindScrath/Focos/pull/72)、[PR #77](https://github.com/MindScrath/Focos/pull/77) 已合入核心） | 通用 Trap/Timer/Syscall、单核进程/调度、`elf` 分段加载与管道已合入；已跑通官方 `basic` 32/32（[PR #82](https://github.com/MindScrath/Focos/pull/82)） |
 | **M1**（已完成） | QEMU 块设备驱动 | [PR #71](https://github.com/MindScrath/Focos/pull/71) | 接入 `virtio-drivers` 跑通 QEMU VirtIO-MMIO 块设备读写与落盘；[HAL-001](../specs/HAL-001.md) |
 | **M1**（已完成） | Ext4 镜像挂载 | [#22 Ext4](https://github.com/MindScrath/Focos/issues/22)（[PR #74](https://github.com/MindScrath/Focos/pull/74)、[PR #77](https://github.com/MindScrath/Focos/pull/77)） | 已接入 `rsext4` 完成可读写 Ext4 后端与落盘持久化校验，并在 2025 原版镜像运行 `basic`（32/32）、`BusyBox`（50/55）和 `Lua`（9/9） |
-| **M1**（已完成） | VFS 与 FD | [#7 VFS / FD](https://github.com/MindScrath/Focos/issues/7)（[PR #74](https://github.com/MindScrath/Focos/pull/74)、[PR #77](https://github.com/MindScrath/Focos/pull/77) 已合入） | 已合入统一 `Vfs`/`FdTable`、`/dev`（含块节点）与 `/proc`，接入 `mount`/`umount2` 并跑通 `basic` 32/32（musl/glibc 各 102/102 断言） |
+| **M1**（已完成） | VFS 与 FD | [#7 VFS / FD](https://github.com/MindScrath/Focos/issues/7)（[PR #74](https://github.com/MindScrath/Focos/pull/74)、[PR #77](https://github.com/MindScrath/Focos/pull/77)、[PR #82](https://github.com/MindScrath/Focos/pull/82) 已合入） | 已合入统一 `Vfs`/`FdTable`、`/dev`（含块节点）与 `/proc`，接入 `mount`/`umount2` 并跑通 `basic` 32/32（musl/glibc 各 102/102 断言） |
 | **M1**（12/06） | 官方测试回归 | [#8 测试接入](https://github.com/MindScrath/Focos/issues/8) | 用 `scripts/official_test.py` 持续回归原 11 组与比赛 LTP；[TEST-001](../specs/TEST-001.md) |
 | **M2**（12/13） | 内存扩展 | [#4 内存与用户映射](https://github.com/MindScrath/Focos/issues/4) | 用户态 `mmap`/`munmap`/`brk`、文件映射、COW 与懒分配 |
 | **M2**（12/13） | 运行时与网络 | [#23 动态加载、线程与信号](https://github.com/MindScrath/Focos/issues/23) · [#24 TCP/UDP loopback](https://github.com/MindScrath/Focos/issues/24) | musl/glibc 动态链接、线程/信号/终端、`smoltcp` 回环 |
 | **M2**（12/13） | 开发工具 | [#25 vim/gcc/make](https://github.com/MindScrath/Focos/issues/25) | 编辑保存、编译运行、完整与增量构建闭环 |
-| **M3**（12/17） | 真板与存储研究 | [#2 VisionFive2](https://github.com/MindScrath/Focos/issues/2) · [#3 VF2 SD](https://github.com/MindScrath/Focos/issues/3) · [#6 FAT32](https://github.com/MindScrath/Focos/issues/6) · [#9 缓存实验](https://github.com/MindScrath/Focos/issues/9) | VF2 启动/UART/Timer/`visionfive2-sd`、自研 FAT32 重启校验、块缓存对照与图表 |
+| **M3**（12/17） | 真板与存储研究 | [#2 VisionFive2](https://github.com/MindScrath/Focos/issues/2) · [#3 VF2 SD](https://github.com/MindScrath/Focos/issues/3) · [#6 FAT32](https://github.com/MindScrath/Focos/issues/6) · [#9 缓存实验](https://github.com/MindScrath/Focos/issues/9) | VF2 启动/UART/Timer/`visionfive2-sd`、自研 FAT32 核心已合入（[PR #82](https://github.com/MindScrath/Focos/pull/82)），待真板重启校验、块缓存对照与图表 |
 | **M4**（12/20） | 冻结与交付 | [#10 材料与提交](https://github.com/MindScrath/Focos/issues/10) | 独立复现、开源许可、设计/教学文档与赛方 GitLab 提交 |
 | **N1**（全国赛） | 全国赛扩展 | [#11 LoongArch / 星云板](https://github.com/MindScrath/Focos/issues/11) · [#12 扩展负载](https://github.com/MindScrath/Focos/issues/12) | 第二架构、真板及扩展兼容与真实磁盘检索 |
 
