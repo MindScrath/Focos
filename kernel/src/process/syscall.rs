@@ -5,6 +5,7 @@ use super::{
     error::*,
     fd::{NONBLOCK, OpenFile, PIPE_BUF},
     load_program,
+    memory::Memory,
 };
 use crate::block::ArcBlockDevice;
 use crate::fs::{
@@ -223,6 +224,117 @@ impl Scheduler {
                 let [read, write] = task.fds.pipe(b)?;
                 mem.write(a, &read.to_le_bytes())?;
                 mem.write(a + 4, &write.to_le_bytes())?;
+                0
+            }
+            nr::SOCKET => {
+                let socket = crate::net::socket(a, b, c)?;
+                task.fds.socket(socket, d & 0x80000 != 0)?
+            }
+            nr::BIND => {
+                let socket = task.fds.get(a)?.socket()?.clone();
+                let mem = task.memory.borrow();
+                let (addr, port) = sockaddr(&mem, b, c)?;
+                drop(mem);
+                crate::net::bind(&socket, addr, port)?;
+                0
+            }
+            nr::LISTEN => {
+                let socket = task.fds.get(a)?.socket()?.clone();
+                crate::net::listen(&socket, b)?;
+                0
+            }
+            nr::CONNECT => {
+                let socket = task.fds.get(a)?.socket()?.clone();
+                let mem = task.memory.borrow();
+                let (addr, port) = sockaddr(&mem, b, c)?;
+                drop(mem);
+                crate::net::connect(&socket, addr, port)?;
+                0
+            }
+            nr::ACCEPT | nr::ACCEPT4 => {
+                let socket = task.fds.get(a)?.socket()?.clone();
+                // 监听 socket 还没等到连接时返回 EAGAIN，由调用方重试。
+                let accepted = crate::net::accept(&socket)?;
+                let flags = if number == nr::ACCEPT4 { d } else { 0 };
+                let fd = task.fds.socket(accepted, flags & 0x80000 != 0)?;
+                if b != 0 && c != 0 {
+                    let mem = task.memory.borrow();
+                    let peer = task.fds.get(fd)?.socket()?.peer_endpoint();
+                    if let Some(peer) = peer {
+                        write_sockaddr(&mem, b, c, peer.addr, peer.port)?;
+                    }
+                }
+                fd
+            }
+            nr::SENDTO => {
+                // sendto(fd, buf, len, flags, dest_addr, addrlen)
+                let file = task.fds.get(a)?;
+                let socket = file.socket()?;
+                let mem = task.memory.borrow();
+                let dest = if e != 0 {
+                    let (addr, port) = sockaddr(&mem, e, f)?;
+                    Some(crate::net::IpEndpoint::new(addr, port))
+                } else {
+                    None
+                };
+                let mut data = Vec::new();
+                data.try_reserve_exact(c).map_err(|_| ENOMEM)?;
+                data.resize(c, 0);
+                mem.read(b, &mut data)?;
+                drop(mem);
+                socket.write(&data, dest)?
+            }
+            nr::RECVFROM => {
+                // recvfrom(fd, buf, len, flags, src_addr, addrlen)
+                let file = task.fds.get(a)?;
+                let socket = file.socket()?;
+                if !socket.read_ready() {
+                    if socket.nonblocking() {
+                        return Err(EAGAIN);
+                    }
+                    return Ok(Action::Block(Wait::Read(a)));
+                }
+                let mut data = Vec::new();
+                data.try_reserve_exact(c).map_err(|_| ENOMEM)?;
+                data.resize(c, 0);
+                let (n, from) = socket.recv_from(&mut data)?;
+                let mem = task.memory.borrow();
+                mem.write(b, &data[..n])?;
+                if e != 0 && f != 0 {
+                    if let Some(from) = from {
+                        write_sockaddr(&mem, e, f, from.addr, from.port)?;
+                    }
+                    write_addrlen(&mem, f, 16)?;
+                }
+                n
+            }
+            nr::GETSOCKNAME | nr::GETPEERNAME => {
+                let file = task.fds.get(a)?;
+                let socket = file.socket()?;
+                let endpoint = if number == nr::GETPEERNAME {
+                    socket.peer_endpoint().ok_or(crate::net::ENOTCONN)?
+                } else {
+                    socket.local_endpoint().ok_or(EINVAL)?
+                };
+                let mem = task.memory.borrow();
+                write_sockaddr(&mem, b, c, endpoint.addr, endpoint.port)?;
+                write_addrlen(&mem, c, 16)?;
+                0
+            }
+            nr::SETSOCKOPT => {
+                task.fds.get(a)?.socket()?;
+                match b {
+                    // SO_REUSEADDR/SO_REUSE_PORT/SO_KEEPALIVE 目前只是接受，不改变行为。
+                    1 | 15 | 9 => 0,
+                    _ => return Err(ENOPROTOOPT),
+                }
+            }
+            nr::GETSOCKOPT => {
+                task.fds.get(a)?.socket()?;
+                return Err(ENOPROTOOPT);
+            }
+            nr::SHUTDOWN => {
+                task.fds.get(a)?.socket()?.shutdown()?;
                 0
             }
             nr::GETDENTS64 => getdents(task, a, b, c)?,
@@ -706,6 +818,49 @@ pub(super) struct PipeWrite {
     offset: usize,
     total: usize,
     written: usize,
+}
+
+/// 解析 `sockaddr_in`：family 小端，端口和地址都是网络字节序。
+fn sockaddr(mem: &Memory, addr: usize, len: usize) -> Result<(crate::net::IpAddress, u16)> {
+    if addr == 0 || len < 16 {
+        return Err(EINVAL);
+    }
+    let mut buf = [0u8; 16];
+    mem.read(addr, &mut buf)?;
+    if u16::from_le_bytes([buf[0], buf[1]]) != 2 {
+        return Err(EAFNOSUPPORT);
+    }
+    let port = u16::from_be_bytes([buf[2], buf[3]]);
+    let address = crate::net::IpAddress::v4(buf[4], buf[5], buf[6], buf[7]);
+    Ok((address, port))
+}
+
+/// 写回 `sockaddr_in`。
+fn write_sockaddr(
+    mem: &Memory,
+    addr: usize,
+    len: usize,
+    address: crate::net::IpAddress,
+    port: u16,
+) -> Result<()> {
+    if addr == 0 || len < 16 {
+        return Err(EINVAL);
+    }
+    let octets = match address {
+        crate::net::IpAddress::Ipv4(v4) => v4.octets(),
+    };
+    let mut buf = [0u8; 16];
+    buf[..2].copy_from_slice(&2u16.to_le_bytes());
+    buf[2..4].copy_from_slice(&port.to_be_bytes());
+    buf[4..8].copy_from_slice(&octets);
+    mem.write(addr, &buf)
+}
+
+fn write_addrlen(mem: &Memory, addr: usize, len: u32) -> Result<()> {
+    if addr == 0 {
+        return Ok(());
+    }
+    mem.write(addr, &len.to_le_bytes())
 }
 
 fn io_buffer(len: usize) -> Result<Vec<u8>> {

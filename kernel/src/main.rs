@@ -21,7 +21,7 @@ use focos_kernel::fs::{
     ProcStateProvider, Vfs,
 };
 use focos_kernel::process::{self, BootVolume};
-use focos_kernel::{hal, mm, platform};
+use focos_kernel::{hal, mm, net, platform};
 
 static BOOT_TIMEBASE_HZ: AtomicU64 = AtomicU64::new(0);
 
@@ -108,6 +108,7 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
     let boot = unsafe { platform::probe_boot_info(dtb_start) };
     BOOT_TIMEBASE_HZ.store(boot.timebase_hz, Ordering::Relaxed);
     process::runtime::init(boot.random_seed, boot.realtime, boot.timebase_hz);
+    net::init(boot.timebase_hz);
     hal::console_write_fmt(format_args!(
         "FocOS RAM: [{:#x}, {:#x}) ({} MiB), usable: [{:#x}, {:#x}), timebase: {} Hz\n",
         boot.ram.start,

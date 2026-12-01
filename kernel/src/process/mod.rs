@@ -148,7 +148,10 @@ impl Wait {
     fn external_wakeup(&self, fds: &Fds) -> bool {
         match self {
             Self::Until(_) => true,
-            Self::Read(fd) => fds.get(*fd).is_ok_and(|f| f.is_console_input()),
+            // socket 的数据靠协议栈轮询到达，时钟 tick 会重新检查，算作有效唤醒源。
+            Self::Read(fd) => fds
+                .get(*fd)
+                .is_ok_and(|f| f.is_console_input() || f.is_socket()),
             Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
             _ => false,
         }
@@ -477,6 +480,8 @@ impl Scheduler {
 
     fn run(&mut self) -> Result<i32> {
         loop {
+            // 回环栈没有中断，靠调度循环推进；不推进就收不到包、也发不出去。
+            crate::net::poll();
             let wrote = self.wake(None);
             let Some(mut task) = self.ready.pop_front() else {
                 // 晚扫描的写者可能刚填入数据，先让所有读者重新检查一次。
