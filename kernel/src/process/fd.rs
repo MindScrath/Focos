@@ -21,8 +21,6 @@ struct Pipe {
 }
 
 enum Kind {
-    Input(Cell<Option<u8>>),
-    Console,
     Node(Arc<OpenFileDescription>),
     ReadPipe(Rc<RefCell<Pipe>>),
     WritePipe(Rc<RefCell<Pipe>>),
@@ -46,7 +44,7 @@ impl Drop for OpenFile {
 
 impl OpenFile {
     pub fn is_console_input(&self) -> bool {
-        matches!(self.kind, Kind::Input(_))
+        matches!(&self.kind, Kind::Node(f) if f.readable() && f.console_io().is_some())
     }
     pub fn pipe_space(&self) -> Option<Result<usize>> {
         let Kind::WritePipe(pipe) = &self.kind else {
@@ -64,10 +62,13 @@ impl OpenFile {
         use super::poll::{ERR, HUP, IN, OUT, RDNORM, WRNORM};
         let (read, write) = (IN | RDNORM, OUT | WRNORM);
         let available = match &self.kind {
-            Kind::Input(_) if requested & read != 0 && self.read_ready() => read,
-            Kind::Input(_) => 0,
-            Kind::Console => write,
-            Kind::Node(_) => read | write,
+            Kind::Node(f) => match f.console_io() {
+                Some(console) => {
+                    let input = requested & read != 0 && f.readable() && console.read_ready();
+                    (if input { read } else { 0 }) | (if f.writable() { write } else { 0 })
+                }
+                None => read | write,
+            },
             Kind::ReadPipe(pipe) => {
                 let p = pipe.borrow();
                 (if p.bytes.is_empty() { 0 } else { read }) | (if p.writer { 0 } else { HUP })
@@ -102,12 +103,7 @@ impl OpenFile {
     }
     pub fn read_ready(&self) -> bool {
         match &self.kind {
-            Kind::Input(next) => {
-                if next.get().is_none() {
-                    next.set(crate::hal::console_try_read());
-                }
-                next.get().is_some()
-            }
+            Kind::Node(f) => !f.readable() || f.console_io().is_none_or(|c| c.read_ready()),
             Kind::ReadPipe(p) => {
                 let p = p.borrow();
                 !p.bytes.is_empty() || !p.writer
@@ -117,24 +113,6 @@ impl OpenFile {
     }
     pub fn read(&self, dst: &mut [u8]) -> Result<usize> {
         match &self.kind {
-            Kind::Input(next) => {
-                let mut n = 0;
-                for out in dst.iter_mut() {
-                    let Some(byte) = next.take().or_else(crate::hal::console_try_read) else {
-                        break;
-                    };
-                    *out = if byte == b'\r' { b'\n' } else { byte };
-                    n += 1;
-                    if *out == b'\n' {
-                        break;
-                    }
-                }
-                if n == 0 && !dst.is_empty() {
-                    Err(EAGAIN)
-                } else {
-                    Ok(n)
-                }
-            }
             Kind::Node(f) => f.read(dst).map_err(FsError::to_errno),
             Kind::ReadPipe(p) => {
                 let mut p = p.borrow_mut();
@@ -155,10 +133,6 @@ impl OpenFile {
             Kind::Node(f) => f
                 .write_with_append(data, self.flags() & APPEND != 0)
                 .map_err(FsError::to_errno),
-            Kind::Console => {
-                crate::hal::console_write_bytes(data);
-                Ok(data.len())
-            }
             Kind::WritePipe(p) => {
                 let mut p = p.borrow_mut();
                 if !p.reader && !data.is_empty() {
@@ -195,7 +169,6 @@ impl OpenFile {
         match &self.kind {
             Kind::Node(f) => f.stats().map_err(FsError::to_errno),
             Kind::ReadPipe(_) | Kind::WritePipe(_) => Ok(FsStats::pseudo(0x50495045, 4, false)),
-            Kind::Console | Kind::Input(_) => Ok(FsStats::devtmpfs()),
         }
     }
 
@@ -203,7 +176,6 @@ impl OpenFile {
         let (dev, ino, kind) = match &self.kind {
             Kind::Node(f) => return f.stat().map_err(FsError::to_errno),
             Kind::ReadPipe(p) | Kind::WritePipe(p) => (4, p.borrow().ino, NodeKind::Fifo),
-            Kind::Console | Kind::Input(_) => (2, 4, NodeKind::CharDevice),
         };
         Ok(Metadata {
             dev,
@@ -226,17 +198,12 @@ impl OpenFile {
 pub struct Fds(FdTable<Rc<OpenFile>>);
 
 impl Fds {
-    pub fn stdio() -> Self {
-        let mut table = FdTable::new();
-        let out = OpenFile::new(Kind::Console, 0o020620, 1);
-        table.install(
-            0,
-            OpenFile::new(Kind::Input(Cell::new(None)), 0o020620, 0),
-            false,
-        );
-        table.install(1, out.clone(), false);
-        table.install(2, out, false);
-        Self(table)
+    pub fn stdio(fs: &BootVolume) -> Result<Self> {
+        let mut fds = Self(FdTable::new());
+        fds.open(fs, "/dev/console", 0, 0)?;
+        let out = fds.open(fs, "/dev/console", 1, 0)?;
+        fds.dup(out, 2, false)?;
+        Ok(fds)
     }
     fn add(&mut self, file: Rc<OpenFile>, from: usize, cloexec: bool) -> Result<usize> {
         let fd = self.0.free_from(from, FD_LIMIT).ok_or(EMFILE)?;

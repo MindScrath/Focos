@@ -26,6 +26,7 @@ pub enum FsError {
     TooManyLinks,
     Busy,
     BrokenPipe,
+    IllegalSeek,
     WouldBlock,
     CrossDevice,
 }
@@ -48,6 +49,7 @@ impl FsError {
             Self::InvalidInput => 22,     // EINVAL
             Self::FileTooLarge => 27,     // EFBIG
             Self::NoSpace => 28,          // ENOSPC
+            Self::IllegalSeek => 29,      // ESPIPE
             Self::ReadOnly => 30,         // EROFS
             Self::TooManyLinks => 31,     // EMLINK
             Self::BrokenPipe => 32,       // EPIPE

@@ -1,5 +1,6 @@
 """QEMU 用户进程验收，可选用固定比赛盘运行 basic、BusyBox 和 Lua。"""
 import argparse
+import asyncio
 from functools import partial
 import json
 import os
@@ -21,7 +22,39 @@ JUDGE_SHA = {
 }
 
 
-def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None, deadlock=False, drive_mode="readonly=on"):
+async def console_session(cmd, exchange):
+    process = await asyncio.create_subprocess_exec(
+        *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = bytearray()
+    prompts = iter(exchange)
+    prompt = next(prompts, None)
+    try:
+        async with asyncio.timeout(120):
+            while line := await process.stdout.readline():
+                output.extend(line)
+                if prompt and line.rstrip(b"\r\n") == prompt[0]:
+                    # 留出时间让来宾进入阻塞调用，再通过真实串口输入唤醒。
+                    await asyncio.sleep(0.15)
+                    try:
+                        process.stdin.write(prompt[1])
+                        await process.stdin.drain()
+                    except (BrokenPipeError, ConnectionResetError):
+                        # 来宾可能已因断言失败关机；继续读串口，保留故障现场。
+                        prompt = None
+                        continue
+                    prompt = next(prompts, None)
+            await process.wait()
+    except TimeoutError as error:
+        raise subprocess.TimeoutExpired(cmd, 120, output=bytes(output)) from error
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    return subprocess.CompletedProcess(cmd, process.returncode, output.decode(errors="replace"))
+
+
+def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None, deadlock=False,
+             drive_mode="readonly=on", exchange=()):
     cmd = [
         "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
         "-m", memory, "-smp", "1", "-nographic", "-no-reboot", "-append", bootargs,
@@ -33,8 +66,11 @@ def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None,
     version = subprocess.check_output([cmd[0], "--version"], text=True).splitlines()[0]
     log = EVIDENCE_DIR / log_name
     try:
-        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=120, text=True, errors="replace")
+        if exchange:
+            result = asyncio.run(console_session(cmd, exchange))
+        else:
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=120, text=True, errors="replace")
     except subprocess.TimeoutExpired as error:
         write_log(log, version, cmd, (error.stdout or b"").decode(errors="replace"), "TIMEOUT")
         raise SystemExit(f"FAIL: QEMU timed out; see {log}") from error
@@ -159,6 +195,7 @@ def local_fixture():
             lib = root / suite / "lib"
             lib.mkdir(parents=True)
             (lib / "suite-id").write_bytes(marker)
+            (lib / "suite-link").symlink_to("suite-id" if suite == "musl" else "./suite-id")
             os.link(root / "init", root / suite / "app")
         (root / "no-newline").write_bytes(b"#!/init")
         (root / "no-newline").chmod(0o755)
@@ -180,6 +217,11 @@ def local_fixture():
                        env={**os.environ, "LC_ALL": "C"}, check=True)
         run_qemu(disk, "focos.check-irq", "128M", "process-qemu-rv.log",
                  verify_processes, "PASS: CORE-001 user processes")
+        run_qemu(disk, "init=/init -- console", "128M", "process-console.log",
+                 partial(verify_marker, marker="user: shared console input PASS"),
+                 "PASS: reopened console read, ppoll and pselect6",
+                 exchange=((b"user: tty ppoll waiting", b"P"), (b"user: tty pselect waiting", b"S"),
+                           (b"user: tty read waiting", b"\r")))
         run_qemu(disk, "init=/init -- deadlock", "128M", "process-deadlock.log", verify_deadlock,
                  "PASS: scheduler reported deadlock and shut down", deadlock=True)
         dtb = work / "seedless.dtb"

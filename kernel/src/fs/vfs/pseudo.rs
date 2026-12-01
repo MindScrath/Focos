@@ -16,6 +16,8 @@ const DEV_CONSOLE_INO: u64 = 4;
 
 /// 控制台 I/O 回调接口，用于隔离 `/dev/console` 与底层架构/驱动。
 pub trait ConsoleIo: Send + Sync {
+    /// 查询不能消耗下一次 read 可取得的字节。
+    fn read_ready(&self) -> bool;
     fn read(&self, buf: &mut [u8]) -> Result<usize, FsError>;
     fn write(&self, data: &[u8]) -> Result<usize, FsError>;
 }
@@ -24,6 +26,10 @@ pub trait ConsoleIo: Send + Sync {
 pub struct NullConsole;
 
 impl ConsoleIo for NullConsole {
+    fn read_ready(&self) -> bool {
+        true // read 立即返回 EOF
+    }
+
     fn read(&self, _buf: &mut [u8]) -> Result<usize, FsError> {
         Ok(0)
     }
@@ -62,6 +68,10 @@ impl DevFs {
 }
 
 impl Filesystem for DevFs {
+    fn console_io(&self, ino: u64) -> Option<&dyn ConsoleIo> {
+        (ino == DEV_CONSOLE_INO).then_some(self.console.as_ref())
+    }
+
     fn stats(&self) -> Result<super::FsStats, FsError> {
         Ok(super::FsStats::devtmpfs())
     }
@@ -128,6 +138,11 @@ impl Filesystem for DevFs {
                 kind: NodeKind::CharDevice,
                 name: "console".to_string(),
             },
+            DirEntry {
+                ino: DEV_CONSOLE_INO,
+                kind: NodeKind::CharDevice,
+                name: "tty".to_string(),
+            },
         ])
     }
 
@@ -155,7 +170,7 @@ impl Filesystem for DevFs {
 
     fn truncate(&self, ino: u64, _size: u64) -> Result<(), FsError> {
         match ino {
-            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO => Ok(()),
+            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO => Err(FsError::IsADirectory),
             _ => Err(FsError::NotFound),
         }

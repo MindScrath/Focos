@@ -98,6 +98,9 @@ impl OpenFileDescription {
         let mut length = path.len();
         while ino != root {
             let parent = self.fs.lookup(ino, "..")?.ok_or(FsError::NotFound)?.ino;
+            if parent == ino {
+                return Err(FsError::NotFound);
+            }
             let name = self
                 .fs
                 .read_dir(parent)?
@@ -149,11 +152,15 @@ impl OpenFileDescription {
         *self.offset.lock()
     }
 
-    fn readable(&self) -> bool {
+    pub(crate) fn console_io(&self) -> Option<&dyn super::ConsoleIo> {
+        self.fs.console_io(self.ino)
+    }
+
+    pub(crate) fn readable(&self) -> bool {
         !self.flags.contains(OpenFlags::WRONLY) || self.flags.contains(OpenFlags::RDWR)
     }
 
-    fn writable(&self) -> bool {
+    pub(crate) fn writable(&self) -> bool {
         self.flags.contains(OpenFlags::WRONLY) || self.flags.contains(OpenFlags::RDWR)
     }
 
@@ -193,8 +200,8 @@ impl OpenFileDescription {
     }
 
     pub fn seek(&self, pos: SeekFrom) -> Result<u64, FsError> {
-        if matches!(self.kind, NodeKind::Fifo | NodeKind::Socket) {
-            return Err(FsError::InvalidInput);
+        if matches!(self.kind, NodeKind::Fifo | NodeKind::Socket) || self.console_io().is_some() {
+            return Err(FsError::IllegalSeek);
         }
         let mut off = self.offset.lock();
         let next: i128 = match pos {
@@ -236,16 +243,16 @@ impl OpenFileDescription {
     }
 
     pub fn truncate(&self, size: u64) -> Result<(), FsError> {
-        if !self.writable() {
-            return Err(FsError::BadFd);
-        }
-        if self.kind == NodeKind::Directory {
-            return Err(FsError::IsADirectory);
+        if self.kind != NodeKind::RegularFile || !self.writable() {
+            return Err(FsError::InvalidInput);
         }
         self.fs.truncate(self.ino, size)
     }
 
     pub fn sync(&self) -> Result<(), FsError> {
+        if !matches!(self.kind, NodeKind::RegularFile | NodeKind::Directory) {
+            return Err(FsError::InvalidInput);
+        }
         self.fs.sync()
     }
 }

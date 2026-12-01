@@ -211,6 +211,81 @@ struct PollFd {
     revents: i16,
 }
 
+/// 宿主在每个等待点从 QEMU 串口送入一个字节。
+fn check_console() {
+    let open = |name: &core::ffi::CStr, flags| {
+        let fd = call(56, (-100isize) as usize, name.as_ptr() as usize, flags);
+        assert!(fd >= 0);
+        fd as usize
+    };
+    let tty = open(c"/dev/tty", 2);
+    let console = open(c"/dev/console", 0x800);
+    let mut byte = [0];
+    assert_eq!(read(console, &mut byte), -11);
+    assert_eq!(read(1, &mut byte), -9);
+    assert_eq!(call(62, tty, 0, 1), -29);
+    let zero_time = [0u64; 2];
+    let poll = |fds: &mut [PollFd], timeout| {
+        syscall(73, [fds.as_mut_ptr() as usize, fds.len(), timeout, 0, 8, 0])
+    };
+    let entry = |fd, events| PollFd {
+        fd,
+        events,
+        revents: -1,
+    };
+    let mut fds = [entry(0, 1), entry(tty as i32, 1), entry(console as i32, 1)];
+    assert_eq!(poll(&mut fds, zero_time.as_ptr() as usize), 0);
+    let mut output = [entry(tty as i32, 5), entry(1, 5), entry(0, 4)];
+    assert_eq!(poll(&mut output, zero_time.as_ptr() as usize), 2);
+    assert_eq!(output.map(|fd| fd.revents), [4, 4, 0]);
+    let select = |bits: &mut u64, timeout| {
+        syscall(72, [tty + 1, bits as *mut u64 as usize, 0, 0, timeout, 0])
+    };
+    let mut bits = 1u64 << tty;
+    assert_eq!(select(&mut bits, zero_time.as_ptr() as usize), 0);
+    assert_eq!(bits, 0);
+
+    write(1, b"user: tty ppoll waiting\n");
+    // 只用重新打开的 tty 等待，防止标准输入掩盖丢失的唤醒源。
+    assert_eq!(poll(&mut fds[1..2], 0), 1);
+    assert_eq!(poll(&mut fds, zero_time.as_ptr() as usize), 3);
+    assert_eq!(fds.map(|fd| fd.revents), [1, 1, 1]);
+    assert_eq!(read(console, &mut byte), 1);
+    assert_eq!(byte, *b"P");
+    assert_eq!(read(console, &mut byte), -11);
+
+    write(1, b"user: tty pselect waiting\n");
+    bits = 1u64 << tty;
+    assert_eq!(select(&mut bits, 0), 1);
+    assert_eq!(bits, 1 << tty);
+    assert_eq!(read(0, &mut byte), 1);
+    assert_eq!(byte, *b"S");
+
+    write(1, b"user: tty read waiting\n");
+    let mut line = [0; 8];
+    assert_eq!(read(tty, &mut line), 1);
+    assert_eq!(line[0], b'\n');
+    assert_eq!(read(console, &mut byte), -11);
+    let null = open(c"/dev/null", 2);
+    assert_eq!(read(null, &mut byte), 0);
+    let mut block = [0xa5u8; 8192];
+    assert_eq!(write(null, &block), 8192);
+    assert_eq!(read(open(c"/dev/zero", 0), &mut block), 8192);
+    assert!(block.iter().all(|&byte| byte == 0));
+    let dev = open(c"/dev", 0x10000);
+    let mut entries = [0u8; 256];
+    let size = call(61, dev, entries.as_mut_ptr() as usize, entries.len());
+    assert!(size > 0);
+    for name in [b"tty\0".as_slice(), b"console\0"] {
+        assert!(
+            entries[..size as usize]
+                .windows(name.len())
+                .any(|s| s == name)
+        );
+    }
+    write(1, b"user: shared console input PASS\n");
+}
+
 fn check_pipe_edges() {
     let mut pipe = [0i32; 2];
     assert_eq!(call(59, pipe.as_mut_ptr() as usize, 0x800, 0), 0);
@@ -555,6 +630,80 @@ fn check_mapped_file() {
         0
     );
     check_fs_metadata(dir);
+    // 带尾斜杠的 mkdir 不能沿最终链接在另一处创建目标。
+    let mkdir = |path: &core::ffi::CStr| call(34, dir, path.as_ptr() as usize, 0o755);
+    assert_eq!(
+        call(
+            36,
+            c"target".as_ptr() as usize,
+            dir,
+            c"dangling".as_ptr() as usize
+        ),
+        0
+    );
+    assert_eq!(mkdir(c"dangling///"), -17);
+    assert_eq!(open(dir, c"target", 0), -2);
+    assert_eq!(mkdir(c"target/"), 0);
+    assert_eq!(mkdir(c"dangling/child/"), 0);
+    assert_eq!(mkdir(c"target/child"), -17);
+    let detached = open(dir, c"target/child", 0x10000);
+    assert!(detached >= 0);
+    assert_eq!(call(50, detached as usize, 0, 0), 0);
+    assert_eq!(call(35, dir, c"target/child".as_ptr() as usize, 0x200), 0);
+    assert_eq!(call(17, cwd.as_mut_ptr() as usize, cwd.len(), 0), -2);
+    assert_eq!(call(50, dir, 0, 0), 0);
+    assert_eq!(call(57, detached as usize, 0, 0), 0);
+    assert_eq!(mkdir(c"//"), -17);
+    for (path, expected) in [(c"fresh/", -2), (c"dangling/", -17), (c"result/", -17)] {
+        assert_eq!(
+            call(36, c"result".as_ptr() as usize, dir, path.as_ptr() as usize),
+            expected
+        );
+        assert_eq!(
+            syscall(
+                37,
+                [
+                    dir,
+                    c"result".as_ptr() as usize,
+                    dir,
+                    path.as_ptr() as usize,
+                    0,
+                    0
+                ]
+            ),
+            expected
+        );
+    }
+    assert_eq!(
+        call(36, c"".as_ptr() as usize, dir, c"fresh".as_ptr() as usize),
+        -2
+    );
+    assert_eq!(open(dir, c"fresh", 0x20000), -2);
+
+    let mut pipe = [0i32; 2];
+    assert_eq!(call(59, pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let null = open(CWD, c"/dev/null", 2);
+    assert!(null >= 0);
+    for nr in [46, 82, 83] {
+        // ftruncate、fsync、fdatasync
+        for fd in [0, 1, null as usize, pipe[0] as usize, pipe[1] as usize] {
+            assert_eq!(call(nr, fd, 0, 0), -22);
+        }
+        assert_eq!(call(nr, 999, 0, 0), -9);
+    }
+    for fd in [null as usize, pipe[0] as usize, pipe[1] as usize] {
+        assert_eq!(call(57, fd, 0, 0), 0);
+    }
+    assert_eq!(call(46, reader, 0, 0), -22);
+    assert_eq!(call(46, dir, 0, 0), -22);
+    for nr in [82, 83] {
+        assert_eq!(call(nr, dir, 0, 0), 0);
+        assert_eq!(call(nr, reader, 0, 0), 0);
+    }
+    write(
+        1,
+        b"user: directory links, detached cwd and fd errors PASS\n",
+    );
     // 文件映射的页和干净副本来自帧分配器，17 MiB 映射不能耗尽 16 MiB 内核堆。
     let large_len = 17 * 1024 * 1024;
     let large = map(fd, large_len, 3, 0);
@@ -749,6 +898,10 @@ extern "C" fn start(stack: *const usize) -> ! {
     };
     if argc == 2 {
         match string(2) {
+            b"console" => {
+                check_console();
+                exit(0);
+            }
             b"vfs" => {
                 check_mapped_file();
                 exit(0);
@@ -771,7 +924,33 @@ extern "C" fn start(stack: *const usize) -> ! {
                 assert!(fd >= 0);
                 let mut id = [0];
                 assert_eq!(read(fd as usize, &mut id), 1);
-                if string(1) == b"/musl/app" {
+                let musl = string(1) == b"/musl/app";
+                let target: &[u8] = if musl { b"suite-id" } else { b"./suite-id" };
+                let mut buf = [0xa5; 16];
+                let readlink = |buf: &mut [u8], size| {
+                    syscall(
+                        78,
+                        [
+                            (-100isize) as usize,
+                            c"/lib/suite-link".as_ptr() as usize,
+                            buf.as_mut_ptr() as usize,
+                            size,
+                            0,
+                            0,
+                        ],
+                    )
+                };
+                for size in [0, usize::MAX, 1usize << 31] {
+                    assert_eq!(readlink(&mut buf, size), -22);
+                }
+                assert_eq!(buf, [0xa5; 16]);
+                assert_eq!(readlink(&mut buf, (1usize << 32) | 2), 2);
+                assert_eq!(&buf[..2], &target[..2]);
+                assert_eq!(buf[2], 0xa5);
+                assert_eq!(readlink(&mut buf, 16), target.len() as isize);
+                assert_eq!(&buf[..target.len()], target);
+                assert_eq!(buf[target.len()], 0xa5);
+                if musl {
                     assert_eq!(id, *b"M");
                     exec_check(c"/glibc/app", c"suite", 40);
                     let again = call(

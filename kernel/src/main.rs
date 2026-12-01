@@ -36,16 +36,32 @@ fn kernel_fs_timespec() -> (i64, u32) {
     ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
 }
 
-struct KernelConsole;
+#[derive(Default)]
+struct KernelConsole {
+    pending: spin::Mutex<Option<u8>>,
+}
+
 impl focos_kernel::fs::ConsoleIo for KernelConsole {
+    fn read_ready(&self) -> bool {
+        let mut pending = self.pending.lock();
+        if pending.is_none() {
+            *pending = hal::console_try_read();
+        }
+        pending.is_some()
+    }
+
     fn read(&self, buf: &mut [u8]) -> Result<usize, FsError> {
+        let mut pending = self.pending.lock();
         let mut n = 0;
-        while n < buf.len() {
-            let Some(c) = hal::console_try_read() else {
+        for out in buf.iter_mut() {
+            let Some(byte) = pending.take().or_else(hal::console_try_read) else {
                 break;
             };
-            buf[n] = c;
+            *out = if byte == b'\r' { b'\n' } else { byte };
             n += 1;
+            if *out == b'\n' {
+                break;
+            }
         }
         if n == 0 && !buf.is_empty() {
             Err(FsError::WouldBlock)
@@ -53,6 +69,7 @@ impl focos_kernel::fs::ConsoleIo for KernelConsole {
             Ok(n)
         }
     }
+
     fn write(&self, data: &[u8]) -> Result<usize, FsError> {
         hal::console_write_bytes(data);
         Ok(data.len())
@@ -195,8 +212,11 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                                 .expect("Ext4 boot volume mount failed"),
                         ));
                         let vfs = Vfs::new(fs.clone());
-                        vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(KernelConsole))))
-                            .expect("mount /dev");
+                        vfs.mount(
+                            "/dev",
+                            Arc::new(DevFs::new(Arc::new(KernelConsole::default()))),
+                        )
+                        .expect("mount /dev");
                         vfs.mount(
                             "/proc",
                             Arc::new(ProcFs::new(Arc::new(KernelProcProvider {

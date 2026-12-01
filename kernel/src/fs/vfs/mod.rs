@@ -130,6 +130,11 @@ bitflags! {
 
 /// 统一文件系统后端抽象（Ext4、FAT32、DevFs、ProcFs 均实现此接口）。
 pub trait Filesystem: Send + Sync {
+    /// 串口输入来自外部设备，调度器等待时仍需检查新字节。
+    fn console_io(&self, _ino: u64) -> Option<&dyn ConsoleIo> {
+        None
+    }
+
     /// 已完成的 512 字节读、写扇区数，供进程资源统计使用。
     fn io_sectors(&self) -> (u64, u64) {
         (0, 0)
@@ -692,21 +697,16 @@ impl Vfs {
 
     pub fn mkdir(&self, cwd: &str, path: &str, mode: u16) -> Result<Metadata, FsError> {
         let _ns = self.inner.namespace_lock.lock();
-        match self.walk_path(cwd, path, false)? {
-            WalkOutcome::Found(_) => Err(FsError::AlreadyExists),
-            WalkOutcome::MissingLeaf { parent, name, .. } => {
-                parent.fs.create_dir(parent.meta.ino, &name, mode)
-            }
-        }
+        let (parent, name) = self.vacant_entry(cwd, path, true)?;
+        parent.fs.create_dir(parent.meta.ino, &name, mode)
     }
 
     pub fn symlink(&self, cwd: &str, target: &str, linkpath: &str) -> Result<Metadata, FsError> {
         let _ns = self.inner.namespace_lock.lock();
-        let (parent, name) = self.resolve_parent_and_name(cwd, linkpath)?;
-        let target_abs = child_abs_path(&parent.abs_path, &name);
-        if self.is_active_mount_point(&target_abs) {
-            return Err(FsError::AlreadyExists);
+        if target.is_empty() {
+            return Err(FsError::NotFound);
         }
+        let (parent, name) = self.vacant_entry(cwd, linkpath, false)?;
         parent.fs.create_symlink(parent.meta.ino, &name, target)
     }
 
@@ -731,15 +731,8 @@ impl Vfs {
         follow_source: bool,
     ) -> Result<Metadata, FsError> {
         let _ns = self.inner.namespace_lock.lock();
-        if newpath.ends_with('/') {
-            return Err(FsError::NotADirectory);
-        }
         let target = self.resolve_existing(cwd, oldpath, follow_source)?;
-        let (new_parent, new_name) = self.resolve_parent_and_name(cwd, newpath)?;
-        let new_abs = child_abs_path(&new_parent.abs_path, &new_name);
-        if self.is_active_mount_point(&new_abs) {
-            return Err(FsError::AlreadyExists);
-        }
+        let (new_parent, new_name) = self.vacant_entry(cwd, newpath, false)?;
         if target.mount_id != new_parent.mount_id {
             return Err(FsError::CrossDevice);
         }
@@ -1095,6 +1088,24 @@ impl Vfs {
         }
 
         Ok(WalkOutcome::Found(cur))
+    }
+
+    /// 创建目录项时，已存在的末级链接占用该名字。只有 mkdir 能在尾斜杠下创建新名字。
+    fn vacant_entry(
+        &self,
+        cwd: &str,
+        path: &str,
+        directory: bool,
+    ) -> Result<(ResolvedNode, String), FsError> {
+        let trimmed = path.trim_end_matches('/');
+        let lookup = if trimmed.is_empty() { path } else { trimmed };
+        match self.walk_path(cwd, lookup, false)? {
+            WalkOutcome::Found(_) => Err(FsError::AlreadyExists),
+            WalkOutcome::MissingLeaf { .. } if !directory && path.ends_with('/') => {
+                Err(FsError::NotFound)
+            }
+            WalkOutcome::MissingLeaf { parent, name, .. } => Ok((parent, name)),
+        }
     }
 
     /// 逐组件解析父目录（展开父路径中的所有符号链接后再处理 `..`），返回 `(父目录节点, 末级名)`。

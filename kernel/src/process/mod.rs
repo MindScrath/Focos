@@ -726,6 +726,8 @@ pub unsafe fn run(
         argv.into_iter().map(String::into_bytes).collect(),
         &env,
     )?;
+    let fds = Fds::stdio(&files)?;
+    let cwd = files.open(cwd, OpenFlags::DIRECTORY, 0)?;
     let mut sched = Scheduler {
         timer: Timer::start(frequency),
         ready: VecDeque::new(),
@@ -744,8 +746,8 @@ pub unsafe fn run(
         files: files.clone(),
         context,
         memory: Rc::new(RefCell::new(memory)),
-        fds: Fds::stdio(),
-        cwd: files.open(cwd, OpenFlags::DIRECTORY, 0)?,
+        fds,
+        cwd,
         umask: 0o022,
         clear_tid: 0,
         signal_mask: 0,

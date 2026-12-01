@@ -89,7 +89,8 @@ impl Scheduler {
                 0
             }
             nr::READLINKAT => {
-                if d == 0 {
+                let size = d as i32;
+                if size <= 0 {
                     return Err(EINVAL);
                 }
                 let mem = task.memory.borrow();
@@ -97,9 +98,9 @@ impl Scheduler {
                 let target = task
                     .files
                     .vfs
-                    .readlink("/", &path)
+                    .readlink("/", &task.files.resolve(&path)?)
                     .map_err(FsError::to_errno)?;
-                let n = target.len().min(d);
+                let n = target.len().min(size as usize);
                 mem.write(c, &target.as_bytes()[..n])?;
                 n
             }
@@ -143,13 +144,13 @@ impl Scheduler {
                 if (b as isize) < 0 {
                     return Err(EINVAL);
                 }
-                let node = task.fds.get(a)?.node()?;
+                let node = task.fds.get(a)?.node().map_err(|_| EINVAL)?;
                 node.truncate(b as u64).map_err(FsError::to_errno)?;
                 task.files.mappings.truncated(node, b as u64);
                 0
             }
             nr::FSYNC | nr::FDATASYNC => {
-                let node = task.fds.get(a)?.node()?;
+                let node = task.fds.get(a)?.node().map_err(|_| EINVAL)?;
                 task.files.mappings.sync_file(node)?;
                 node.sync().map_err(FsError::to_errno)?;
                 0
@@ -565,13 +566,13 @@ fn io(
             .filter(|v| *v <= isize::MAX as usize)
             .ok_or(EINVAL)
     })?;
+    // 终端读停在当前输入或行尾；普通文件和可连续传输的设备分块处理整个 iovec。
     if let Ok(node) = file.node()
-        && node.kind() == NodeKind::RegularFile
+        && matches!(node.kind(), NodeKind::RegularFile | NodeKind::CharDevice)
+        && (write || node.console_io().is_none())
     {
-        let access = node.flags();
-        if write && !access.intersects(OpenFlags::WRONLY | OpenFlags::RDWR)
-            || !write && access.contains(OpenFlags::WRONLY)
-        {
+        let mapped_file = node.kind() == NodeKind::RegularFile;
+        if write && !node.writable() || !write && !node.readable() {
             return Err(EBADF);
         }
         let mut buf = io_buffer(len.min(PIPE_BUF))?;
@@ -586,17 +587,23 @@ fn io(
                     if write {
                         mem.read(at, &mut buf[..n])?;
                         let got = file.write(&buf[..n])?;
-                        task.files
-                            .mappings
-                            .wrote(node, node.offset() - got as u64, &buf[..got]);
+                        if mapped_file {
+                            task.files.mappings.wrote(
+                                node,
+                                node.offset() - got as u64,
+                                &buf[..got],
+                            );
+                        }
                         Ok(got)
                     } else {
                         mem.check(at, n, true)?;
                         let offset = node.offset();
                         let got = file.read(&mut buf[..n])?;
-                        task.files
-                            .mappings
-                            .overlay_read(node, offset, &mut buf[..got]);
+                        if mapped_file {
+                            task.files
+                                .mappings
+                                .overlay_read(node, offset, &mut buf[..got]);
+                        }
                         mem.write(at, &buf[..got])?;
                         Ok(got)
                     }
