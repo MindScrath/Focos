@@ -42,17 +42,18 @@ pub fn realtime_ns() -> Option<u64> {
     epoch.checked_add(u64::try_from(elapsed).ok()?)
 }
 
-/// `/dev/urandom` 的熵源。有 DTB 种子时用种子初始化的 ChaCha20；平台不给种子时
-/// 用启动时钟兜底。兜底值只够测试程序取随机标识，不是密码学安全的熵。
+/// 平台是否提供了可信随机种子。没有种子时不暴露 `/dev/urandom`，
+/// 也不给用户态返回任何可预测的字节。
+pub fn seeded() -> bool {
+    ENTROPY.lock().is_some()
+}
+
+/// `/dev/urandom` 的熵源。只转发真实种子初始化的 ChaCha20；平台不给种子时
+/// 返回 `false`，由调用方把失败如实报给用户态，不用时钟凑数。
 pub struct DevRandom;
 
 impl crate::fs::RandomIo for DevRandom {
     fn fill(&self, buf: &mut [u8]) -> bool {
-        if random(buf) {
-            return true;
-        }
-        let mut rng = ChaCha20Rng::seed_from_u64(crate::hal::read_time());
-        rng.fill_bytes(buf);
-        true
+        random(buf)
     }
 }

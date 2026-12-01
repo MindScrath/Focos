@@ -379,6 +379,15 @@ impl crate::fs::RandomIo for CountingRandom {
     }
 }
 
+/// 熵池不可用：节点仍在，但读取必须失败，不能返回可预测字节。
+struct UnavailableRandom;
+
+impl crate::fs::RandomIo for UnavailableRandom {
+    fn fill(&self, _buf: &mut [u8]) -> bool {
+        false
+    }
+}
+
 #[test]
 fn devfs_urandom_only_present_with_source() {
     let (vfs, root_fs) = make_ext4_vfs();
@@ -411,6 +420,18 @@ fn devfs_urandom_only_present_with_source() {
     let mut buf = [0u8; 4];
     assert_eq!(file.read(&mut buf), Ok(4));
     assert_eq!(buf, [0x5a; 4]);
+    drop(file);
+
+    vfs.umount("/dev").unwrap();
+
+    // 注册了随机源但熵池为空：节点存在，读失败。
+    vfs.mount(
+        "/dev",
+        Arc::new(DevFs::new(Arc::new(NullConsole)).with_random(Arc::new(UnavailableRandom))),
+    )
+    .unwrap();
+    let file = vfs.open("/", "/dev/urandom", OpenFlags::RDONLY, 0).unwrap();
+    assert_eq!(file.read(&mut buf), Err(FsError::Io));
     drop(file);
 
     vfs.umount("/dev").unwrap();

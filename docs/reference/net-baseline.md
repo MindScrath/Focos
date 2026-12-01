@@ -98,9 +98,11 @@ MSYS_NO_PATHCONV=1 qemu-system-riscv64 -machine virt -bios default -m 1G -smp 1 
 
 ## `/dev/urandom`
 
-`kernel/src/fs/vfs/pseudo.rs` 的 `DevFs` 现在可以带一个随机源：注册了才暴露 `urandom`，没注册时目录里没有这个节点，不会给出一个假的随机文件。有 DTB 种子就用种子初始化的 ChaCha20，平台不给种子时用启动时钟兜底——**兜底值只够测试程序取一个随机标识，不是密码学安全的熵**，后续接硬件随机源要替换 `process::runtime::DevRandom`。
+`kernel/src/fs/vfs/pseudo.rs` 的 `DevFs` 可以注册一个随机源：注册了才暴露 `urandom`，没注册时目录里没有这个节点。随机源只转发真实种子初始化的 ChaCha20，**平台没给可信种子时不出现这个设备，也不拿时钟凑数**；注册了但熵池为空时读取返回 `EIO`，不会返回可预测字节。
 
-QEMU 实测：`ls -l /dev` 里出现 `crw-rw-rw- urandom`，连续两次 `head -c 8 /dev/urandom | od` 输出不同。
+QEMU 的 DTB 带 `/chosen/rng-seed`，所以 `process::runtime::seeded()` 为真、设备存在。实测 `ls /dev` 里出现 `urandom`，连续两次 `head -c 8 /dev/urandom | od` 输出不同。
+
+平台不给种子时（真板还没确认），`urandom` 直接不出现在目录里，iperf3 会在启动时打印 `failed to open /dev/urandom: No such file or directory` 并退 1 —— 加设备之前就是这种情况，串口原文在 `work/net-baseline/logs/iperf-client-probe.log`。这是如实反映环境缺能力，不是内核 bug。
 
 ## socket 要接到哪
 

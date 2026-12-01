@@ -239,17 +239,17 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                             ));
                         }
                         let vfs = Vfs::with_clock(fs.clone(), FsClock::new(kernel_fs_timespec));
-                        vfs.mount(
-                            "/dev",
-                            Arc::new(
-                                DevFs::with_block_devices(
-                                    Arc::new(KernelConsole::default()),
-                                    dev_blocks,
-                                )
-                                .with_random(Arc::new(process::runtime::DevRandom)),
-                            ),
-                        )
-                        .expect("mount /dev");
+                        let dev = DevFs::with_block_devices(
+                            Arc::new(KernelConsole::default()),
+                            dev_blocks,
+                        );
+                        // 没有可信种子时不给 `/dev/urandom`，免得把可预测字节当随机数发出去。
+                        let dev = if process::runtime::seeded() {
+                            dev.with_random(Arc::new(process::runtime::DevRandom))
+                        } else {
+                            dev
+                        };
+                        vfs.mount("/dev", Arc::new(dev)).expect("mount /dev");
                         vfs.mount(
                             "/proc",
                             Arc::new(ProcFs::new(Arc::new(KernelProcProvider {
