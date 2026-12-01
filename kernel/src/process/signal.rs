@@ -173,12 +173,37 @@ impl Task {
         let handler = self.signal_action(sig).handler;
         handler == 1 || handler == 0 && matches!(sig, 17 | 18 | 23 | 28)
     }
+    pub(super) fn is_default_stop(&self, sig: usize) -> bool {
+        (19..=22).contains(&sig) && self.signal_action(sig).handler == 0
+    }
     pub(super) fn discard_signal(&mut self, sig: usize) {
         self.pending.discard(sig);
         if self.claimed.is_some_and(|info| info.sig == sig) {
             self.claimed = None;
         }
         self.group_signals.borrow_mut().pending.discard(sig);
+    }
+    pub(super) fn clear_stop_cont_conflict(&mut self, sig: usize) {
+        if matches!(sig, 9 | 18) {
+            self.group_signals.borrow_mut().resume_for(sig);
+            for s in 19..=22 {
+                self.discard_signal(s);
+            }
+        } else if (19..=22).contains(&sig) {
+            self.discard_signal(18);
+        }
+    }
+    pub(super) fn consume_default_stop(&mut self) -> bool {
+        if let Some(sig) = self.next_signal()
+            && self.is_default_stop(sig)
+        {
+            let _ = self.take_signal(sig);
+            self.group_signals
+                .borrow_mut()
+                .set_stopped(true, (sig as i32) << 8 | 0x7f);
+            return true;
+        }
+        false
     }
     pub(super) fn queue_thread_signal(&mut self, info: Info) -> Result<()> {
         if !self.ignores(info.sig) || self.signal_mask & bit(info.sig) != 0 {
@@ -188,14 +213,6 @@ impl Task {
     }
     pub(super) fn queue_group_signal(&self, info: Info) -> Result<()> {
         let mut group = self.group_signals.borrow_mut();
-        if matches!(info.sig, 9 | 18) {
-            group.resume_for(info.sig);
-            for s in 19..=22 {
-                group.pending.discard(s);
-            }
-        } else if (19..=22).contains(&info.sig) {
-            group.pending.discard(18);
-        }
         if !self.ignores(info.sig) || self.signal_mask & bit(info.sig) != 0 {
             group.pending.push(info)?;
         }
@@ -535,7 +552,7 @@ impl Scheduler {
             .ready
             .iter_mut()
             .chain(self.blocked.iter_mut().map(|(t, _)| t))
-            .chain(core::iter::once(task))
+            .chain(core::iter::once(&mut *task))
         {
             if !matches(t) {
                 continue;
@@ -543,17 +560,27 @@ impl Scheduler {
             found = true;
             if sig != 0 {
                 if nr == nr::KILL {
-                    if target > 0 || sent.insert(t.tgid) {
+                    if sent.insert(t.tgid) {
                         t.queue_group_signal(info)?;
                     }
                     if target > 0 {
                         break;
                     }
                 } else {
-                    if matches!(sig, 9 | 18) {
-                        t.group_signals.borrow_mut().resume_for(sig as usize);
-                    }
+                    sent.insert(t.tgid);
                     t.queue_thread_signal(info)?;
+                }
+            }
+        }
+        if sig != 0 && matches!(sig, 9 | 18 | 19..=22) && !sent.is_empty() {
+            for t in self
+                .ready
+                .iter_mut()
+                .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                .chain(core::iter::once(&mut *task))
+            {
+                if sent.contains(&t.tgid) {
+                    t.clear_stop_cont_conflict(sig as usize);
                 }
             }
         }

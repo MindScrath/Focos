@@ -1066,6 +1066,72 @@ fn check_job_control() {
     assert_eq!(call(260, child as usize, pointer, 9), 0);
     assert_eq!(write(pipe[1] as usize, &[1]), 1);
     assert_eq!(wait(child), 23 << 8);
+    assert_eq!(syscall(137, args), 17);
+
+    // 阻塞在 rt_sigsuspend 时收到默认 SIGSTOP/SIGCONT 不应提前返回 -EINTR 或丢失原掩码。
+    let mut ready_pipe = [0i32; 2];
+    assert_eq!(call(59, ready_pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let susp = fork();
+    if susp == 0 {
+        CAUGHT.store(0, Ordering::SeqCst);
+        let act = [record_signal as *const () as usize, 4, 0];
+        assert_eq!(syscall(134, [10, act.as_ptr() as usize, 0, 8, 0, 0]), 0);
+        let orig = 1u64 << 9;
+        let temp = 1u64 << 11;
+        assert_eq!(syscall(135, [2, (&raw const orig) as usize, 0, 8, 0, 0]), 0);
+        assert_eq!(write(ready_pipe[1] as usize, &[1]), 1);
+        assert_eq!(call(133, (&raw const temp) as usize, 8, 0), -4);
+        assert_eq!(CAUGHT.load(Ordering::SeqCst), 1 << 10);
+        let mut after = 0u64;
+        assert_eq!(syscall(135, [2, 0, (&raw mut after) as usize, 8, 0, 0]), 0);
+        assert_eq!(after, orig);
+        exit(29);
+    }
+    assert_eq!(read(ready_pipe[0] as usize, &mut [0]), 1);
+    for _ in 0..4 {
+        call(124, 0, 0, 0);
+    }
+    assert_eq!(call(129, susp as usize, 19, 0), 0);
+    assert_eq!(call(260, susp as usize, pointer, 2), susp);
+    assert_eq!(status, 19 << 8 | 0x7f);
+    assert_eq!(syscall(137, args), 17);
+    assert_eq!((info[2], info[4], info[6]), (5, susp as i32, 19));
+    assert_eq!(call(129, susp as usize, 18, 0), 0);
+    assert_eq!(call(260, susp as usize, pointer, 8), susp);
+    assert_eq!(status, 0xffff);
+    assert_eq!(syscall(137, args), 17);
+    assert_eq!((info[2], info[4], info[6]), (6, susp as i32, 18));
+    for _ in 0..4 {
+        call(124, 0, 0, 0);
+    }
+    assert_eq!(call(260, susp as usize, pointer, 1), 0);
+    assert_eq!(call(129, susp as usize, 10, 0), 0);
+    assert_eq!(wait(susp), 29 << 8);
+    assert_eq!(syscall(137, args), 17);
+
+    // tkill(SIGSTOP) 后再 kill(SIGCONT) 应一并清理线程队列中的待决停止信号，不重复停止。
+    let mut sync_pipe = [0i32; 2];
+    assert_eq!(call(59, sync_pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let tk_child = fork();
+    if tk_child == 0 {
+        assert_eq!(read(sync_pipe[0] as usize, &mut [0]), 1);
+        exit(31);
+    }
+    assert_eq!(call(130, tk_child as usize, 19, 0), 0);
+    assert_eq!(call(129, tk_child as usize, 18, 0), 0);
+    assert_eq!(write(sync_pipe[1] as usize, &[1]), 1);
+    assert_eq!(wait(tk_child), 31 << 8);
+    assert_eq!(syscall(137, args), 17);
+    for fd in [
+        pipe[0],
+        pipe[1],
+        ready_pipe[0],
+        ready_pipe[1],
+        sync_pipe[0],
+        sync_pipe[1],
+    ] {
+        assert_eq!(call(57, fd as usize, 0, 0), 0);
+    }
 }
 
 static THREAD_TID: AtomicU32 = AtomicU32::new(0);

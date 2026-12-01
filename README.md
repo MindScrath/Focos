@@ -21,7 +21,7 @@ FocOS（读作 Focus）是 Rust `no_std` 操作系统。我们要在 VisionFive2
 - **块设备与驱动**：已有统一 512 字节 `BlockDevice` trait、内存盘（[HAL-001](specs/HAL-001.md)）及 QEMU VirtIO-MMIO 块设备驱动（[PR #71](https://github.com/MindScrath/Focos/pull/71)，`drivers/virtio_blk.rs`，基于 `virtio-drivers`，支持 DTB 发现、有界超时读写与落盘验收）；VisionFive2 SD 驱动待 M3 接入（`#3`）。
 - **官方测试入口**：宿主入口 [scripts/official_test.py](scripts/official_test.py) 已合入，保留比赛固定镜像的原始串口与运行日志（[TEST-001](specs/TEST-001.md)）。
 - **用户进程（#5，[PR #72](https://github.com/MindScrath/Focos/pull/72)、[PR #77](https://github.com/MindScrath/Focos/pull/77)）**：QEMU 单核运行磁盘中的 RISC-V ELF。用户任务可被时钟抢占，能创建子进程、按程序头分段加载 ELF、通过管道与控制台通信并等待退出。运行 `make process-smoke` 可检查真实中断、用户异常隔离、控制台轮询唤醒与页帧回收。见 [CORE-001](specs/CORE-001.md)。
-- **文件系统与 VFS（#22 / #7 / #6，[PR #74](https://github.com/MindScrath/Focos/pull/74)、[PR #77](https://github.com/MindScrath/Focos/pull/77)）**：已接入基于 `rsext4` 的可读写 Ext4 后端（`kernel/src/fs/ext4.rs`）、自研 FAT32 核心（`kernel/src/fs/fat32.rs`）、统一 `Vfs` / `FdTable` 与 `/dev`（含 `/dev/vda2`）、`/proc` 伪文件系统，支持用户态 `mount`/`umount2`。进程系统调用和程序加载器共用这套接口，由 `make process-smoke` 与 2025 原版 `basic`（musl/glibc 均 32/32）验证。
+- **文件系统与 VFS（#22 / #7 / #6，[PR #74](https://github.com/MindScrath/Focos/pull/74)、[PR #77](https://github.com/MindScrath/Focos/pull/77)、[PR #82](https://github.com/MindScrath/Focos/pull/82)）**：已接入基于 `rsext4` 的可读写 Ext4 后端（`kernel/src/fs/ext4.rs`）、自研 FAT32 核心（`kernel/src/fs/fat32.rs`）、统一 `Vfs` / `FdTable` 与 `/dev`（含 `/dev/vda2`）、`/proc` 伪文件系统，支持用户态 `mount`/`umount2`。进程系统调用和程序加载器共用这套接口，由 `make process-smoke` 与 2025 原版 `basic`（musl/glibc 均 32/32）验证。
 
 接下来继续推进 **M1 检查点收口与 M2 兼容冲刺**（基于 `scripts/official_test.py` 输出原 11 组差距表，并推进 `mmap`/`brk`/COW、动态链接、线程、信号与回环网络），详见 [路线](docs/roadmap.md) 与 [任务导航](docs/backlog.md)。
 

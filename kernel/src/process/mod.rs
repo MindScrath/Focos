@@ -282,18 +282,52 @@ impl Scheduler {
         self.ready.iter().chain(self.blocked.iter().map(|(t, _)| t))
     }
 
+    fn flush_parent_notices(&mut self, running: Option<&Task>) -> bool {
+        let notices: Vec<_> = self
+            .live()
+            .chain(running)
+            .filter_map(|t| {
+                t.group_signals
+                    .borrow_mut()
+                    .parent_notice
+                    .take()
+                    .map(|status| (t.parent, t.tgid, status))
+            })
+            .collect();
+        for &(parent_pid, child_pid, status) in &notices {
+            if let Some(parent) = self.live().chain(running).find(|t| t.tgid == parent_pid)
+                && parent.signal_action(SIGCHLD).flags & abi::SA_NOCLDSTOP == 0
+            {
+                parent
+                    .queue_group_signal(signal::Info::child(child_pid, status))
+                    .expect("standard SIGCHLD");
+            }
+        }
+        !notices.is_empty()
+    }
+
     fn wake(&mut self, running: Option<&Task>) -> bool {
         let mut i = 0;
-        let mut wrote = false;
+        let mut wrote = self.flush_parent_notices(running);
         while i < self.blocked.len() {
             let (task, wait) = &mut self.blocked[i];
             task.update_timer();
             let wanted_signal =
                 matches!(wait, Wait::SignalSet(set, ..) if task.pending_mask() & *set != 0);
-            let interrupt = !wanted_signal
+            if !wanted_signal
+                && !matches!(wait, Wait::Vfork(_) | Wait::Stopped)
+                && task.consume_default_stop()
+            {
+                wrote = true;
+            }
+            let stopped = task.group_signals.borrow().stopped;
+            let interrupt = !stopped
+                && !wanted_signal
                 && !matches!(wait, Wait::Vfork(_) | Wait::Stopped)
                 && task.next_signal().is_some();
-            let ready = if interrupt {
+            let ready = if stopped {
+                false
+            } else if interrupt {
                 task.claim_interrupt();
                 task.interrupt_wait(wait, self.timer.frequency);
                 true
@@ -372,6 +406,7 @@ impl Scheduler {
                 i += 1;
             }
         }
+        wrote |= self.flush_parent_notices(running);
         wrote
     }
 
@@ -702,7 +737,8 @@ impl Scheduler {
                     continue;
                 }
                 if !self.blocked.iter().any(|(task, w)| {
-                    w.external_wakeup(&task.fds) || task.timer_deadline().is_some()
+                    !task.group_signals.borrow().stopped
+                        && (w.external_wakeup(&task.fds) || task.timer_deadline().is_some())
                 }) {
                     hal::console_write_fmt(format_args!(
                         "FocOS deadlock: {} blocked tasks, no wake source\n",
@@ -713,6 +749,7 @@ impl Scheduler {
                 let alarm = self
                     .blocked
                     .iter()
+                    .filter(|(task, _)| !task.group_signals.borrow().stopped)
                     .flat_map(|(task, w)| {
                         [
                             task.timer_deadline(),
@@ -739,17 +776,13 @@ impl Scheduler {
                     }
                     break;
                 }
-                if let Some(status) = task.group_signals.borrow_mut().parent_notice.take()
-                    && let Some(parent) = self.live().find(|t| t.tgid == task.parent)
-                    && parent.signal_action(SIGCHLD).flags & abi::SA_NOCLDSTOP == 0
-                {
-                    parent
-                        .queue_group_signal(signal::Info::child(task.tgid, status))
-                        .expect("standard SIGCHLD");
-                }
+                self.flush_parent_notices(Some(&task));
                 if task.group_signals.borrow().stopped {
                     self.blocked.push((task, Wait::Stopped));
                     break;
+                }
+                if let Some(mask) = task.restore_mask.take() {
+                    task.signal_mask = mask;
                 }
                 let token = {
                     let mut m = task.memory.borrow_mut();
