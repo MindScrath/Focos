@@ -540,6 +540,41 @@ fn check_fs_metadata(dir: usize) {
 }
 
 /// 在可写临时盘通过真正的 Linux 用户 ABI 检查文件和共享映射。
+fn check_private_mappings() {
+    let fd = call(56, (-100isize) as usize, c"/letters".as_ptr() as usize, 0) as usize;
+    let addr = syscall(222, [0, 4096, 3, 2, fd, 0]) as usize;
+    let view = syscall(222, [0, 4096, 1, 1, fd, 0]) as usize;
+    let p = addr as *mut u8;
+    let q = view as *const u8;
+    unsafe {
+        let first = q.read_volatile();
+        assert_eq!(p.read_volatile(), first);
+        p.write_volatile(0x72);
+        assert_eq!(q.read_volatile(), first);
+        assert_eq!(syscall(222, [addr, 4096, 3, 0x100022, 0, 0]), -17);
+        assert_eq!(syscall(222, [addr, 4096, 3, 0x12, fd, 1]), -22);
+        assert_eq!(p.read_volatile(), 0x72);
+        let child = fork();
+        if child == 0 {
+            // read 需要内核向用户页写回，随后还会直接从用户态写同一页。
+            assert_eq!(call(63, fd, addr, 1), 1);
+            assert_eq!(p.read_volatile(), first);
+            p.write_volatile(0x36);
+            exit(0);
+        }
+        assert_eq!(wait(child), 0);
+        assert_eq!(p.read_volatile(), 0x72);
+        assert_eq!(q.read_volatile(), first);
+        assert_eq!(
+            syscall(222, [addr, 4096, 3, 0x32, usize::MAX, 0]),
+            addr as isize
+        );
+        assert_eq!(p.read_volatile(), 0);
+    }
+    assert_eq!(call(215, addr, 4096, 0), 0);
+    assert_eq!(call(215, view, 4096, 0), 0);
+}
+
 fn check_mapped_file() {
     const CWD: usize = (-100isize) as usize;
     let open = |dir: usize, path: &core::ffi::CStr, flags: usize| {
@@ -831,41 +866,68 @@ fn check_runtime_signals() {
     let mut current = [1u64; 4];
     assert_eq!(call(102, 0, current.as_mut_ptr() as usize, 0), 0);
     assert_eq!(current, [0; 4]);
+
+    let ignored = [1usize, 0, 0];
+    assert_eq!(syscall(134, [10, ignored.as_ptr() as usize, 0, 8, 0, 0]), 0);
+    assert_eq!(syscall(135, [0, (&raw const mask) as usize, 0, 8, 0, 0]), 0);
+    assert_eq!(call(129, pid, 10, 0), 0);
+    assert_eq!(syscall(135, [1, (&raw const mask) as usize, 0, 8, 0, 0]), 0);
+    CAUGHT.store(0, Ordering::SeqCst);
+    assert_eq!(syscall(134, [10, act.as_ptr() as usize, 0, 8, 0, 0]), 0);
+    assert_eq!(CAUGHT.load(Ordering::SeqCst), 0);
+
+    for number in [73, 72] {
+        let mut timeout = [1u64, 0];
+        let ptr = timeout.as_mut_ptr() as usize;
+        let args = if number == 73 {
+            [0, 0, ptr, 0, 0, 0]
+        } else {
+            [0, 0, 0, 0, ptr, 0]
+        };
+        assert_eq!(call(103, 0, timer.as_ptr() as usize, 0), 0);
+        assert_eq!(syscall(number, args), -4);
+        assert!(timeout[0] == 0 && timeout[1] > 0 && timeout[1] < 1_000_000_000);
+    }
 }
 
-fn check_private_mappings() {
-    let fd = call(56, (-100isize) as usize, c"/letters".as_ptr() as usize, 0) as usize;
-    let addr = syscall(222, [0, 4096, 3, 2, fd, 0]) as usize;
-    let view = syscall(222, [0, 4096, 1, 1, fd, 0]) as usize;
-    let p = addr as *mut u8;
-    let q = view as *const u8;
-    unsafe {
-        let first = q.read_volatile();
-        assert_eq!(p.read_volatile(), first);
-        p.write_volatile(0x72);
-        assert_eq!(q.read_volatile(), first);
-        assert_eq!(syscall(222, [addr, 4096, 3, 0x100022, 0, 0]), -17);
-        assert_eq!(syscall(222, [addr, 4096, 3, 0x12, fd, 1]), -22);
-        assert_eq!(p.read_volatile(), 0x72);
-        let child = fork();
-        if child == 0 {
-            // read 需要内核向用户页写回，随后还会直接从用户态写同一页。
-            assert_eq!(call(63, fd, addr, 1), 1);
-            assert_eq!(p.read_volatile(), first);
-            p.write_volatile(0x36);
-            exit(0);
-        }
-        assert_eq!(wait(child), 0);
-        assert_eq!(p.read_volatile(), 0x72);
-        assert_eq!(q.read_volatile(), first);
-        assert_eq!(
-            syscall(222, [addr, 4096, 3, 0x32, usize::MAX, 0]),
-            addr as isize
-        );
-        assert_eq!(p.read_volatile(), 0);
+fn check_job_control() {
+    let mask = 1u64 << 16;
+    let set = (&raw const mask) as usize;
+    assert_eq!(syscall(135, [0, set, 0, 8, 0, 0]), 0);
+    let mut pipe = [0i32; 2];
+    assert_eq!(call(59, pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let child = fork();
+    if child == 0 {
+        let pid = call(172, 0, 0, 0) as usize;
+        assert_eq!(call(129, pid, 19, 0), 0);
+        assert_eq!(read(pipe[0] as usize, &mut [0]), 1);
+        exit(23);
     }
-    assert_eq!(call(215, addr, 4096, 0), 0);
-    assert_eq!(call(215, view, 4096, 0), 0);
+    let mut status = 0i32;
+    let pointer = (&raw mut status) as usize;
+    let timeout = [1u64, 0];
+    let mut info = [0i32; 32];
+    let args = [
+        set,
+        info.as_mut_ptr() as usize,
+        timeout.as_ptr() as usize,
+        8,
+        0,
+        0,
+    ];
+    assert_eq!(call(260, child as usize, pointer, 2), child);
+    assert_eq!(status, 19 << 8 | 0x7f);
+    assert_eq!(syscall(137, args), 17);
+    assert_eq!((info[2], info[4], info[6]), (5, child as i32, 19));
+    assert_eq!(call(260, child as usize, pointer, 3), 0);
+    assert_eq!(call(129, child as usize, 18, 0), 0);
+    assert_eq!(call(260, child as usize, pointer, 8), child);
+    assert_eq!(status, 0xffff);
+    assert_eq!(syscall(137, args), 17);
+    assert_eq!((info[2], info[4], info[6]), (6, child as i32, 18));
+    assert_eq!(call(260, child as usize, pointer, 9), 0);
+    assert_eq!(write(pipe[1] as usize, &[1]), 1);
+    assert_eq!(wait(child), 23 << 8);
 }
 
 static THREAD_TID: AtomicU32 = AtomicU32::new(0);
@@ -1171,10 +1233,7 @@ extern "C" fn start(stack: *const usize) -> ! {
     assert_eq!(call(9999, 0, 0, 0), -38);
     let checks = [
         probe(b"user: signal frame and timer", check_runtime_signals),
-        probe(
-            b"user: file private fixed and fork COW",
-            check_private_mappings,
-        ),
+        probe(b"user: child stop and continue", check_job_control),
         probe(b"user: clone TLS and futex", check_thread_futex),
         probe(b"user: mmap pid and mkdir ABI", check_review_abi),
         probe(b"user: clone exit signal", check_clone_wait),
@@ -1191,6 +1250,10 @@ extern "C" fn start(stack: *const usize) -> ! {
         probe(b"user: cross-suite exec", || {
             exec_check(c"/musl/app", c"suite", 40)
         }),
+        probe(
+            b"user: file private fixed and fork COW",
+            check_private_mappings,
+        ),
         probe(b"user: large write", || large_pipe_write(false)),
         probe(b"user: large writev", || large_pipe_write(true)),
         probe(b"user: pipe edges", check_pipe_edges),

@@ -161,8 +161,22 @@ impl WaitSet {
                     && fds.get(e.fd as usize).is_ok_and(|f| f.is_console_input())
             })
     }
-    pub(super) fn interrupt(&mut self, task: &mut Task) {
+    fn write_timeout(&self, mem: &Memory, now: u64, frequency: u64) -> Result<()> {
+        if let Some((addr, deadline)) = self.timeout {
+            let left = deadline.saturating_sub(now);
+            let ns = u128::from(left % frequency) * 1_000_000_000 / u128::from(frequency);
+            let words = [(left / frequency).to_le_bytes(), (ns as u64).to_le_bytes()];
+            // Linux 原始系统调用尽可能写回剩余时长；只读的 timeout 仍可作为输入。
+            if mem.check(addr, 16, true).is_ok() {
+                mem.write(addr, words.as_flattened())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn interrupt(&mut self, task: &mut Task, frequency: u64) -> Result<()> {
         task.restore_mask = self.saved_mask.take();
+        self.write_timeout(&task.memory.borrow(), hal::read_time(), frequency)
     }
 
     pub(super) fn deadline(&self) -> Option<u64> {
@@ -239,15 +253,7 @@ impl WaitSet {
             task.signal_mask = mask;
         }
         let mem = task.memory.borrow();
-        if let Some((addr, deadline)) = self.timeout {
-            let left = deadline.saturating_sub(now);
-            let ns = u128::from(left % frequency) * 1_000_000_000 / u128::from(frequency);
-            let words = [(left / frequency).to_le_bytes(), (ns as u64).to_le_bytes()];
-            // Linux 原始系统调用尽可能写回剩余时长；只读的 timeout 仍可作为输入。
-            if mem.check(addr, 16, true).is_ok() {
-                mem.write(addr, words.as_flattened())?;
-            }
-        }
+        self.write_timeout(&mem, now, frequency)?;
         let count = count?;
         self.copy_result(&mem)?;
         Ok(Some(count))

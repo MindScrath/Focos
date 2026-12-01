@@ -554,10 +554,17 @@ impl Memory {
             .filter(|v| *v <= USER_END)
             .ok_or(EFAULT)?;
         let flags = if writable { Flags::W } else { Flags::R };
-        for n in addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
+        let pages = addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
+        for n in pages.clone() {
             let i = self.index(VirtPageNum(n)).map_err(|_| EFAULT)?;
             if !self.pages[i].flags.contains(flags) || !self.pages[i].frame.present() {
                 return Err(EFAULT);
+            }
+        }
+        // 文件偏移、管道数据和新描述符在用户缓冲区可写后才能交付。
+        if writable {
+            for n in pages {
+                self.resolve_write(VirtPageNum(n))?;
             }
         }
         Ok(())
@@ -591,11 +598,6 @@ impl Memory {
 
     pub fn write(&self, addr: usize, src: &[u8]) -> Result<()> {
         self.check(addr, src.len(), true)?;
-        if !src.is_empty() {
-            for n in addr / PAGE_SIZE..(addr + src.len()).div_ceil(PAGE_SIZE) {
-                self.resolve_write(VirtPageNum(n))?;
-            }
-        }
         self.table
             .borrow()
             .copy_to_user(addr, src)
@@ -1115,8 +1117,11 @@ pub(super) fn check_user_memory() -> Result<()> {
             assert!(f.contains(Flags::U) && !f.contains(Flags::W));
         }
         let before_write = mm::available_frames();
-        child.write(start, &[42])?;
+        child.check(start, 1, true)?;
         assert_eq!(before_write - mm::available_frames(), 1);
+        let prepared = mm::available_frames();
+        child.write(start, &[42])?;
+        assert_eq!(mm::available_frames(), prepared);
         assert_ne!(leaf(&child, start).0, source);
         assert_eq!(
             leaf(&child, start + PAGE_SIZE).0,
