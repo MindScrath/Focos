@@ -886,6 +886,22 @@ extern "C" fn runtime_thread() -> ! {
 }
 
 fn check_thread_futex() {
+    let (mut previous, mut size) = (0usize, 0usize);
+    let lenp = (&raw mut size) as usize;
+    assert_eq!(call(100, 0, (&raw mut previous) as usize, lenp), 0);
+    assert_eq!(size, size_of::<[usize; 3]>());
+    let mut list = [0usize; 3];
+    let head = list.as_mut_ptr() as usize;
+    list[0] = head;
+    assert_eq!(call(99, head, size, 0), 0);
+    let mut observed = 0usize;
+    let headp = (&raw mut observed) as usize;
+    let tid = call(178, 0, 0, 0) as usize;
+    assert_eq!(call(100, tid, headp, lenp), 0);
+    assert_eq!(observed, head);
+    assert_eq!(call(100, i32::MAX as usize, headp, lenp), -3);
+    assert_eq!(call(100, 0, headp, usize::MAX), -14);
+    assert_eq!(call(99, previous, size, 0), 0);
     let stack = syscall(222, [0, 32768, 3, 0x22, usize::MAX, 0]) as usize;
     let addr = THREAD_TID.as_ptr() as usize;
     let state = THREAD_STATE.as_ptr() as usize;

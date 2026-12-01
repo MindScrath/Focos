@@ -476,10 +476,27 @@ impl Scheduler {
             }
             nr::FUTEX => return self.futex(task, args),
             nr::SET_ROBUST_LIST => {
-                if b != 24 {
+                if b != size_of::<[usize; 3]>() {
                     return Err(EINVAL);
                 }
                 task.robust_list = a;
+                0
+            }
+            nr::GET_ROBUST_LIST => {
+                let tid = a as i32;
+                let head = if tid == 0 || tid == task.pid as i32 {
+                    task.robust_list
+                } else {
+                    self.live()
+                        .find(|t| t.pid as i32 == tid)
+                        .ok_or(ESRCH)?
+                        .robust_list
+                };
+                let mem = task.memory.borrow();
+                mem.check(b, size_of::<usize>(), true)?;
+                mem.check(c, size_of::<usize>(), true)?;
+                mem.write(c, &size_of::<[usize; 3]>().to_le_bytes())?;
+                mem.write(b, &head.to_le_bytes())?;
                 0
             }
             nr::CLONE => return self.fork(task, args),

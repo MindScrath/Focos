@@ -38,6 +38,7 @@ pub mod nr {
     pub const SET_TID_ADDRESS: usize = 96;
     pub const FUTEX: usize = 98;
     pub const SET_ROBUST_LIST: usize = 99;
+    pub const GET_ROBUST_LIST: usize = 100;
     pub const GETITIMER: usize = 102;
     pub const SETITIMER: usize = 103;
     pub const KILL: usize = 129;

@@ -109,7 +109,11 @@ def run(image, suite, groups, require_all=False, sort_source=None):
                   partial(measure, pattern=rf"{label}: ([0-9]+(?:\.[0-9]+)?) microseconds"))
     if "pthread" in groups:
         for kind in ("static", "dynamic"):
-            for case in ("pthread_cond", "pthread_condattr_setclock"):
+            cases = ["pthread_cond", "pthread_condattr_setclock", "pthread_tsd",
+                     "pthread_robust_detach", "pthread_rwlock_ebusy"]
+            if kind == "dynamic":
+                cases += ["sem_init", "tls_init", "tls_local_exec"]
+            for case in cases:
                 shell(f"{kind}-{case}", f"./runtest.exe -w entry-{kind}.exe {case}", partial(pthread, kind=kind, case=case))
 
 
