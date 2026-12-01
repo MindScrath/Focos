@@ -15,7 +15,7 @@
 | `musl/netperf_testcode.sh` | 757 | `f21b968600090c837d47d825ddd8e311a00c75ad7d9b6d2cf8f312d62a335b6f` |
 | `glibc/netperf_testcode.sh` | 759 | `06725f6fe0ce659bcca896c131db913ba4b93155905f20d0bfcd5bffac52e4c3` |
 
-两套 libc 的脚本除了组标记里的 libc 后缀，内容一致。下面两张表可以用一个只读脚本复现，不挂载、不写盘：
+两套 libc 的脚本除了组标记里的 libc 后缀，内容一致。下面两张表可以用一个只读脚本复现，不挂载、不写盘。脚本依赖 `ext4` 包，本次验证的环境是 Python 3.13.14 + ext4 1.4.1（`python -m pip install ext4==1.4.1`，许可与用途登记在 [`docs/references.md`](../references.md)）：
 
 ```bash
 python scripts/net_inventory.py --image ../inputs/sdcard-rv.img --json ../work/net-baseline/net-inventory.json
@@ -70,7 +70,7 @@ netperf 组，两套 libc 一样。服务端 `./netserver -D -L 127.0.0.1 -p 128
 
 ## FOCOS 实测
 
-环境：Windows 11、Rust 1.99.0、QEMU 9.2.4（xPack）、`-m 1G -smp 1`，镜像 `inputs/sdcard-rv.img`，`snapshot=on` 丢弃写入。内核基线 `6a08c04` 加本分支改动，构建产物 SHA-256 见 `run.json` 式的记录（本节命令可原样复跑）。
+环境：Windows 11、Rust 1.99.0、QEMU 9.2.4（xPack）、`-m 1G -smp 1`，镜像 `inputs/sdcard-rv.img`（解压后 SHA-256 `95973543…`），`snapshot=on` 丢弃写入。内核基线 `6a08c04` 加本分支改动，ELF SHA-256 `63ab6e61c53c1187d6e27410a99e0a305378edc7a809e8464758388d20f23c17`。下面的命令可原样复跑。
 
 ```bash
 MSYS_NO_PATHCONV=1 qemu-system-riscv64 -machine virt -bios default -m 1G -smp 1 \
