@@ -6,9 +6,13 @@ use super::{
     fd::{NONBLOCK, OpenFile, PIPE_BUF},
     load_program,
 };
-use crate::fs::{FsError, Metadata, NodeKind, OpenFlags, SeekFrom};
+use crate::block::ArcBlockDevice;
+use crate::fs::{
+    Ext4Filesystem, Ext4Fs, Fat32Filesystem, Fat32Fs, FsError, Metadata, NodeKind, OpenFlags,
+    SeekFrom,
+};
 use crate::hal;
-use alloc::{borrow::Cow, rc::Rc, vec::Vec};
+use alloc::{borrow::Cow, rc::Rc, sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
 impl Scheduler {
@@ -103,6 +107,26 @@ impl Scheduler {
                 let n = target.len().min(size as usize);
                 mem.write(c, &target.as_bytes()[..n])?;
                 n
+            }
+            nr::UMOUNT2 => {
+                const UMOUNT_NOFOLLOW: usize = 8;
+                if b & !UMOUNT_NOFOLLOW != 0 {
+                    return Err(EINVAL);
+                }
+                let target = task.memory.borrow().string(a, 4096)?;
+                if target.is_empty() {
+                    return Err(ENOENT);
+                }
+                let cwd = task.cwd.directory_path().map_err(FsError::to_errno)?;
+                task.files
+                    .vfs
+                    .umount_existing(&cwd, &target, b & UMOUNT_NOFOLLOW != 0)
+                    .map_err(FsError::to_errno)?;
+                0
+            }
+            nr::MOUNT => {
+                mount_fs(task, a, b, c, d, e)?;
+                0
             }
             nr::STATFS | nr::FSTATFS => {
                 let stats = if number == nr::FSTATFS {
@@ -975,4 +999,82 @@ fn signal_action(
         }
     }
     Ok(())
+}
+
+fn mount_fs(
+    task: &Task,
+    source_ptr: usize,
+    target_ptr: usize,
+    fstype_ptr: usize,
+    flags: usize,
+    data_ptr: usize,
+) -> Result<()> {
+    const MS_RDONLY: usize = 1;
+    const MS_SILENT: usize = 0x8000;
+    const MS_MGC_MSK: usize = 0xffff_0000;
+    const MS_MGC_VAL: usize = 0xc0ed_0000;
+    const SUPPORTED_MOUNT_FLAGS: usize = MS_RDONLY | MS_SILENT;
+    let flags = if (flags & MS_MGC_MSK) == MS_MGC_VAL {
+        flags & !MS_MGC_MSK
+    } else {
+        flags
+    };
+    if flags & !SUPPORTED_MOUNT_FLAGS != 0 {
+        return Err(EINVAL);
+    }
+    if target_ptr == 0 {
+        return Err(EFAULT);
+    }
+    if source_ptr == 0 || fstype_ptr == 0 {
+        return Err(EINVAL);
+    }
+    let (source_raw, target_raw, fstype) = {
+        let mem = task.memory.borrow();
+        let target = mem.string(target_ptr, 4096)?;
+        let fstype = mem.string(fstype_ptr, 256)?;
+        let source = mem.string(source_ptr, 4096)?;
+        if data_ptr != 0
+            && let Err(err) = mem.string(data_ptr, 4096)
+        {
+            return Err(if err == ENAMETOOLONG { EINVAL } else { err });
+        }
+        (source, target, fstype)
+    };
+    if !matches!(fstype.as_str(), "vfat" | "fat32" | "msdos" | "ext4") {
+        return Err(ENODEV);
+    }
+    if target_raw.is_empty() || source_raw.is_empty() {
+        return Err(ENOENT);
+    }
+
+    let cwd = task.cwd.directory_path().map_err(FsError::to_errno)?;
+    let vfs = &task.files.vfs;
+    let blk = vfs
+        .open_block_device(&cwd, &source_raw)
+        .map_err(FsError::to_errno)?;
+    let want_ro = flags & MS_RDONLY != 0;
+    if !want_ro && blk.read_only() {
+        return Err(EROFS);
+    }
+    let ro = want_ro || blk.read_only();
+    let dev_key = Arc::as_ptr(&blk) as *const () as usize;
+
+    let clock = vfs.clock();
+    let mount_err = |err: FsError| match err {
+        FsError::Corrupted | FsError::InvalidInput | FsError::Unsupported => EINVAL,
+        other => other.to_errno(),
+    };
+    vfs.mount_existing_with(&cwd, &target_raw, Some(dev_key), || match fstype.as_str() {
+        "vfat" | "fat32" | "msdos" => {
+            let fat =
+                Fat32Fs::mount_with_clock(ArcBlockDevice(blk), clock, ro).map_err(mount_err)?;
+            Ok(Arc::new(Fat32Filesystem::new(fat)))
+        }
+        "ext4" => {
+            let ext4 =
+                Ext4Fs::mount_with_clock(ArcBlockDevice(blk), clock, ro).map_err(mount_err)?;
+            Ok(Arc::new(Ext4Filesystem::new(ext4)))
+        }
+        _ => Err(ENODEV),
+    })
 }

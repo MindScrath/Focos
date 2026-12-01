@@ -237,7 +237,7 @@ impl OpenFileDescription {
         }
         let mut entries = self.fs.read_dir(self.ino)?;
         if let Some(vfs) = self.vfs.upgrade() {
-            vfs.augment_dir_with_mounts(&self.directory_path()?, &mut entries);
+            vfs.augment_dir_with_mounts(self.mount_id, &self.directory_path()?, &mut entries);
         }
         Ok(entries)
     }
@@ -250,6 +250,18 @@ impl OpenFileDescription {
     }
 
     pub fn sync(&self) -> Result<(), FsError> {
+        if self.kind == NodeKind::BlockDevice {
+            if let Some(dev) = self.fs.block_device(self.ino) {
+                if dev.read_only() {
+                    return Ok(());
+                }
+                return match dev.flush() {
+                    Ok(()) | Err(crate::block::BlockError::Unsupported) => Ok(()),
+                    Err(err) => Err(FsError::from(err)),
+                };
+            }
+            return Err(FsError::InvalidInput);
+        }
         if !matches!(self.kind, NodeKind::RegularFile | NodeKind::Directory) {
             return Err(FsError::InvalidInput);
         }

@@ -1,0 +1,172 @@
+//! 将 `Fat32Fs<D>` 适配为统一 VFS `Filesystem` 后端。
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use spin::Mutex;
+
+use crate::block::BlockDevice;
+use crate::fs::error::FsError;
+use crate::fs::fat32::{Fat32Fs, Fat32Stat};
+use crate::fs::vfs::{DirEntry, FileTime, Filesystem, FsStats, Metadata};
+
+static NEXT_FAT_DEV_ID: AtomicU64 = AtomicU64::new(100);
+
+/// 线程安全封装的可读写/只读 FAT32 VFS 后端。
+pub struct Fat32Filesystem<D: BlockDevice + Send + 'static> {
+    dev_id: u64,
+    inner: Mutex<Fat32Fs<D>>,
+}
+
+impl<D: BlockDevice + Send + 'static> Fat32Filesystem<D> {
+    pub fn new(fs: Fat32Fs<D>) -> Self {
+        Self {
+            dev_id: NEXT_FAT_DEV_ID.fetch_add(1, Ordering::Relaxed),
+            inner: Mutex::new(fs),
+        }
+    }
+}
+
+fn map_stat(dev_id: u64, st: Fat32Stat) -> Metadata {
+    Metadata {
+        dev: dev_id,
+        ino: st.ino,
+        kind: st.kind,
+        mode: st.mode,
+        uid: 0,
+        gid: 0,
+        nlink: st.nlink,
+        size: st.size,
+        blocks: st.blocks,
+        atime: st.atime,
+        mtime: st.mtime,
+        ctime: st.ctime,
+    }
+}
+
+impl<D: BlockDevice + Send + 'static> Filesystem for Fat32Filesystem<D> {
+    fn io_sectors(&self) -> (u64, u64) {
+        let fs = self.inner.lock();
+        (fs.sectors_read(), fs.sectors_written())
+    }
+
+    fn name(&self) -> &'static str {
+        "vfat"
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.lock().is_read_only()
+    }
+
+    fn stats(&self) -> Result<FsStats, FsError> {
+        Ok(self.inner.lock().stats(self.dev_id))
+    }
+
+    fn set_times(&self, ino: u64, times: [FileTime; 2]) -> Result<(), FsError> {
+        self.inner.lock().set_times(ino, times)
+    }
+
+    fn root_inode(&self) -> u64 {
+        self.inner.lock().root_inode()
+    }
+
+    fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
+        let st = self.inner.lock().stat(ino)?;
+        Ok(map_stat(self.dev_id, st))
+    }
+
+    fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError> {
+        let found = self.inner.lock().lookup(parent, name)?;
+        Ok(found.map(|st| map_stat(self.dev_id, st)))
+    }
+
+    fn read_dir(&self, dir_ino: u64) -> Result<Vec<DirEntry>, FsError> {
+        let entries = self.inner.lock().read_dir(dir_ino)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| DirEntry {
+                ino: e.ino,
+                kind: e.kind,
+                name: e.name,
+            })
+            .collect())
+    }
+
+    fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.inner.lock().read_at(ino, offset, buf)
+    }
+
+    fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.inner.lock().write_at(ino, offset, data)
+    }
+
+    fn append_at(&self, ino: u64, data: &[u8]) -> Result<(u64, usize), FsError> {
+        let mut fs = self.inner.lock();
+        let end = fs.stat(ino)?.size;
+        let n = fs.write_at(ino, end, data)?;
+        Ok((end.saturating_add(n as u64), n))
+    }
+
+    fn truncate(&self, ino: u64, size: u64) -> Result<(), FsError> {
+        self.inner.lock().truncate(ino, size)
+    }
+
+    fn create_file(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
+        let st = self.inner.lock().create_file(parent, name, mode)?;
+        Ok(map_stat(self.dev_id, st))
+    }
+
+    fn create_dir(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
+        let st = self.inner.lock().create_dir(parent, name, mode)?;
+        Ok(map_stat(self.dev_id, st))
+    }
+
+    fn create_symlink(
+        &self,
+        _parent: u64,
+        _name: &str,
+        _target: &str,
+    ) -> Result<Metadata, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    fn read_symlink(&self, _ino: u64) -> Result<String, FsError> {
+        Err(FsError::InvalidInput)
+    }
+
+    fn hard_link(&self, _target: u64, _parent: u64, _name: &str) -> Result<Metadata, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    fn unlink(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+        self.inner.lock().unlink(parent, name)
+    }
+
+    fn rmdir(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+        self.inner.lock().rmdir(parent, name)
+    }
+
+    fn reap_unlinked(&self, ino: u64) -> Result<(), FsError> {
+        self.inner.lock().reap_unlinked(ino)
+    }
+
+    fn rename(
+        &self,
+        old_parent: u64,
+        old_name: &str,
+        new_parent: u64,
+        new_name: &str,
+    ) -> Result<Option<(u64, bool)>, FsError> {
+        self.inner
+            .lock()
+            .rename(old_parent, old_name, new_parent, new_name)
+    }
+
+    fn sync(&self) -> Result<(), FsError> {
+        self.inner.lock().sync()
+    }
+
+    fn unmount(&self) -> Result<(), FsError> {
+        self.inner.lock().unmount()
+    }
+}

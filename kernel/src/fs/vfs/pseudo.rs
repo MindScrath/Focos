@@ -6,6 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::block::{BLOCK_SIZE, SharedBlockDevice};
 use crate::fs::error::FsError;
 use crate::fs::vfs::{DirEntry, Filesystem, Metadata, NodeKind};
 
@@ -13,6 +14,7 @@ const DEV_ROOT_INO: u64 = 1;
 const DEV_NULL_INO: u64 = 2;
 const DEV_ZERO_INO: u64 = 3;
 const DEV_CONSOLE_INO: u64 = 4;
+const DEV_BLOCK_INO_BASE: u64 = 16;
 
 /// 控制台 I/O 回调接口，用于隔离 `/dev/console` 与底层架构/驱动。
 pub trait ConsoleIo: Send + Sync {
@@ -39,14 +41,34 @@ impl ConsoleIo for NullConsole {
     }
 }
 
-/// `/dev` 伪文件系统：提供 `null`、`zero`、`console`。
+/// `/dev` 伪文件系统：提供 `null`、`zero`、`console`、`tty` 及注册的块设备节点。
 pub struct DevFs {
     console: Arc<dyn ConsoleIo>,
+    block_devices: Vec<(String, Arc<dyn SharedBlockDevice>)>,
 }
 
 impl DevFs {
     pub fn new(console: Arc<dyn ConsoleIo>) -> Self {
-        Self { console }
+        Self {
+            console,
+            block_devices: Vec::new(),
+        }
+    }
+
+    pub fn with_block_devices(
+        console: Arc<dyn ConsoleIo>,
+        block_devices: Vec<(String, Arc<dyn SharedBlockDevice>)>,
+    ) -> Self {
+        Self {
+            console,
+            block_devices,
+        }
+    }
+
+    fn block_slot(&self, ino: u64) -> Option<(&str, &Arc<dyn SharedBlockDevice>)> {
+        let idx = usize::try_from(ino.checked_sub(DEV_BLOCK_INO_BASE)?).ok()?;
+        let (name, dev) = self.block_devices.get(idx)?;
+        Some((name.as_str(), dev))
     }
 
     fn dev_meta(ino: u64, kind: NodeKind, mode: u16) -> Metadata {
@@ -72,6 +94,10 @@ impl Filesystem for DevFs {
         (ino == DEV_CONSOLE_INO).then_some(self.console.as_ref())
     }
 
+    fn block_device(&self, ino: u64) -> Option<Arc<dyn SharedBlockDevice>> {
+        self.block_slot(ino).map(|(_, dev)| dev.clone())
+    }
+
     fn stats(&self) -> Result<super::FsStats, FsError> {
         Ok(super::FsStats::devtmpfs())
     }
@@ -90,7 +116,14 @@ impl Filesystem for DevFs {
             DEV_NULL_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666)),
             DEV_ZERO_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666)),
             DEV_CONSOLE_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020620)),
-            _ => Err(FsError::NotFound),
+            _ => {
+                let (_, dev) = self.block_slot(ino).ok_or(FsError::NotFound)?;
+                let mut meta = Self::dev_meta(ino, NodeKind::BlockDevice, 0o060660);
+                let blocks = dev.block_count();
+                meta.blocks = blocks;
+                meta.size = blocks.saturating_mul(BLOCK_SIZE as u64);
+                Ok(meta)
+            }
         }
     }
 
@@ -103,7 +136,12 @@ impl Filesystem for DevFs {
             "null" => DEV_NULL_INO,
             "zero" => DEV_ZERO_INO,
             "console" | "tty" => DEV_CONSOLE_INO,
-            _ => return Ok(None),
+            other => {
+                let Some(idx) = self.block_devices.iter().position(|(n, _)| n == other) else {
+                    return Ok(None);
+                };
+                DEV_BLOCK_INO_BASE + idx as u64
+            }
         };
         self.stat(ino).map(Some)
     }
@@ -112,7 +150,7 @@ impl Filesystem for DevFs {
         if dir_ino != DEV_ROOT_INO {
             return Err(FsError::NotADirectory);
         }
-        Ok(vec![
+        let mut entries = vec![
             DirEntry {
                 ino: DEV_ROOT_INO,
                 kind: NodeKind::Directory,
@@ -143,10 +181,18 @@ impl Filesystem for DevFs {
                 kind: NodeKind::CharDevice,
                 name: "tty".to_string(),
             },
-        ])
+        ];
+        for (idx, (name, _)) in self.block_devices.iter().enumerate() {
+            entries.push(DirEntry {
+                ino: DEV_BLOCK_INO_BASE + idx as u64,
+                kind: NodeKind::BlockDevice,
+                name: name.clone(),
+            });
+        }
+        Ok(entries)
     }
 
-    fn read_at(&self, ino: u64, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+    fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         match ino {
             DEV_NULL_INO => Ok(0),
             DEV_ZERO_INO => {
@@ -155,16 +201,63 @@ impl Filesystem for DevFs {
             }
             DEV_CONSOLE_INO => self.console.read(buf),
             DEV_ROOT_INO => Err(FsError::IsADirectory),
-            _ => Err(FsError::NotFound),
+            _ => {
+                let (_, dev) = self.block_slot(ino).ok_or(FsError::NotFound)?;
+                let total = dev.block_count().saturating_mul(BLOCK_SIZE as u64);
+                if buf.is_empty() || offset >= total {
+                    return Ok(0);
+                }
+                let to_read = (total - offset).min(buf.len() as u64) as usize;
+                let mut sec = [0u8; BLOCK_SIZE];
+                let mut done = 0;
+                while done < to_read {
+                    let pos = offset + done as u64;
+                    let blk = pos / BLOCK_SIZE as u64;
+                    let off = (pos % BLOCK_SIZE as u64) as usize;
+                    let take = (BLOCK_SIZE - off).min(to_read - done);
+                    dev.read_block(blk, &mut sec)?;
+                    buf[done..done + take].copy_from_slice(&sec[off..off + take]);
+                    done += take;
+                }
+                Ok(to_read)
+            }
         }
     }
 
-    fn write_at(&self, ino: u64, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+    fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         match ino {
             DEV_NULL_INO | DEV_ZERO_INO => Ok(data.len()),
             DEV_CONSOLE_INO => self.console.write(data),
             DEV_ROOT_INO => Err(FsError::IsADirectory),
-            _ => Err(FsError::NotFound),
+            _ => {
+                let (_, dev) = self.block_slot(ino).ok_or(FsError::NotFound)?;
+                if dev.read_only() {
+                    return Err(FsError::ReadOnly);
+                }
+                let total = dev.block_count().saturating_mul(BLOCK_SIZE as u64);
+                if data.is_empty() {
+                    return Ok(0);
+                }
+                if offset >= total {
+                    return Err(FsError::NoSpace);
+                }
+                let to_write = (total - offset).min(data.len() as u64) as usize;
+                let mut sec = [0u8; BLOCK_SIZE];
+                let mut done = 0;
+                while done < to_write {
+                    let pos = offset + done as u64;
+                    let blk = pos / BLOCK_SIZE as u64;
+                    let off = (pos % BLOCK_SIZE as u64) as usize;
+                    let put = (BLOCK_SIZE - off).min(to_write - done);
+                    if off != 0 || put != BLOCK_SIZE {
+                        dev.read_block(blk, &mut sec)?;
+                    }
+                    sec[off..off + put].copy_from_slice(&data[done..done + put]);
+                    dev.write_block(blk, &sec)?;
+                    done += put;
+                }
+                Ok(to_write)
+            }
         }
     }
 
@@ -172,6 +265,7 @@ impl Filesystem for DevFs {
         match ino {
             DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO => Err(FsError::IsADirectory),
+            _ if self.block_slot(ino).is_some() => Err(FsError::InvalidInput),
             _ => Err(FsError::NotFound),
         }
     }

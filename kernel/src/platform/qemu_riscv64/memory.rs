@@ -133,6 +133,8 @@ pub unsafe fn probe_boot_info(dtb_start: usize) -> BootInfo {
             virtio_mmio.push(region.starting_address as usize);
         }
     }
+    virtio_mmio.sort_unstable();
+    virtio_mmio.dedup();
 
     let random_seed = fdt
         .find_node("/chosen")

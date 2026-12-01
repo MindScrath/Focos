@@ -45,9 +45,9 @@ make check
 
 要取得 basic、BusyBox、Lua 的逐项成绩，在同一命令后加 `--groups basic busybox lua --judge-dir /path/to/autotest-for-oskernel/kernel/judge`。BusyBox 和 Lua 运行原盘的 `*_testcode.sh`。脚本核对判分器 SHA-256，将六份 JSON 写入 `target/evidence/<组名>-<libc>-judge.json`，同时显示完整通过的用例数和断言数。管道回归核对 `while read` 依次输出 `one`、`two`。Lua 另行检查原版 `file_io.lua` 的返回值，写文件后关闭并重新打开，比对读回的字节。两份串口保存在 `target/evidence/lua-io-{musl,glibc}.log`。[固定版官方判分器](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge)
 
-`pre-20250615` 比赛盘内，两份 `basic/run-all.sh` 的权限都是 `0644`。原版外层脚本执行 `./run-all.sh` 会收到 `Permission denied`，随后仍打印组结束标记。核对成绩时要看组内逐项输出。可用 `debugfs -R 'stat /musl/basic/run-all.sh' sdcard-rv.img` 查看原盘权限。
+`pre-20250615` 比赛盘内，两份 `basic/run-all.sh` 的权限都是 `0644`。原版外层脚本直接 `./run-all.sh` 会因无执行权限收到 `-EACCES`，默认入口在检测到 `0644` 时改用 `busybox sh ./run-all.sh` 读取执行并保留标准组标记（不放宽 `execve` 权限校验）。可用 `debugfs -R 'stat /musl/basic/run-all.sh' sdcard-rv.img` 查看原盘权限。
 
-用户文件描述符和 ELF 加载器共用虚拟文件系统（VFS）。普通文件支持读写、目录枚举、元数据查询、同步和共享映射。当前根卷为 Ext4，`/dev` 和 `/proc` 在启动时挂载。basic 的 `mount` 和 `umount` 需要用户态可挂载的 vfat 设备。
+用户文件描述符和 ELF 加载器共用虚拟文件系统（VFS）。普通文件支持读写、目录枚举、元数据查询、同步和共享映射。当前根卷为 Ext4，`/dev` 和 `/proc` 在启动时挂载；`/dev/vda2`（独立 VirtIO 盘/MBR 分区或稀疏 FAT32 卷）支持用户态 `mount`/`umount2` 挂载 `vfat`。
 
 | 遇到问题 | 先检查 |
 | --- | --- |

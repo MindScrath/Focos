@@ -1,6 +1,7 @@
 //! QEMU VirtIO-MMIO 块设备驱动（基于 `virtio-drivers`），实现 `BlockDevice`。
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::hint::spin_loop;
 use core::ptr::NonNull;
 use core::sync::atomic::{Ordering, fence};
@@ -78,23 +79,28 @@ impl VirtIOBlock {
         self.inner.readonly()
     }
 
-    /// 扫描 DTB 提供的 `virtio,mmio` 物理基址列表，探测并初始化首个 VirtIO 块设备。
+    /// 扫描 DTB 提供的 `virtio,mmio` 物理基址列表，探测并初始化所有 VirtIO 块设备。
     ///
     /// `timebase_hz` 用于将轮询超时换算为 `time` CSR tick 数。
     ///
     /// # Safety
     /// 调用者须保证内核页表已激活（`KERNEL_MMIO_OFFSET` 映射有效），
     /// 且 `mmio_phys_addrs` 来自可信 DTB、不存在同一设备的重复驱动实例。
-    pub unsafe fn probe(mmio_phys_addrs: &[usize], timebase_hz: u64) -> Option<Self> {
+    pub unsafe fn probe_all(mmio_phys_addrs: &[usize], timebase_hz: u64) -> Vec<Self> {
         let timeout_ticks = if timebase_hz > 0 {
             timebase_hz.saturating_mul(IO_TIMEOUT_SECS)
         } else {
             FALLBACK_TIMEOUT_TICKS
         };
 
+        let mut found = Vec::new();
         for &paddr in mmio_phys_addrs {
-            let vaddr = paddr.checked_add(KERNEL_MMIO_OFFSET)?;
-            let header = NonNull::new(vaddr as *mut VirtIOHeader)?;
+            let Some(vaddr) = paddr.checked_add(KERNEL_MMIO_OFFSET) else {
+                continue;
+            };
+            let Some(header) = NonNull::new(vaddr as *mut VirtIOHeader) else {
+                continue;
+            };
             // SAFETY: 地址来自 DTB `virtio,mmio` 节点，已映射在 KERNEL_MMIO_OFFSET。
             let Ok(mut transport) = (unsafe { MmioTransport::new(header) }) else {
                 continue;
@@ -112,7 +118,7 @@ impl VirtIOBlock {
                 resp: Box::new(BlkResp::default()),
                 data: Box::new([0u8; BLOCK_SIZE]),
             };
-            return Some(Self {
+            found.push(Self {
                 inner: blk,
                 capacity,
                 supports_flush,
@@ -121,7 +127,21 @@ impl VirtIOBlock {
                 timed_out: false,
             });
         }
-        None
+        found
+    }
+
+    /// 扫描 DTB 提供的 `virtio,mmio` 物理基址列表，探测并初始化首个 VirtIO 块设备。
+    ///
+    /// `timebase_hz` 用于将轮询超时换算为 `time` CSR tick 数。
+    ///
+    /// # Safety
+    /// 调用者须保证内核页表已激活（`KERNEL_MMIO_OFFSET` 映射有效），
+    /// 且 `mmio_phys_addrs` 来自可信 DTB、不存在同一设备的重复驱动实例。
+    pub unsafe fn probe(mmio_phys_addrs: &[usize], timebase_hz: u64) -> Option<Self> {
+        // SAFETY: 调用方已满足与 `probe_all` 相同的 DTB 与 MMIO 映射前提。
+        unsafe { Self::probe_all(mmio_phys_addrs, timebase_hz) }
+            .into_iter()
+            .next()
     }
 
     /// 以 `time` CSR 做有界等待，直到目标 `token` 出现在 used ring 或超时。

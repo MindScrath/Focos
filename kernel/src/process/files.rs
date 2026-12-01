@@ -59,6 +59,13 @@ impl BootVolume {
             Err(e) => Err(e),
         }
     }
+    pub fn is_executable_file(&self, path: &str) -> Result<bool> {
+        match self.info(path) {
+            Ok(info) => Ok(info.kind == NodeKind::RegularFile && info.mode & 0o111 != 0),
+            Err(ENOENT) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
     pub(super) fn info(&self, path: &str) -> Result<Metadata> {
         self.vfs
             .stat("/", &self.resolve(path)?, true)
