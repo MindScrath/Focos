@@ -62,6 +62,7 @@
 | 12/1 用户文件与共享映射 | Codex 辅助将进程文件描述符和 ELF 加载器接入统一 VFS，补齐文件与目录系统调用、Ext4 容量查询与文件时间更新、共享文件映射和 ELF 分段读取，并编写 QEMU 用户态回归。见[实现提交](https://github.com/hellorester/Focos/commit/f09824ef2072453b5325660cdb72d8711548dd73)和 [CORE-001](../specs/CORE-001.md) | 单核 QEMU 8.2.2 通过 `make check`，卸载 Ext4 后核对映射写入的字节和文件时间。两套 libc 显式运行原版 basic 各通过 30/32 项、92/102 条断言，BusyBox 各 50/55，Lua 各 9/9。默认 basic 入口各执行 0 项。真板未运行，涉及用户 ABI 与页权限的改动待人工复核。 |
 | 12/1 用户 VFS 接入评审修复 | Codex 按 [PR #77](https://github.com/MindScrath/Focos/pull/77) 的评审统一控制台就绪与唤醒，修正创建目录与链接的尾斜杠、目录回溯、文件操作错误码和读链接路径别名，补充 QEMU 回归 | 单核 QEMU 通过交互串口和可写 Ext4 用户态回归。完整检查、固定比赛盘的逐组复测及串口证据见 PR。VisionFive2 未运行。 |
 | 12/1 进程信号与定时器 | Codex 辅助实现 RISC-V 用户信号帧、进程信号、实时定时器和阻塞唤醒，补充用户态回归。见 [CORE-001](../specs/CORE-001.md) | 单核 QEMU 运行信号、备用栈、休眠中断和原版 musl 进程基准。 |
+| 12/1 私有映射与写时复制 | Codex 辅助实现定址映射、独占写入、ELF 文本重定位和页表回收。见 [MM-004](../specs/MM-004.md) | QEMU 实测页表权限、物理帧变化、父子隔离及冻结盘 glibc 动态程序。 |
 
 ## 后续怎样记
 

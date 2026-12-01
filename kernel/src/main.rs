@@ -284,6 +284,9 @@ fn run_init(root: &BootVolume, bootargs: &str, frequency: u64) {
     let user_args = parts.next().unwrap_or_default();
     let option = |name: &str| options.iter().find_map(|word| word.strip_prefix(name));
     let trace = options.iter().any(|a| a == "focos.trace");
+    if options.iter().any(|a| a == "focos.check-mm") {
+        process::check_user_memory();
+    }
     let exists = |path: &str| {
         root.exists(path)
             .unwrap_or_else(|e| panic!("cannot inspect {path}: errno {e}"))

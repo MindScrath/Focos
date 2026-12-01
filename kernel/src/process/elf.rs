@@ -77,6 +77,30 @@ impl Headers {
         SegmentTable::new(LittleEndian, self.ehdr.class, &self.programs)
     }
 
+    pub fn text_relocations(&self, file: &Executable) -> Result<bool> {
+        let Some(segment) = self.segments().iter().find(|s| s.p_type == abi::PT_DYNAMIC) else {
+            return Ok(false);
+        };
+        file.check_range(
+            segment.p_offset,
+            usize::try_from(segment.p_filesz).map_err(|_| ENOEXEC)?,
+        )?;
+        for pos in (0..segment.p_filesz / 16).map(|i| segment.p_offset + i * 16) {
+            let mut entry = [0; 16];
+            file.read_exact_at(pos, &mut entry)?;
+            let tag = i64::from_le_bytes(entry[..8].try_into().unwrap());
+            let value = u64::from_le_bytes(entry[8..].try_into().unwrap());
+            if tag == abi::DT_NULL {
+                break;
+            }
+            if tag == abi::DT_TEXTREL || tag == abi::DT_FLAGS && value & abi::DF_TEXTREL as u64 != 0
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn section_headers(&self) -> Option<SectionHeaderTable<'_, LittleEndian>> {
         self.sections
             .as_deref()
