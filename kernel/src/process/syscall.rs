@@ -18,7 +18,7 @@ impl Scheduler {
         number: usize,
         args: [usize; 6],
     ) -> Result<Action> {
-        let [a, b, c, d, e, f] = args;
+        let [a, b, c, d, e, _] = args;
         let result = match number {
             nr::GETCWD => {
                 // getcwd
@@ -429,26 +429,18 @@ impl Scheduler {
                 return Ok(Action::Exec);
             }
             nr::MMAP => {
-                let mut mem = task.memory.borrow_mut();
-                if d & abi::MAP_ANONYMOUS != 0 {
-                    if d & abi::MAP_TYPE != abi::MAP_PRIVATE
-                        || d & !(abi::MAP_PRIVATE
-                            | abi::MAP_ANONYMOUS
-                            | abi::MAP_STACK
-                            | abi::MAP_NORESERVE)
-                            != 0
-                        || f != 0
-                    {
-                        return Err(ENOSYS);
-                    }
-                    mem.anonymous(a, b, c)?
+                let file = if d & abi::MAP_ANONYMOUS == 0 {
+                    Some(task.fds.get(e as u32 as usize)?.node()?.clone())
                 } else {
-                    if d & !abi::MAP_NORESERVE != abi::MAP_SHARED {
-                        return Err(EOPNOTSUPP);
-                    }
-                    let file = task.fds.get(e as u32 as usize)?.node()?;
-                    mem.map_file(&task.files.mappings, file, a, b, c, f as u64)?
-                }
+                    None
+                };
+                let result =
+                    task.memory
+                        .borrow_mut()
+                        .mmap(&task.files.mappings, file.as_ref(), args);
+                // 即使其他 inode 的延迟写回失败，已经安装的映射仍需返回给调用者。
+                let _ = task.files.mappings.reap();
+                result?
             }
             nr::MSYNC => {
                 if c & !7 != 0 || c & 5 == 5 {

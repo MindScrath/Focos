@@ -2,7 +2,12 @@
 use super::error::*;
 use crate::fs::{FsError, OpenFileDescription, OpenFlags};
 use crate::mm::{self, FrameTracker, PAGE_SIZE};
-use alloc::{collections::BTreeMap, rc::Rc, sync::Arc};
+use alloc::{
+    collections::BTreeMap,
+    rc::{Rc, Weak},
+    sync::Arc,
+    vec::Vec,
+};
 use core::cell::{Cell, RefCell};
 
 type Identity = (usize, u64);
@@ -25,6 +30,7 @@ impl State {
 pub(super) struct FilePage {
     pub frame: FrameTracker,
     offset: u64,
+    private_copies: RefCell<Vec<Weak<FrameTracker>>>,
     state: RefCell<State>,
 }
 
@@ -50,12 +56,21 @@ impl FilePage {
         Ok(Self {
             frame,
             offset,
+            private_copies: RefCell::default(),
             state: RefCell::new(State {
                 clean,
                 valid,
                 file: file.clone(),
             }),
         })
+    }
+
+    pub fn track_copy(&self, frame: &Rc<FrameTracker>) -> Result<()> {
+        let mut copies = self.private_copies.borrow_mut();
+        copies.retain(|f| f.strong_count() != 0);
+        copies.try_reserve(1).map_err(|_| ENOMEM)?;
+        copies.push(Rc::downgrade(frame));
+        Ok(())
     }
 
     pub fn present(&self) -> bool {
@@ -94,6 +109,14 @@ impl FilePage {
             // SAFETY: 单 hart 在内核态更新 EOF 边界，不保留用户页引用。
             unsafe {
                 self.frame.ppn.as_bytes_mut()[range.clone()].fill(0);
+                self.private_copies.borrow_mut().retain(|weak| {
+                    if let Some(copy) = weak.upgrade() {
+                        copy.ppn.as_bytes_mut()[range.clone()].fill(0);
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
             state.clean_bytes()[range].fill(0);
             state.valid = valid;

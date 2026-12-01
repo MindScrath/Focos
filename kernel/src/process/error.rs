@@ -12,6 +12,7 @@ pub const ECHILD: isize = 10;
 pub const EAGAIN: isize = 11;
 pub const ENOMEM: isize = 12;
 pub const EACCES: isize = 13;
+pub const EEXIST: isize = 17;
 pub const EFAULT: isize = 14;
 pub const ENODEV: isize = 19;
 pub const ENOTDIR: isize = 20;
