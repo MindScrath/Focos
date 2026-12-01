@@ -21,11 +21,11 @@ JUDGE_SHA = {
 }
 
 
-def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None, deadlock=False):
+def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None, deadlock=False, drive_mode="readonly=on"):
     cmd = [
         "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
         "-m", memory, "-smp", "1", "-nographic", "-no-reboot", "-append", bootargs,
-        "-drive", f"file={str(disk).replace(',', ',,')},format=raw,if=none,id=root,readonly=on",
+        "-drive", f"file={str(disk).replace(',', ',,')},format=raw,if=none,id=root,{drive_mode}",
         "-device", "virtio-blk-device,drive=root", "-kernel", str(ELF),
     ]
     if dtb is not None:
@@ -63,7 +63,7 @@ def verify_processes(lines):
                  "user: registers, TLS and FCSR restored", "user: atomic pipe writev",
                  "user: child groups and automatic reaping",
                  "user: mmap pid and mkdir ABI PASS", "user: clone exit signal PASS",
-                 "user: stripped ELF PASS", "user: shared ELF page and loader placement PASS",
+                 "user: stripped ELF PASS", "user: sparse ELF PASS", "user: shared ELF page and loader placement PASS",
                  "user: cross-suite exec PASS", "irq: masked unhandled user interrupt 1",
                  "user: large write PASS", "user: large writev PASS",
                  "user: poll and select PASS", "user: pipe edges PASS", "user: byte argv/envp PASS",
@@ -98,6 +98,24 @@ def elf_fixtures(root):
             struct.pack_into("<I", stripped, at + 4, 7)
     (root / "stripped").write_bytes(stripped)
     (root / "stripped").chmod(0o755)
+
+    # 将入口所在段移到 24 MiB 之后。稀疏 ELF 仍可放入 16 MiB 的测试盘。
+    image = bytearray((root / "init").read_bytes())
+    entry, = struct.unpack_from("<Q", image, 24)
+    for pos in offsets(image):
+        kind, _, offset, vaddr, _, filesz, memsz, _ = header.unpack_from(image, pos)
+        if kind == 1 and vaddr <= entry < vaddr + memsz:
+            data = image[offset:offset + filesz]
+            far = 24 * 1024 * 1024 + offset
+            struct.pack_into("<Q", image, pos + 8, far)
+            with (root / "sparse-app").open("wb") as stream:
+                stream.write(image)
+                stream.seek(far)
+                stream.write(data)
+            (root / "sparse-app").chmod(0o755)
+            break
+    else:
+        raise ValueError("fixture has no loadable entry segment")
 
     build_user("loader.rs", root / "test-ld", "-Crelocation-model=pic", "-Clink-arg=-pie",
                "-Clink-arg=--no-dynamic-linker")
@@ -177,6 +195,27 @@ def local_fixture():
         run_qemu(disk, "init=/init -- seedless", "128M", "process-seedless.log", verify_seedless,
                  "PASS: startup without a DTB RNG seed", dtb=dtb)
 
+        # 仅此临时创建的盘原地写入，退出并卸载后从宿主机独立核对。
+        run_qemu(disk, "init=/init -- vfs", "128M", "process-vfs.log",
+                 partial(verify_marker, marker="user: VFS and shared file mappings PASS"),
+                 "PASS: user VFS and shared file mappings", drive_mode="readonly=off")
+        subprocess.run(["e2fsck", "-fn", str(disk)], check=True, stdout=subprocess.DEVNULL)
+        saved = subprocess.check_output(["debugfs", "-R", "cat /mapped/result", str(disk)],
+                                       stderr=subprocess.DEVNULL)
+        if saved != b"Foc!":
+            raise ValueError(f"unexpected mapped file after unmount: {saved!r}")
+        inode = subprocess.check_output(["debugfs", "-R", "stat /mapped/times", str(disk)],
+                                        stderr=subprocess.DEVNULL, text=True)
+        for field, value in (("atime", 1_600_000_001), ("mtime", 1_700_000_001)):
+            if not any(line.lstrip().startswith(f"{field}: 0x{value:08x}") for line in inode.splitlines()):
+                raise ValueError(f"unexpected {field} after unmount: {inode}")
+        print("PASS: e2fsck clean; debugfs verified mapped bytes and inode timestamps", flush=True)
+
+
+def verify_marker(lines, marker):
+    if lines.count(marker) != 1:
+        raise ValueError(f"expected one line {marker!r}")
+
 
 def verify_pipeline(lines):
     if lines.count("shell-pipeline=beta") != 1:
@@ -235,7 +274,7 @@ def run_image(image, judge_dir=None, groups=("basic",)):
     for suite in ("musl", "glibc"):
         args = f"init=/{suite}/busybox cwd=/{suite}/basic -- sh"
         run_qemu(image, f'{args} -c "{pipeline}"', "1G", f"shell-{suite}.log",
-                 verify_pipeline, f"PASS: BusyBox {suite} shell pipeline, image SHA256 {IMAGE_SHA}")
+                 verify_pipeline, f"PASS: BusyBox {suite} shell pipeline, image SHA256 {IMAGE_SHA}", drive_mode="snapshot=on")
         for group in groups:
             if group == "basic":
                 entry, check = f"{args} ./run-all.sh", verify_script_ran
@@ -243,9 +282,17 @@ def run_image(image, judge_dir=None, groups=("basic",)):
                 entry = f"init=/{suite}/busybox cwd=/{suite} -- sh ./{group}_testcode.sh"
                 check = partial(verify_group, group=group, suite=suite)
             output = run_qemu(image, entry, "1G", f"{group}-process-{suite}.log", check,
-                              f"Captured {suite} {group} cases, image SHA256 {IMAGE_SHA}")
+                              f"Captured {suite} {group} cases, image SHA256 {IMAGE_SHA}", drive_mode="snapshot=on")
             if judge_dir:
                 grade_group(output, judge_dir, group, suite)
+            if group == "lua":
+                # 原版 Lua 主程序即使脚本返回 -1 也可能正常退出，单独断言打开结果与读回字节。
+                probe = ("assert(dofile('file_io.lua') == 0); local w = assert(io.open('test.txt','w')); "
+                         "assert(w:write('FocOS-io')); assert(w:close()); local r = assert(io.open('test.txt','r')); "
+                         "assert(r:read('*a') == 'FocOS-io'); assert(r:close()); print('lua: file bytes verified')")
+                run_qemu(image, f'init=/{suite}/lua cwd=/{suite} -- -e "{probe}"', "1G", f"lua-io-{suite}.log",
+                         partial(verify_marker, marker="lua: file bytes verified"),
+                         f"PASS: {suite} Lua file create, write and read", drive_mode="snapshot=on")
 
 
 if __name__ == "__main__":

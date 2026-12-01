@@ -1,7 +1,9 @@
 //! 单 hart 用户进程：就绪队列、阻塞唤醒、退出回收及 Linux 系统调用。
 mod abi;
+mod elf;
 mod error;
 mod fd;
+mod filemap;
 mod files;
 mod memory;
 mod poll;
@@ -9,6 +11,7 @@ pub mod runtime;
 mod syscall;
 
 use crate::{
+    fs::{FsError, OpenFileDescription, OpenFlags},
     hal::{self, Timer, UserContext, UserEvent, UserSignalAction},
     mm,
 };
@@ -17,13 +20,14 @@ use alloc::{
     format,
     rc::Rc,
     string::{String, ToString},
+    sync::Arc,
     vec,
     vec::Vec,
 };
 use core::cell::RefCell;
 use error::*;
 use fd::Fds;
-pub use files::{BootVolume, Info, InputFile, ProgramFiles};
+pub use files::BootVolume;
 use memory::Memory;
 
 #[derive(Clone, Copy, Default)]
@@ -33,6 +37,7 @@ struct Usage {
     peak_kib: u64,
     minor_faults: u64,
     input_blocks: u64,
+    output_blocks: u64,
     voluntary: u64,
     involuntary: u64,
 }
@@ -44,11 +49,12 @@ impl Usage {
         self.peak_kib = self.peak_kib.max(other.peak_kib);
         self.minor_faults = self.minor_faults.saturating_add(other.minor_faults);
         self.input_blocks = self.input_blocks.saturating_add(other.input_blocks);
+        self.output_blocks = self.output_blocks.saturating_add(other.output_blocks);
         self.voluntary = self.voluntary.saturating_add(other.voluntary);
         self.involuntary = self.involuntary.saturating_add(other.involuntary);
     }
 
-    /// Linux RV64 struct rusage。当前单 hart、无交换，磁盘只读，按实际调度与块读取记账。
+    /// Linux RV64 struct rusage。单 hart 按实际调度与后端块读写记账。
     fn write(&self, memory: &Memory, address: usize, frequency: u64) -> Result<()> {
         let mut words = [0u64; 18];
         for (i, ticks) in [(0, self.user), (2, self.system)] {
@@ -59,6 +65,7 @@ impl Usage {
         words[4] = self.peak_kib;
         words[8] = self.minor_faults;
         words[11] = self.input_blocks;
+        words[12] = self.output_blocks;
         words[16] = self.voluntary;
         words[17] = self.involuntary;
         let encoded = words.map(u64::to_le_bytes);
@@ -77,11 +84,12 @@ struct Task {
     group: usize,
     did_exec: bool,
     exit_signal: usize,
-    files: Rc<dyn ProgramFiles>,
+    files: Rc<BootVolume>,
     context: UserContext,
     memory: Rc<RefCell<Memory>>,
     fds: Fds,
-    cwd: String,
+    cwd: Arc<OpenFileDescription>,
+    umask: usize,
     clear_tid: usize,
     signal_mask: u64,
     signal_actions: BTreeMap<usize, UserSignalAction>,
@@ -110,11 +118,15 @@ impl Task {
         if path.starts_with('/') {
             return Ok(path.to_string());
         }
-        let base = if dirfd as isize == -100 {
+        let dir = if dirfd as i32 == -100 {
             &self.cwd
         } else {
-            self.fds.get(dirfd)?.path()?
+            self.fds
+                .get(dirfd as u32 as usize)?
+                .node()
+                .map_err(|_| ENOTDIR)?
         };
+        let base = dir.directory_path().map_err(FsError::to_errno)?;
         Ok(format!("{}/{}", base.trim_end_matches('/'), path))
     }
 
@@ -348,6 +360,7 @@ impl Scheduler {
             memory,
             fds: task.fds.clone(),
             cwd: task.cwd.clone(),
+            umask: task.umask,
             clear_tid: if flags & CHILD_CLEARTID != 0 {
                 child_tid
             } else {
@@ -419,6 +432,9 @@ impl Scheduler {
                 .borrow()
                 .write(task.clear_tid, &0i32.to_le_bytes());
         }
+        drop(task.memory);
+        // 最后一个映射随子进程释放。写回失败的页仍保存在根卷，供后续同步重试。
+        let _ = task.files.mappings.reap();
         for child in self
             .ready
             .iter_mut()
@@ -504,7 +520,8 @@ impl Scheduler {
                     }
                 }
                 let token = {
-                    let m = task.memory.borrow();
+                    let mut m = task.memory.borrow_mut();
+                    m.refresh_files(task.files.mappings.revision());
                     task.usage.peak_kib = task.usage.peak_kib.max(m.resident_kib());
                     m.token()
                 };
@@ -534,6 +551,12 @@ impl Scheduler {
                         address,
                         instruction_page_fault,
                     } => {
+                        let signal = if task.memory.borrow().past_file_end(address) {
+                            7
+                        } else {
+                            signal
+                        };
+
                         if instruction_page_fault
                             && task.memory.borrow_mut().finish_relocation(address)
                         {
@@ -554,12 +577,17 @@ impl Scheduler {
                         break;
                     }
                     UserEvent::Syscall { number, args } => {
-                        let sectors = task.files.sectors_read();
+                        let (r0, w0) = task.files.vfs.io_sectors();
                         let result = self.syscall(&mut task, number, args);
+                        let (r1, w1) = task.files.vfs.io_sectors();
                         task.usage.input_blocks = task
                             .usage
                             .input_blocks
-                            .saturating_add(task.files.sectors_read().saturating_sub(sectors));
+                            .saturating_add(r1.saturating_sub(r0));
+                        task.usage.output_blocks = task
+                            .usage
+                            .output_blocks
+                            .saturating_add(w1.saturating_sub(w0));
                         task.usage.system = task
                             .usage
                             .system
@@ -617,11 +645,11 @@ impl Scheduler {
 struct Program {
     memory: Memory,
     context: UserContext,
-    files: Rc<dyn ProgramFiles>,
+    files: Rc<BootVolume>,
 }
 
 fn load_program(
-    mut fs: Rc<dyn ProgramFiles>,
+    mut fs: Rc<BootVolume>,
     path: &str,
     mut argv: Vec<Vec<u8>>,
     env: &[Vec<u8>],
@@ -630,19 +658,23 @@ fn load_program(
     for _ in 0..4 {
         let canonical = fs.canonical(&name)?;
         fs = fs.for_program(&canonical);
-        let bytes = fs.executable(&canonical)?;
+        let file = fs.executable(&canonical)?;
+        let mut prefix = [0u8; 256];
+        let len = file.size.min(prefix.len() as u64) as usize;
+        let bytes = &mut prefix[..len];
+        file.read_exact_at(0, bytes)?;
         if !bytes.starts_with(b"#!") {
-            let (memory, context) = Memory::load(fs.as_ref(), &name, &bytes, &argv, env)?;
+            let (memory, context) = Memory::load(fs.as_ref(), &name, &file, &argv, env)?;
             return Ok(Program {
                 memory,
                 context,
                 files: fs,
             });
         }
-        let end = bytes[..bytes.len().min(256)]
+        let end = bytes
             .iter()
             .position(|b| *b == b'\n')
-            .or_else(|| (bytes.len() <= 256).then_some(bytes.len()))
+            .or_else(|| (file.size <= 256).then_some(len))
             .ok_or(ENOEXEC)?;
         let line = bytes[2..end].trim_ascii();
         let split = line
@@ -671,7 +703,7 @@ fn load_program(
 /// # Safety
 /// 仅限单 hart，调用前必须安装异常向量、初始化内核页表、关闭本核中断并独占时钟。
 pub unsafe fn run(
-    fs: Rc<dyn ProgramFiles>,
+    fs: Rc<BootVolume>,
     program: &str,
     argv: Vec<String>,
     cwd: &str,
@@ -709,11 +741,12 @@ pub unsafe fn run(
         group: 1,
         did_exec: true,
         exit_signal: SIGCHLD,
-        files,
+        files: files.clone(),
         context,
         memory: Rc::new(RefCell::new(memory)),
         fds: Fds::stdio(),
-        cwd: cwd.to_string(),
+        cwd: files.open(cwd, OpenFlags::DIRECTORY, 0)?,
+        umask: 0o022,
         clear_tid: 0,
         signal_mask: 0,
         signal_actions: BTreeMap::new(),
@@ -728,6 +761,7 @@ pub unsafe fn run(
         sched.preemptions
     ));
     drop(sched);
+    files.mappings.reap()?;
     assert_eq!(
         before,
         mm::available_frames(),

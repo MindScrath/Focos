@@ -62,6 +62,10 @@ impl DevFs {
 }
 
 impl Filesystem for DevFs {
+    fn stats(&self) -> Result<super::FsStats, FsError> {
+        Ok(super::FsStats::devtmpfs())
+    }
+
     fn name(&self) -> &'static str {
         "devtmpfs"
     }
@@ -265,6 +269,10 @@ impl ProcFs {
 }
 
 impl Filesystem for ProcFs {
+    fn stats(&self) -> Result<super::FsStats, FsError> {
+        Ok(super::FsStats::pseudo(0x9fa0, 3, true))
+    }
+
     fn name(&self) -> &'static str {
         "proc"
     }

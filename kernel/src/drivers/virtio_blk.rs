@@ -74,6 +74,10 @@ pub struct VirtIOBlock {
 }
 
 impl VirtIOBlock {
+    pub fn read_only(&self) -> bool {
+        self.inner.readonly()
+    }
+
     /// 扫描 DTB 提供的 `virtio,mmio` 物理基址列表，探测并初始化首个 VirtIO 块设备。
     ///
     /// `timebase_hz` 用于将轮询超时换算为 `time` CSR tick 数。

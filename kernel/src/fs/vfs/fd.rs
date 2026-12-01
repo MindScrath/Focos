@@ -54,6 +54,85 @@ impl OpenFileDescription {
         }
     }
 
+    /// 仅在内核中标识同一个后端 inode，多个挂载别名共享映射页。
+    pub fn identity(&self) -> (usize, u64) {
+        (self.fs_key, self.ino)
+    }
+
+    /// 打开目录被改名后，dirfd 和 cwd 仍指向原 inode；绝不能误用原路径上的替代目录。
+    pub fn directory_path(&self) -> Result<String, FsError> {
+        if self.kind != NodeKind::Directory {
+            return Err(FsError::NotADirectory);
+        }
+        let vfs = super::Vfs {
+            inner: self.vfs.upgrade().ok_or(FsError::NotFound)?,
+        };
+        let _ns = vfs.inner.namespace_lock.lock();
+        let current_path = |path: &str| -> Result<Option<String>, FsError> {
+            match vfs.resolve_existing("/", path, true) {
+                Ok(node) => Ok(
+                    (node.mount_id == self.mount_id && node.meta.ino == self.ino)
+                        .then_some(node.abs_path),
+                ),
+                Err(FsError::NotFound | FsError::NotADirectory | FsError::TooManySymlinks) => {
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        if let Some(path) = current_path(&self.abs_path)? {
+            return Ok(path);
+        }
+        let mut path = vfs
+            .inner
+            .mounts
+            .lock()
+            .iter()
+            .find(|m| m.id == self.mount_id)
+            .ok_or(FsError::NotFound)?
+            .mount_point
+            .clone();
+        let root = self.fs.root_inode();
+        let mut ino = self.ino;
+        let mut components = Vec::new();
+        let mut length = path.len();
+        while ino != root {
+            let parent = self.fs.lookup(ino, "..")?.ok_or(FsError::NotFound)?.ino;
+            let name = self
+                .fs
+                .read_dir(parent)?
+                .into_iter()
+                .find(|e| e.ino == ino && e.name != "." && e.name != "..")
+                .ok_or(FsError::NotFound)?
+                .name;
+            length += 1 + name.len();
+            if length > 4096 {
+                return Err(FsError::NameTooLong);
+            }
+            components.push(name);
+            ino = parent;
+        }
+        for name in components.into_iter().rev() {
+            path = super::child_abs_path(&path, &name);
+        }
+        current_path(&path)?.ok_or(FsError::NotFound)
+    }
+
+    /// 定位读写供文件映射使用，保持文件描述符共享偏移不变。
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if !self.readable() {
+            return Err(FsError::BadFd);
+        }
+        self.fs.read_at(self.ino, offset, buf)
+    }
+
+    pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if !self.writable() {
+            return Err(FsError::BadFd);
+        }
+        self.fs.write_at(self.ino, offset, data)
+    }
+
     pub fn ino(&self) -> u64 {
         self.ino
     }
@@ -92,6 +171,10 @@ impl OpenFileDescription {
     }
 
     pub fn write(&self, data: &[u8]) -> Result<usize, FsError> {
+        self.write_with_append(data, self.flags.contains(OpenFlags::APPEND))
+    }
+
+    pub fn write_with_append(&self, data: &[u8], append: bool) -> Result<usize, FsError> {
         if !self.writable() {
             return Err(FsError::BadFd);
         }
@@ -99,7 +182,7 @@ impl OpenFileDescription {
             return Err(FsError::IsADirectory);
         }
         let mut off = self.offset.lock();
-        if self.flags.contains(OpenFlags::APPEND) && self.kind == NodeKind::RegularFile {
+        if append && self.kind == NodeKind::RegularFile {
             let (new_end, n) = self.fs.append_at(self.ino, data)?;
             *off = new_end;
             return Ok(n);
@@ -122,11 +205,19 @@ impl OpenFileDescription {
                 i128::from(st.size) + i128::from(delta)
             }
         };
-        if next < 0 || next > i128::from(u64::MAX) {
+        if next < 0 || next > i128::from(i64::MAX) {
             return Err(FsError::InvalidInput);
         }
         *off = next as u64;
         Ok(*off)
+    }
+
+    pub fn stats(&self) -> Result<super::FsStats, FsError> {
+        self.fs.stats()
+    }
+
+    pub fn set_times(&self, times: [super::FileTime; 2]) -> Result<(), FsError> {
+        self.fs.set_times(self.ino, times)
     }
 
     pub fn stat(&self) -> Result<Metadata, FsError> {
@@ -139,7 +230,7 @@ impl OpenFileDescription {
         }
         let mut entries = self.fs.read_dir(self.ino)?;
         if let Some(vfs) = self.vfs.upgrade() {
-            vfs.augment_dir_with_mounts(&self.abs_path, &mut entries);
+            vfs.augment_dir_with_mounts(&self.directory_path()?, &mut entries);
         }
         Ok(entries)
     }
@@ -169,18 +260,24 @@ impl Drop for OpenFileDescription {
 
 /// 单个文件描述符槽位（按 FD 独立保存 `cloexec`）。
 #[derive(Clone)]
-struct FdSlot {
-    file: Arc<OpenFileDescription>,
+struct FdSlot<F> {
+    file: F,
     cloexec: bool,
 }
 
 /// 进程级文件描述符表。
-#[derive(Default)]
-pub struct FdTable {
-    slots: BTreeMap<usize, FdSlot>,
+#[derive(Clone)]
+pub struct FdTable<F = Arc<OpenFileDescription>> {
+    slots: BTreeMap<usize, FdSlot<F>>,
 }
 
-impl FdTable {
+impl<F: Clone> Default for FdTable<F> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<F: Clone> FdTable<F> {
     pub const fn new() -> Self {
         Self {
             slots: BTreeMap::new(),
@@ -188,25 +285,29 @@ impl FdTable {
     }
 
     /// 分配最小可用 FD 编号并安装打开文件描述。
-    pub fn alloc(&mut self, file: Arc<OpenFileDescription>, cloexec: bool) -> usize {
-        let mut fd = 0usize;
-        while self.slots.contains_key(&fd) {
-            fd += 1;
-        }
+    pub fn alloc(&mut self, file: F, cloexec: bool) -> usize {
+        let fd = self
+            .free_from(0, usize::MAX)
+            .expect("descriptor space exhausted");
         self.slots.insert(fd, FdSlot { file, cloexec });
         fd
     }
 
+    pub fn free_from(&self, from: usize, limit: usize) -> Option<usize> {
+        (from..limit).find(|fd| !self.slots.contains_key(fd))
+    }
+
     /// 在指定 FD 编号处安装打开文件描述（若原位置已占用则自动替换并释放旧引用）。
-    pub fn install(&mut self, fd: usize, file: Arc<OpenFileDescription>, cloexec: bool) {
+    pub fn install(&mut self, fd: usize, file: F, cloexec: bool) {
         self.slots.insert(fd, FdSlot { file, cloexec });
     }
 
-    pub fn get(&self, fd: usize) -> Result<Arc<OpenFileDescription>, FsError> {
-        self.slots
-            .get(&fd)
-            .map(|slot| slot.file.clone())
-            .ok_or(FsError::BadFd)
+    pub fn get_ref(&self, fd: usize) -> Result<&F, FsError> {
+        self.slots.get(&fd).map(|s| &s.file).ok_or(FsError::BadFd)
+    }
+
+    pub fn get(&self, fd: usize) -> Result<F, FsError> {
+        self.get_ref(fd).cloned()
     }
 
     pub fn is_cloexec(&self, fd: usize) -> Result<bool, FsError> {

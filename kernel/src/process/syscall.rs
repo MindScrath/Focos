@@ -4,9 +4,9 @@ use super::{
     abi::{self, nr},
     error::*,
     fd::{NONBLOCK, OpenFile, PIPE_BUF},
-    files::Info,
     load_program,
 };
+use crate::fs::{FsError, Metadata, NodeKind, OpenFlags, SeekFrom};
 use crate::hal;
 use alloc::{borrow::Cow, rc::Rc, vec::Vec};
 use core::cell::RefCell;
@@ -22,13 +22,14 @@ impl Scheduler {
         let result = match number {
             nr::GETCWD => {
                 // getcwd
-                let len = task.cwd.len() + 1;
+                let cwd = task.cwd.directory_path().map_err(FsError::to_errno)?;
+                let len = cwd.len() + 1;
                 if len > b {
                     return Err(ERANGE);
                 }
                 let mem = task.memory.borrow();
                 mem.check(a, len, true)?;
-                mem.write(a, task.cwd.as_bytes())?;
+                mem.write(a, cwd.as_bytes())?;
                 mem.write(a + len - 1, &[0])?;
                 len
             }
@@ -41,9 +42,119 @@ impl Scheduler {
             }
             nr::MKDIRAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                task.files.mkdir(&path, c)?;
+                task.files
+                    .vfs
+                    .mkdir("/", &path, (c & !task.umask & 0o7777) as u16)
+                    .map_err(FsError::to_errno)?;
                 0
             }
+            nr::UNLINKAT => {
+                let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                match c {
+                    0 => task.files.vfs.unlink("/", &path),
+                    0x200 => task.files.vfs.rmdir("/", &path),
+                    _ => return Err(EINVAL),
+                }
+                .map_err(FsError::to_errno)?;
+                0
+            }
+            nr::RENAMEAT | nr::RENAMEAT2 | nr::LINKAT => {
+                const AT_SYMLINK_FOLLOW: usize = 0x400;
+                if number == nr::LINKAT && e & !AT_SYMLINK_FOLLOW != 0 {
+                    return Err(if e == 0x1000 { EOPNOTSUPP } else { EINVAL });
+                }
+                if number == nr::RENAMEAT2 && e != 0 {
+                    return Err(EOPNOTSUPP);
+                }
+                let mem = task.memory.borrow();
+                let from = task.path(a, &mem.string(b, 4096)?)?;
+                let to = task.path(c, &mem.string(d, 4096)?)?;
+                let vfs = &task.files.vfs;
+                if number == nr::LINKAT {
+                    vfs.link_at("/", &from, &to, e & AT_SYMLINK_FOLLOW != 0)
+                        .map_err(FsError::to_errno)?;
+                } else {
+                    vfs.rename("/", &from, &to).map_err(FsError::to_errno)?;
+                }
+                0
+            }
+            nr::SYMLINKAT => {
+                let mem = task.memory.borrow();
+                let target = mem.string(a, 4096)?;
+                let name = task.path(b, &mem.string(c, 4096)?)?;
+                task.files
+                    .vfs
+                    .symlink("/", &target, &name)
+                    .map_err(FsError::to_errno)?;
+                0
+            }
+            nr::READLINKAT => {
+                if d == 0 {
+                    return Err(EINVAL);
+                }
+                let mem = task.memory.borrow();
+                let path = task.path(a, &mem.string(b, 4096)?)?;
+                let target = task
+                    .files
+                    .vfs
+                    .readlink("/", &path)
+                    .map_err(FsError::to_errno)?;
+                let n = target.len().min(d);
+                mem.write(c, &target.as_bytes()[..n])?;
+                n
+            }
+            nr::STATFS | nr::FSTATFS => {
+                let stats = if number == nr::FSTATFS {
+                    task.fds.get(a)?.fs_stats()?
+                } else {
+                    let path =
+                        task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
+                    task.files
+                        .vfs
+                        .stats("/", &task.files.resolve(&path)?)
+                        .map_err(FsError::to_errno)?
+                };
+                let words = [
+                    stats.magic,
+                    stats.block_size,
+                    stats.blocks,
+                    stats.free,
+                    stats.available,
+                    stats.inodes,
+                    stats.free_inodes,
+                    stats.id,
+                    255,
+                    stats.block_size,
+                    0x20 | u64::from(stats.read_only),
+                    0,
+                    0,
+                    0,
+                    0,
+                ]
+                .map(u64::to_le_bytes);
+                task.memory.borrow().write(b, words.as_flattened())?;
+                0
+            }
+            nr::UTIMENSAT => {
+                set_file_times(task, a, b, c, d)?;
+                0
+            }
+            nr::FTRUNCATE => {
+                if (b as isize) < 0 {
+                    return Err(EINVAL);
+                }
+                let node = task.fds.get(a)?.node()?;
+                node.truncate(b as u64).map_err(FsError::to_errno)?;
+                task.files.mappings.truncated(node, b as u64);
+                0
+            }
+            nr::FSYNC | nr::FDATASYNC => {
+                let node = task.fds.get(a)?.node()?;
+                task.files.mappings.sync_file(node)?;
+                node.sync().map_err(FsError::to_errno)?;
+                0
+            }
+            nr::UMASK => core::mem::replace(&mut task.umask, a & 0o777),
             nr::FACCESSAT | nr::FACCESSAT2 => {
                 // faccessat / faccessat2
                 if c & !7 != 0 || (number == nr::FACCESSAT2 && d != 0) {
@@ -51,7 +162,7 @@ impl Scheduler {
                 }
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 let info = task.files.info(&path)?;
-                if c & 2 != 0 {
+                if c & 2 != 0 && info.kind != NodeKind::CharDevice && task.files.read_only(&path)? {
                     return Err(EROFS);
                 }
                 if c & 1 != 0 && info.mode & 0o111 == 0 {
@@ -62,15 +173,20 @@ impl Scheduler {
             nr::CHDIR => {
                 let path =
                     task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
-                if !task.files.info(&path)?.directory() {
+                task.cwd = task.files.open(&path, OpenFlags::DIRECTORY, 0)?;
+                0
+            }
+            nr::FCHDIR => {
+                let dir = task.fds.get(a)?.node().map_err(|_| ENOTDIR)?;
+                if dir.kind() != NodeKind::Directory {
                     return Err(ENOTDIR);
                 }
-                task.cwd = task.files.canonical(&path)?;
+                task.cwd = dir.clone();
                 0
             }
             nr::OPENAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                task.fds.open(task.files.as_ref(), &path, c)?
+                task.fds.open(&task.files, &path, c, d & !task.umask)?
             }
             nr::CLOSE => {
                 task.fds.close(a)?;
@@ -84,11 +200,7 @@ impl Scheduler {
                 mem.write(a + 4, &write.to_le_bytes())?;
                 0
             }
-            nr::GETDENTS64 => {
-                // getdents64 需要每个目录项的 inode 编号，由完整 VFS 提供。
-                task.fds.get(a)?.path()?;
-                return Err(EOPNOTSUPP);
-            }
+            nr::GETDENTS64 => getdents(task, a, b, c)?,
             nr::LSEEK => task.fds.get(a)?.seek(b as i64, c)?,
             nr::READ | nr::WRITE => {
                 return io(
@@ -126,13 +238,13 @@ impl Scheduler {
                 return super::poll::start(task, number, args, self.timer.frequency);
             }
             nr::NEWFSTATAT => {
-                self.info_at(task, a, b, d)?;
-                return Err(EOPNOTSUPP);
+                let info = self.info_at(task, a, b, d)?;
+                stat(task, c, &info)?;
+                0
             }
             nr::FSTAT => {
-                task.fds.get(a)?;
-                // fstat 的旧 ABI 无法标记缺失字段；不要伪造磁盘 inode 或链接数。
-                return Err(EOPNOTSUPP);
+                stat(task, b, &task.fds.get(a)?.metadata()?)?;
+                0
             }
             nr::EXIT | nr::EXIT_GROUP => return Ok(Action::Exit(((a as i32) & 255) << 8)),
             nr::SET_TID_ADDRESS => {
@@ -276,6 +388,7 @@ impl Scheduler {
             nr::BRK => task.memory.borrow_mut().brk(a),
             nr::MUNMAP => {
                 task.memory.borrow_mut().munmap(a, b)?;
+                task.files.mappings.reap()?;
                 0
             }
             nr::CLONE => return self.fork(task, args),
@@ -288,6 +401,7 @@ impl Scheduler {
                 drop(mem);
                 let program = load_program(task.files.clone(), &path, argv, &env)?;
                 task.memory = Rc::new(RefCell::new(program.memory));
+                let _ = task.files.mappings.reap();
                 task.context = program.context;
                 task.files = program.files;
                 task.clear_tid = 0;
@@ -302,19 +416,36 @@ impl Scheduler {
                 return Ok(Action::Exec);
             }
             nr::MMAP => {
-                // 当前支持私有匿名映射。文件映射与共享写回交给完整 VFS。
-                if d & abi::MAP_TYPE != abi::MAP_PRIVATE
-                    || d & abi::MAP_ANONYMOUS == 0
-                    || d & !(abi::MAP_PRIVATE
-                        | abi::MAP_ANONYMOUS
-                        | abi::MAP_STACK
-                        | abi::MAP_NORESERVE)
-                        != 0
-                    || f != 0
-                {
-                    return Err(ENOSYS);
+                let mut mem = task.memory.borrow_mut();
+                if d & abi::MAP_ANONYMOUS != 0 {
+                    if d & abi::MAP_TYPE != abi::MAP_PRIVATE
+                        || d & !(abi::MAP_PRIVATE
+                            | abi::MAP_ANONYMOUS
+                            | abi::MAP_STACK
+                            | abi::MAP_NORESERVE)
+                            != 0
+                        || f != 0
+                    {
+                        return Err(ENOSYS);
+                    }
+                    mem.anonymous(a, b, c)?
+                } else {
+                    if d & !abi::MAP_NORESERVE != abi::MAP_SHARED {
+                        return Err(EOPNOTSUPP);
+                    }
+                    let file = task.fds.get(e as u32 as usize)?.node()?;
+                    mem.map_file(&task.files.mappings, file, a, b, c, f as u64)?
                 }
-                task.memory.borrow_mut().anonymous(a, b, c)?
+            }
+            nr::MSYNC => {
+                if c & !7 != 0 || c & 5 == 5 {
+                    return Err(EINVAL);
+                }
+                task.memory.borrow().sync_range(a, b, false)?;
+                if c & 4 != 0 {
+                    task.files.vfs.sync_all().map_err(FsError::to_errno)?;
+                }
+                0
             }
             nr::MPROTECT => {
                 task.memory.borrow_mut().protect(a, b, c)?;
@@ -349,7 +480,7 @@ impl Scheduler {
         Ok(Action::Return(result))
     }
 
-    fn info_at(&self, task: &Task, dirfd: usize, address: usize, flags: usize) -> Result<Info> {
+    fn info_at(&self, task: &Task, dirfd: usize, address: usize, flags: usize) -> Result<Metadata> {
         const NOFOLLOW: usize = 0x100;
         const EMPTY_PATH: usize = 0x1000;
         if flags & !(NOFOLLOW | 0x800 | EMPTY_PATH) != 0 {
@@ -357,10 +488,10 @@ impl Scheduler {
         }
         let name = task.memory.borrow().string(address, 4096)?;
         if name.is_empty() && flags & EMPTY_PATH != 0 {
-            return if dirfd as isize == -100 {
-                task.files.info(&task.cwd)
+            return if dirfd as i32 == -100 {
+                task.cwd.stat().map_err(FsError::to_errno)
             } else {
-                Ok(task.fds.get(dirfd)?.info)
+                task.fds.get(dirfd)?.metadata()
             };
         }
         let path = task.path(dirfd, &name)?;
@@ -434,6 +565,56 @@ fn io(
             .filter(|v| *v <= isize::MAX as usize)
             .ok_or(EINVAL)
     })?;
+    if let Ok(node) = file.node()
+        && node.kind() == NodeKind::RegularFile
+    {
+        let access = node.flags();
+        if write && !access.intersects(OpenFlags::WRONLY | OpenFlags::RDWR)
+            || !write && access.contains(OpenFlags::WRONLY)
+        {
+            return Err(EBADF);
+        }
+        let mut buf = io_buffer(len.min(PIPE_BUF))?;
+        let mut done = 0;
+        let mem = task.memory.borrow();
+        for &(base, size) in vectors.iter() {
+            let mut pos = 0;
+            while pos < size {
+                let n = (size - pos).min(buf.len());
+                let op = (|| {
+                    let at = base.checked_add(pos).ok_or(EFAULT)?;
+                    if write {
+                        mem.read(at, &mut buf[..n])?;
+                        let got = file.write(&buf[..n])?;
+                        task.files
+                            .mappings
+                            .wrote(node, node.offset() - got as u64, &buf[..got]);
+                        Ok(got)
+                    } else {
+                        mem.check(at, n, true)?;
+                        let offset = node.offset();
+                        let got = file.read(&mut buf[..n])?;
+                        task.files
+                            .mappings
+                            .overlay_read(node, offset, &mut buf[..got]);
+                        mem.write(at, &buf[..got])?;
+                        Ok(got)
+                    }
+                })();
+                let got = match op {
+                    Ok(n) => n,
+                    Err(_) if done > 0 => return Ok(Action::Return(done)),
+                    Err(e) => return Err(e),
+                };
+                done += got;
+                if got < n {
+                    return Ok(Action::Return(done));
+                }
+                pos += got;
+            }
+        }
+        return Ok(Action::Return(done));
+    }
     if write && file.pipe_space().is_some() {
         let op = PipeWrite {
             file: file.clone(),
@@ -577,6 +758,72 @@ impl PipeWrite {
     }
 }
 
+fn set_file_times(
+    task: &Task,
+    dirfd: usize,
+    path_ptr: usize,
+    time_ptr: usize,
+    flags: usize,
+) -> Result<()> {
+    use crate::fs::FileTime;
+    const NOFOLLOW: usize = 0x100;
+    const EMPTY_PATH: usize = 0x1000;
+    if flags & !(NOFOLLOW | EMPTY_PATH) != 0 {
+        return Err(EINVAL);
+    }
+    let mem = task.memory.borrow();
+    let mut times = [FileTime::Now; 2];
+    if time_ptr != 0 {
+        let mut raw = [[0u8; 16]; 2];
+        mem.read(time_ptr, raw.as_flattened_mut())?;
+        for (t, pair) in times.iter_mut().zip(raw) {
+            let sec = i64::from_le_bytes(pair[..8].try_into().unwrap());
+            *t = match i64::from_le_bytes(pair[8..].try_into().unwrap()) {
+                0x3fffffff => FileTime::Now,
+                0x3ffffffe => FileTime::Omit,
+                0..=999_999_999 => FileTime::Set(u32::try_from(sec).map_err(|_| EOVERFLOW)?),
+                _ => return Err(EINVAL),
+            };
+        }
+        if times == [FileTime::Omit; 2] {
+            return Ok(());
+        }
+    }
+    if path_ptr == 0 {
+        if dirfd as i32 == -100 {
+            return Err(EFAULT);
+        }
+        if flags != 0 {
+            return Err(EINVAL);
+        }
+        return task
+            .fds
+            .get(dirfd)?
+            .node()?
+            .set_times(times)
+            .map_err(FsError::to_errno);
+    }
+    let path = mem.string(path_ptr, 4096)?;
+    if path.is_empty() && flags & EMPTY_PATH != 0 {
+        let node = if dirfd as i32 == -100 {
+            &task.cwd
+        } else {
+            task.fds.get(dirfd)?.node()?
+        };
+        return node.set_times(times).map_err(FsError::to_errno);
+    }
+    let path = task.path(dirfd, &path)?;
+    task.files
+        .vfs
+        .set_times(
+            "/",
+            &task.files.resolve(&path)?,
+            flags & NOFOLLOW == 0,
+            times,
+        )
+        .map_err(FsError::to_errno)
+}
+
 fn time_pair(task: &Task, address: usize, seconds: u64, fraction: u64) -> Result<()> {
     let mut data = [0; 16];
     data[..8].copy_from_slice(&seconds.to_le_bytes());
@@ -584,24 +831,85 @@ fn time_pair(task: &Task, address: usize, seconds: u64, fraction: u64) -> Result
     task.memory.borrow().write(address, &data)
 }
 
-fn statx(task: &Task, address: usize, info: Info) -> Result<()> {
-    let mut data = [0u8; 256];
-    // TYPE, MODE, UID, GID, SIZE；Ext4 文件和目录额外提供 ATIME 与 MTIME。
-    let mut mask = 0x21bu32;
-    if matches!(info.mode & 0o170000, 0o040000 | 0o100000 | 0o120000) {
-        mask |= 0x60;
-    }
-    data[..4].copy_from_slice(&mask.to_le_bytes());
-    data[4..8].copy_from_slice(&4096u32.to_le_bytes());
-    data[20..24].copy_from_slice(&info.uid.to_le_bytes());
-    data[24..28].copy_from_slice(&info.gid.to_le_bytes());
-    data[28..30].copy_from_slice(&(info.mode as u16).to_le_bytes());
-    data[40..48].copy_from_slice(&info.size.to_le_bytes());
-    for (offset, (sec, nsec)) in [(64, info.accessed), (112, info.modified)] {
-        data[offset..offset + 8].copy_from_slice(&sec.to_le_bytes());
-        data[offset + 8..offset + 12].copy_from_slice(&nsec.to_le_bytes());
+/// RV64 asm-generic struct stat (128 bytes), including the ABI padding.
+fn stat(task: &Task, address: usize, m: &Metadata) -> Result<()> {
+    let mut data = [0u8; 128];
+    data[0..8].copy_from_slice(&m.dev.to_le_bytes());
+    data[8..16].copy_from_slice(&m.ino.to_le_bytes());
+    data[16..20].copy_from_slice(&u32::from(m.mode).to_le_bytes());
+    data[20..24].copy_from_slice(&u32::from(m.nlink).to_le_bytes());
+    data[24..28].copy_from_slice(&m.uid.to_le_bytes());
+    data[28..32].copy_from_slice(&m.gid.to_le_bytes());
+    data[48..56].copy_from_slice(&m.size.to_le_bytes());
+    data[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    data[64..72].copy_from_slice(&m.blocks.to_le_bytes());
+    for (i, t) in [(72, m.atime), (88, m.mtime), (104, m.ctime)] {
+        data[i..i + 8].copy_from_slice(&u64::from(t).to_le_bytes());
     }
     task.memory.borrow().write(address, &data)
+}
+
+fn statx(task: &Task, address: usize, m: Metadata) -> Result<()> {
+    let mut data = [0u8; 256];
+    data[..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // STATX_BASIC_STATS
+    data[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    data[16..20].copy_from_slice(&u32::from(m.nlink).to_le_bytes());
+    data[20..24].copy_from_slice(&m.uid.to_le_bytes());
+    data[24..28].copy_from_slice(&m.gid.to_le_bytes());
+    data[28..30].copy_from_slice(&m.mode.to_le_bytes());
+    data[32..40].copy_from_slice(&m.ino.to_le_bytes());
+    data[40..48].copy_from_slice(&m.size.to_le_bytes());
+    data[48..56].copy_from_slice(&m.blocks.to_le_bytes());
+    for (i, t) in [(64, m.atime), (96, m.ctime), (112, m.mtime)] {
+        data[i..i + 8].copy_from_slice(&u64::from(t).to_le_bytes());
+    }
+    data[136..140].copy_from_slice(&((m.dev >> 8) as u32).to_le_bytes());
+    data[140..144].copy_from_slice(&((m.dev & 0xff) as u32).to_le_bytes());
+    task.memory.borrow().write(address, &data)
+}
+
+fn getdents(task: &Task, fd: usize, address: usize, count: usize) -> Result<usize> {
+    let open = task.fds.get(fd)?.node().map_err(|_| ENOTDIR)?;
+    let entries = open.read_dir().map_err(FsError::to_errno)?;
+    let start = usize::try_from(open.offset()).map_err(|_| EINVAL)?;
+    let mut written = 0;
+    let mem = task.memory.borrow();
+    for (index, entry) in entries.iter().enumerate().skip(start) {
+        // linux_dirent64 头长 19，名字含 NUL，整个记录按 8 字节对齐。
+        let len = (20 + entry.name.len()).next_multiple_of(8);
+        if len > count - written {
+            return if written == 0 {
+                Err(EINVAL)
+            } else {
+                Ok(written)
+            };
+        }
+        let mut bytes = io_buffer(len)?;
+        bytes[..8].copy_from_slice(&entry.ino.to_le_bytes());
+        bytes[8..16].copy_from_slice(&((index + 1) as u64).to_le_bytes());
+        bytes[16..18].copy_from_slice(&(len as u16).to_le_bytes());
+        bytes[18] = match entry.kind {
+            NodeKind::Fifo => 1,
+            NodeKind::CharDevice => 2,
+            NodeKind::Directory => 4,
+            NodeKind::BlockDevice => 6,
+            NodeKind::RegularFile => 8,
+            NodeKind::Symlink => 10,
+            NodeKind::Socket => 12,
+        };
+        bytes[19..19 + entry.name.len()].copy_from_slice(entry.name.as_bytes());
+        if let Err(e) = address
+            .checked_add(written)
+            .ok_or(EFAULT)
+            .and_then(|at| mem.write(at, &bytes))
+        {
+            return if written == 0 { Err(e) } else { Ok(written) };
+        }
+        open.seek(SeekFrom::Start((index + 1) as u64))
+            .map_err(FsError::to_errno)?;
+        written += len;
+    }
+    Ok(written)
 }
 
 fn signal_action(

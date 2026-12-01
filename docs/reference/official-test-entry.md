@@ -39,9 +39,9 @@
 
 这些脚本使用相对路径，必须在各自 `/musl`、`/glibc` 工作目录执行。两组 iperf 共用端口且留下服务器，完整运行设计还需验证组间后台进程的生命周期；当前宿主入口只能保证结束 QEMU 时一并销毁客体进程，不能声称解决了组间干扰。不能以宿主网络参数替代客体回环网络支持。
 
-## 当前 FocOS 的启动阻塞
+## 1 GiB 启动问题的复现记录（#65 修复前）
 
-补做实际启动：使用固定镜像、临时写入层及官方 1G 参数，当前内核打印 `FOCOS_PANIC` 和 `memory initialization failed: InvalidLayout`，QEMU 仍返回 0。代码 `kernel/src/platform/qemu_riscv64/memory.rs` 将 RAM 末尾固定为 `0x88000000`，拒绝范围外的设备树地址。
+早期使用固定镜像、临时写入层及官方 1G 参数启动时，内核打印 `FOCOS_PANIC` 和 `memory initialization failed: InvalidLayout`，QEMU 仍返回 0。当时的代码 `kernel/src/platform/qemu_riscv64/memory.rs` 将 RAM 末尾固定为 `0x88000000`，拒绝范围外的设备树地址。
 
 仅把内存改为 128M 做对照，输出 `FOCOS_BOOT_OK` 后退出，未运行官方测试。正式入口保留官方 1G 配置；内存支持作为内核依赖处理，不能悄悄缩小配置后称为官方环境。这项发现也要求运行状态只记录进程退出码，不能表述成“内核正常完成”。
 
@@ -92,9 +92,9 @@ python3 glibc.py < glibc.group > glibc.result.json
 python3 scripts/official_test.py --image /绝对路径/sdcard-rv.img --out target/official/run-001
 ```
 
-选择尚未存在的输出目录。每次运行使用输出目录下独立的 `cargo-target/` 构建、计算内核哈希并启动 QEMU。入口优先采用环境中的 `RUSTC`，其次采用 `CARGO_BUILD_RUSTC`，默认使用 PATH 中的 rustc。官方入口禁用 Cargo 的两层 rustc 包装器。传给 Cargo 的编译器和输出路径记录在 `run.json` 的 `build_env` 中。构建输出见 `build.log`，串口原文见 `serial.log`，QEMU 宿主诊断见 `qemu.stderr`。运行结束后查看 `run.json` 中的内核、固件和镜像哈希、QEMU 实际命令、版本和结束原因。当前内核在 1G 配置下输出内存初始化失败，尚未到达客体脚本。测试超时默认为 3600 秒。
+选择尚未存在的输出目录。每次运行使用输出目录下独立的 `cargo-target/` 构建、计算内核哈希并启动 QEMU。入口优先采用环境中的 `RUSTC`，其次采用 `CARGO_BUILD_RUSTC`，默认使用 PATH 中的 rustc。官方入口禁用 Cargo 的两层 rustc 包装器。传给 Cargo 的编译器和输出路径记录在 `run.json` 的 `build_env` 中。构建输出见 `build.log`，串口原文见 `serial.log`，QEMU 宿主诊断见 `qemu.stderr`。运行结束后查看 `run.json` 中的内核、固件和镜像哈希、QEMU 实际命令、版本和结束原因。测试超时默认为 3600 秒。
 
-1 GiB 内存布局修复由 [#65](https://github.com/MindScrath/Focos/issues/65) 跟踪。修复合入后，保留原运行目录，用相同镜像和 1 GiB 参数选择一个新输出目录复跑，对照修复前后的串口和内核哈希。
+[#69](https://github.com/MindScrath/Focos/pull/69) 修复了 1 GiB 内存布局。现在能进入冻结镜像的外层 basic 脚本。内层 `run-all.sh` 的权限为 `0644`，直接执行会报 `Permission denied`。显式用 `sh` 读取原脚本的命令见[上手指南](../getting-started.md)。
 
 输出目录保留只读的镜像副本（逻辑大小 4 GiB），QEMU 从已校验的副本启动。运行记录的 `build_env` 保留传入的 Rust 编译标志，以及通过 `CARGO_PROFILE_RELEASE_*` 环境变量设置的 release 构建参数（例如优化级别和链接时优化）。Git 查询和构建保留工具所需的 `LD_LIBRARY_PATH`、`NIX_LD` 和 `NIX_LD_LIBRARY_PATH`，已设置的值记录在 `build_env`。宿主收到 SIGTERM 时先清理本次进程组，再记录退出码 143。
 

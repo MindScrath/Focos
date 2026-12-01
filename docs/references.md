@@ -74,6 +74,5 @@
 | `fdt` | `0.1.5` | [repnop/fdt](https://github.com/repnop/fdt) | MIT | 设备树（DTB）物理内存、时钟与设备探测（M0/M1） |
 | `virtio-drivers` | `0.7.5` | [rcore-os/virtio-drivers](https://github.com/rcore-os/virtio-drivers) | MIT | QEMU VirtIO-MMIO 块设备驱动（#3） |
 | `elf` | `0.8.0` | [cole14/rust-elf](https://github.com/cole14/rust-elf) | MIT OR Apache-2.0 | 解析 ELF 程序头、节头与解释器 |
-| `ext4-view` | `1.0.0` | [nicholasbishop/ext4-view-rs](https://github.com/nicholasbishop/ext4-view-rs) | MIT OR Apache-2.0 | 在块设备上读取启动程序、目录、权限和脚本 |
 | `rand_chacha` | `0.3.1` | [rust-random/rand](https://github.com/rust-random/rand) | MIT OR Apache-2.0 | 用设备树随机种子提供用户启动随机数与 getrandom |
 | `rsext4` | `0.9.2` | [Starry-OS/rsext4](https://github.com/Starry-OS/rsext4) | Apache-2.0 | 可读写 Ext4 文件系统后端（#22） |

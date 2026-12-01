@@ -21,11 +21,11 @@ FocOS（读作 Focus）是 Rust `no_std` 操作系统。我们要在 VisionFive2
 - **块设备与驱动**：已有统一 512 字节 `BlockDevice` trait、内存盘（[HAL-001](specs/HAL-001.md)）及 QEMU VirtIO-MMIO 块设备驱动（[PR #71](https://github.com/MindScrath/Focos/pull/71)，`drivers/virtio_blk.rs`，基于 `virtio-drivers`，支持 DTB 发现、有界超时读写与落盘验收）；VisionFive2 SD 驱动待 M3 接入（`#3`）。
 - **官方测试入口**：宿主入口 [scripts/official_test.py](scripts/official_test.py) 已合入，保留比赛固定镜像的原始串口与运行日志（[TEST-001](specs/TEST-001.md)）。
 - **用户进程（#5，[PR #72](https://github.com/MindScrath/Focos/pull/72)）**：QEMU 单核运行磁盘中的 RISC-V ELF。用户任务可被时钟抢占，能创建子进程、执行另一个程序、通过管道通信并等待退出。运行 `make process-smoke` 可检查真实中断、用户异常隔离与页帧回收。见 [CORE-001](specs/CORE-001.md)。
-- **文件系统与 VFS（#22 / #7，[PR #74](https://github.com/MindScrath/Focos/pull/74)）**：已接入基于 `rsext4` 的可读写 Ext4 后端（`kernel/src/fs/ext4.rs`）、统一 `Vfs` / `FdTable` 与 `/dev`、`/proc` 伪文件系统（`kernel/src/fs/vfs/`），并通过 `focos.ext4-smoke` 与宿主 `e2fsck` 落盘持久化校验；下一步将其接入进程系统调用并替代当前只读启动盘适配器。
+- **文件系统与 VFS（#22 / #7，[PR #74](https://github.com/MindScrath/Focos/pull/74)）**：已接入基于 `rsext4` 的可读写 Ext4 后端（`kernel/src/fs/ext4.rs`）、统一 `Vfs` / `FdTable` 与 `/dev`、`/proc` 伪文件系统（`kernel/src/fs/vfs/`），并通过 `focos.ext4-smoke` 与宿主 `e2fsck` 落盘持久化校验。进程系统调用和程序加载器共用这套接口。用户程序的目录操作、读写和共享文件映射由 `make process-smoke` 验证，卸载后从磁盘核对写入的字节。
 
 接下来继续推进 **M1 最小用户态垂直闭环**（Trap/Timer/Syscall + 进程/ELF + Ext4 + 最小 VFS，跑通官方 `basic`），再依次推进 M2–M4（详见 [路线](docs/roadmap.md) 与 [任务导航](docs/backlog.md)）。
 
-**历史测试、开发工具和文件系统性能均无通过成绩。** 本页目标不是已有功能。
+历史镜像的逐组判分方法见[上手指南](docs/getting-started.md)。开发工具、真板文件闭环与性能实验仍待验收。
 
 ## 第一天怎么做
 

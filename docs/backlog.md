@@ -7,10 +7,10 @@
 | 里程碑 | 模块 | 任务入口 | 核心职责与依赖策略 |
 | --- | --- | --- | --- |
 | **M0**（已完成） | 底座瘦身 | [PR #69](https://github.com/MindScrath/Focos/pull/69) | `alloc` 堆、`fdt` 动态 128M/1G 内存、O(1) 页帧分配、简洁 Sv39 页表 |
-| **M1**（12/06，进行中） | 执行与系统调用 | [#5 进程、ELF 与管道](https://github.com/MindScrath/Focos/issues/5)（[PR #72](https://github.com/MindScrath/Focos/pull/72) 已合入核心） | 通用 Trap/Timer/Syscall、单核进程/调度、`elf` 加载与管道已合入；待对接 VFS 并跑通 `basic` |
+| **M1**（12/06，进行中） | 执行与系统调用 | [#5 进程、ELF 与管道](https://github.com/MindScrath/Focos/issues/5)（[PR #72](https://github.com/MindScrath/Focos/pull/72) 已合入核心） | 通用 Trap/Timer/Syscall、单核进程/调度、`elf` 加载与管道已合入；用户文件已接入 VFS，待补齐 `basic` 挂载用例 |
 | **M1**（已完成） | QEMU 块设备驱动 | [PR #71](https://github.com/MindScrath/Focos/pull/71) | 接入 `virtio-drivers` 跑通 QEMU VirtIO-MMIO 块设备读写与落盘；[HAL-001](../specs/HAL-001.md) |
-| **M1**（12/06，进行中） | Ext4 镜像挂载 | [#22 Ext4](https://github.com/MindScrath/Focos/issues/22)（[PR #74](https://github.com/MindScrath/Focos/pull/74) 已合入核心） | 已接入 `rsext4` 完成可读写 Ext4 后端与落盘持久化校验；待挂载并验收 2025 原版测试镜像 |
-| **M1**（12/06，进行中） | VFS 与 FD | [#7 VFS / FD](https://github.com/MindScrath/Focos/issues/7)（[PR #74](https://github.com/MindScrath/Focos/pull/74) 已合入核心） | 已合入统一 `Vfs`/`FdTable` 与 `/dev`、`/proc`；待接入进程系统调用与用户态文件语义 |
+| **M1**（12/06，进行中） | Ext4 镜像挂载 | [#22 Ext4](https://github.com/MindScrath/Focos/issues/22)（[PR #74](https://github.com/MindScrath/Focos/pull/74) 已合入核心） | 已接入 `rsext4` 完成可读写 Ext4 后端与落盘持久化校验；已在 2025 原版镜像运行 basic、BusyBox 和 Lua 子用例 |
+| **M1**（12/06，进行中） | VFS 与 FD | [#7 VFS / FD](https://github.com/MindScrath/Focos/issues/7)（[PR #74](https://github.com/MindScrath/Focos/pull/74) 已合入核心） | 已合入统一 `Vfs`/`FdTable` 与 `/dev`、`/proc`；进程系统调用已使用同一 VFS，支持目录操作和普通文件共享映射 |
 | **M1**（12/06） | 官方测试回归 | [#8 测试接入](https://github.com/MindScrath/Focos/issues/8) | 用 `scripts/official_test.py` 持续回归原 11 组与比赛 LTP；[TEST-001](../specs/TEST-001.md) |
 | **M2**（12/13） | 内存扩展 | [#4 内存与用户映射](https://github.com/MindScrath/Focos/issues/4) | 用户态 `mmap`/`munmap`/`brk`、文件映射、COW 与懒分配 |
 | **M2**（12/13） | 运行时与网络 | [#23 动态加载、线程与信号](https://github.com/MindScrath/Focos/issues/23) · [#24 TCP/UDP loopback](https://github.com/MindScrath/Focos/issues/24) | musl/glibc 动态链接、线程/信号/终端、`smoltcp` 回环 |

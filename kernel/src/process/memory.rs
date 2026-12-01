@@ -1,13 +1,20 @@
 //! 进程独占的数据页、按 ELF 段权限装载及 Linux 初始用户栈。
-use super::error::*;
+use super::{
+    elf::Headers,
+    error::*,
+    filemap::{FileMappings, FilePage},
+    files::Executable,
+};
+use crate::fs::{FsError, NodeKind, OpenFileDescription, OpenFlags};
 use crate::hal::UserContext;
 use crate::mm::address::USER_END;
 use crate::mm::{
     self, FrameTracker, PAGE_SIZE, PTEFlags as Flags, PageTable, VirtAddr, VirtPageNum,
 };
+use alloc::{rc::Rc, sync::Arc};
 use alloc::{string::String, vec::Vec};
 use core::ops::Range;
-use elf::{ElfBytes, abi, endian::LittleEndian, file::Class};
+use elf::abi;
 
 const STACK_TOP: usize = USER_END - PAGE_SIZE;
 const STACK_BASE: usize = STACK_TOP - 256 * 1024;
@@ -18,7 +25,7 @@ const PIE_BASE: usize = 0x40_0000;
 
 /// 旧版 basic 把代码和数据放进同一 PT_LOAD。用已分配的 ELF 节缩小页权限；
 /// 没有节表时保留段的权限需求。混合页在装载时可写，第一次取指时单页切换为 RX。
-fn elf_page_flags(elf: &ElfBytes<'_, LittleEndian>, page: u64, flags: Flags) -> Result<Flags> {
+fn elf_page_flags(elf: &Headers, page: u64, flags: Flags) -> Result<Flags> {
     if !flags.contains(Flags::W | Flags::X) {
         return Ok(flags);
     }
@@ -43,25 +50,47 @@ fn elf_page_flags(elf: &ElfBytes<'_, LittleEndian>, page: u64, flags: Flags) -> 
     Ok(page_flags)
 }
 
+enum PageFrame {
+    Private(FrameTracker),
+    Shared { page: Rc<FilePage>, may_write: bool },
+}
+impl core::ops::Deref for PageFrame {
+    type Target = FrameTracker;
+    fn deref(&self) -> &FrameTracker {
+        match self {
+            Self::Private(f) => f,
+            Self::Shared { page, .. } => &page.frame,
+        }
+    }
+}
+impl PageFrame {
+    fn present(&self) -> bool {
+        match self {
+            Self::Private(_) => true,
+            Self::Shared { page, .. } => page.present(),
+        }
+    }
+}
 struct Page {
     vpn: VirtPageNum,
-    frame: FrameTracker,
+    frame: PageFrame,
     flags: Flags,
 }
 
-struct LoadedElf<'a> {
+struct LoadedElf {
     entry: usize,
     base: usize,
     end: usize,
     phdr: usize,
     phent: usize,
     phnum: usize,
-    interpreter: Option<&'a str>,
+    interpreter: Option<String>,
 }
 
 pub struct Memory {
     table: PageTable,
     pages: Vec<Page>,
+    file_revision: u64,
     heap_base: usize,
     brk: usize,
     /// 每个混合页独立完成 RW -> RX；其余尚未执行的页仍可重定位。
@@ -73,6 +102,7 @@ impl Memory {
         Ok(Self {
             table: PageTable::new_user(mm::kernel_root_ppn()).ok_or(ENOMEM)?,
             pages: Vec::new(),
+            file_revision: 0,
             heap_base: 0,
             brk: 0,
             relocation_pages: Vec::new(),
@@ -92,18 +122,22 @@ impl Memory {
     }
 
     fn insert(&mut self, vpn: VirtPageNum, flags: Flags) -> Result<()> {
+        let frame = PageFrame::Private(mm::alloc_frame().ok_or(ENOMEM)?);
+        self.insert_frame(vpn, flags, frame)
+    }
+
+    fn insert_frame(&mut self, vpn: VirtPageNum, flags: Flags, frame: PageFrame) -> Result<()> {
         let address = vpn.start_addr().0;
         if !(USER_MIN..USER_END).contains(&address) {
             return Err(EINVAL);
         }
         let at = self.index(vpn).err().ok_or(EINVAL)?;
         self.pages.try_reserve(1).map_err(|_| ENOMEM)?;
-        let frame = mm::alloc_frame().ok_or(ENOMEM)?;
         let pte_flags = if flags.is_empty() { Flags::R } else { flags };
         if !self.table.map(vpn, frame.ppn, pte_flags | Flags::U) {
             return Err(ENOMEM);
         }
-        if flags.is_empty() {
+        if flags.is_empty() || !frame.present() {
             assert!(self.table.unmap(vpn));
         }
         self.pages.insert(at, Page { vpn, frame, flags });
@@ -119,6 +153,21 @@ impl Memory {
             .try_reserve_exact(self.pages.len())
             .map_err(|_| ENOMEM)?;
         for page in &self.pages {
+            if let PageFrame::Shared {
+                page: backing,
+                may_write,
+            } = &page.frame
+            {
+                new.insert_frame(
+                    page.vpn,
+                    page.flags,
+                    PageFrame::Shared {
+                        page: backing.clone(),
+                        may_write: *may_write,
+                    },
+                )?;
+                continue;
+            }
             new.insert(page.vpn, page.flags)?;
             let dest = new.pages.last().ok_or(ENOMEM)?;
             // SAFETY: 两个 RAII 句柄分别拥有父/子物理页，内核恒等映射有效。
@@ -136,13 +185,12 @@ impl Memory {
     }
 
     /// 从用户栈保护页向下选 ET_DYN 解释器的空闲区间，保持每个 PT_LOAD 的对齐。
-    fn interpreter_bias(&self, elf: &ElfBytes<'_, LittleEndian>) -> Result<usize> {
+    fn interpreter_bias(&self, elf: &Headers) -> Result<usize> {
         let mut low = usize::MAX;
         let mut high = 0;
         let mut align = PAGE_SIZE;
         for h in elf
             .segments()
-            .ok_or(ENOEXEC)?
             .iter()
             .filter(|h| h.p_type == abi::PT_LOAD && h.p_memsz != 0)
         {
@@ -183,11 +231,8 @@ impl Memory {
         Ok(base)
     }
 
-    fn map_elf<'a>(&mut self, bytes: &'a [u8], interpreter_image: bool) -> Result<LoadedElf<'a>> {
-        let elf = ElfBytes::<LittleEndian>::minimal_parse(bytes).map_err(|_| ENOEXEC)?;
-        if elf.ehdr.class != Class::ELF64 || elf.ehdr.e_machine != crate::hal::ELF_MACHINE {
-            return Err(ENOEXEC);
-        }
+    fn map_elf(&mut self, file: &Executable, interpreter_image: bool) -> Result<LoadedElf> {
+        let elf = Headers::read(file)?;
         let base: usize = match elf.ehdr.e_type {
             abi::ET_EXEC => 0,
             abi::ET_DYN if interpreter_image => self.interpreter_bias(&elf)?,
@@ -195,7 +240,7 @@ impl Memory {
             _ => return Err(ENOEXEC),
         };
         let entry = base.checked_add(elf.ehdr.e_entry as usize).ok_or(ENOEXEC)?;
-        let headers = elf.segments().ok_or(ENOEXEC)?;
+        let headers = elf.segments();
         let space = self;
         let mut image_end = 0;
         let mut interpreter = None;
@@ -205,12 +250,15 @@ impl Memory {
         let mut has_entry = false;
         for segment in headers.iter() {
             if segment.p_type == abi::PT_INTERP {
-                let data = elf.segment_data(&segment).map_err(|_| ENOEXEC)?;
-                let path = core::ffi::CStr::from_bytes_with_nul(data)
+                if segment.p_filesz == 0 || segment.p_filesz > 4096 {
+                    return Err(ENOEXEC);
+                }
+                let data = file.read_bytes(segment.p_offset, segment.p_filesz as usize)?;
+                let path = core::ffi::CStr::from_bytes_with_nul(&data)
                     .map_err(|_| ENOEXEC)?
                     .to_str()
                     .map_err(|_| ENOEXEC)?;
-                if !path.starts_with('/') || interpreter.replace(path).is_some() {
+                if !path.starts_with('/') || interpreter.replace(String::from(path)).is_some() {
                     return Err(ENOEXEC);
                 }
                 continue;
@@ -247,7 +295,8 @@ impl Memory {
             if flags.is_empty() {
                 return Err(ENOEXEC);
             }
-            let data = elf.segment_data(&segment).map_err(|_| ENOEXEC)?;
+            let file_size = usize::try_from(segment.p_filesz).map_err(|_| ENOEXEC)?;
+            file.check_range(segment.p_offset, file_size)?;
             has_entry |= (begin..end).contains(&entry) && flags.contains(Flags::X);
             let file_end = segment
                 .p_offset
@@ -256,7 +305,7 @@ impl Memory {
             let ph_end = elf
                 .ehdr
                 .e_phoff
-                .checked_add(u64::from(elf.ehdr.e_phentsize) * u64::from(elf.ehdr.e_phnum))
+                .checked_add(u64::from(elf.ehdr.e_phentsize) * headers.len() as u64)
                 .ok_or(ENOEXEC)?;
             if elf.ehdr.e_phoff >= segment.p_offset && ph_end <= file_end {
                 phdr = begin + (elf.ehdr.e_phoff - segment.p_offset) as usize;
@@ -291,12 +340,14 @@ impl Memory {
                 let addr = n * PAGE_SIZE;
                 let lo = begin.max(addr);
                 let hi = end.min(addr + PAGE_SIZE);
-                let data_end = (begin + data.len()).clamp(lo, hi);
+                let data_end = (begin + file_size).clamp(lo, hi);
                 // SAFETY: 当前正在构造未发布的独占页，填充文件数据及段尾 BSS。
                 let dest = unsafe { page.frame.ppn.as_bytes_mut() };
                 if lo < data_end {
-                    dest[lo - addr..data_end - addr]
-                        .copy_from_slice(&data[lo - begin..data_end - begin]);
+                    file.read_exact_at(
+                        segment.p_offset + (lo - begin) as u64,
+                        &mut dest[lo - addr..data_end - addr],
+                    )?;
                 }
                 dest[data_end - addr..hi - addr].fill(0);
             }
@@ -316,24 +367,24 @@ impl Memory {
             end: image_end,
             phdr,
             phent: elf.ehdr.e_phentsize as usize,
-            phnum: elf.ehdr.e_phnum as usize,
+            phnum: headers.len(),
             interpreter,
         })
     }
 
     pub fn load(
-        fs: &dyn super::files::ProgramFiles,
+        fs: &super::BootVolume,
         name: &str,
-        bytes: &[u8],
+        file: &Executable,
         argv: &[Vec<u8>],
         env: &[Vec<u8>],
     ) -> Result<(Self, UserContext)> {
         let mut space = Self::empty()?;
-        let image = space.map_elf(bytes, false)?;
+        let image = space.map_elf(file, false)?;
         space.heap_base = image.end;
         space.brk = image.end;
         let (entry, loader_base) = if let Some(path) = image.interpreter {
-            let loader = fs.executable(path)?;
+            let loader = fs.executable(&path)?;
             let ld = space.map_elf(&loader, true)?;
             if ld.interpreter.is_some() {
                 return Err(ENOEXEC);
@@ -420,7 +471,7 @@ impl Memory {
         let flags = if writable { Flags::W } else { Flags::R };
         for n in addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
             let i = self.index(VirtPageNum(n)).map_err(|_| EFAULT)?;
-            if !self.pages[i].flags.contains(flags) {
+            if !self.pages[i].flags.contains(flags) || !self.pages[i].frame.present() {
                 return Err(EFAULT);
             }
         }
@@ -523,7 +574,7 @@ impl Memory {
             .pages
             .partition_point(|p| p.vpn.0 < range.end.div_ceil(PAGE_SIZE));
         for p in self.pages.drain(lo..hi) {
-            if !p.flags.is_empty() {
+            if self.table.translate_va(p.vpn.start_addr()).is_some() {
                 assert!(self.table.unmap(p.vpn));
             }
         }
@@ -543,7 +594,7 @@ impl Memory {
         self.brk
     }
 
-    pub fn anonymous(&mut self, hint: usize, len: usize, prot: usize) -> Result<usize> {
+    fn mapping_range(&self, hint: usize, len: usize, prot: usize) -> Result<(Range<usize>, Flags)> {
         if prot & 6 == 6 {
             return Err(EACCES);
         }
@@ -591,11 +642,113 @@ impl Memory {
         if prot & 4 != 0 {
             flags |= Flags::X;
         }
-        self.allocate(addr..addr + len, flags)?;
+        Ok((addr..addr + len, flags))
+    }
+
+    pub fn anonymous(&mut self, hint: usize, len: usize, prot: usize) -> Result<usize> {
+        let (range, flags) = self.mapping_range(hint, len, prot)?;
+        let addr = range.start;
+        self.allocate(range, flags)?;
         if flags.contains(Flags::X) {
             crate::hal::sync_instruction_cache();
         }
         Ok(addr)
+    }
+
+    pub fn map_file(
+        &mut self,
+        maps: &FileMappings,
+        file: &Arc<OpenFileDescription>,
+        hint: usize,
+        len: usize,
+        prot: usize,
+        offset: u64,
+    ) -> Result<usize> {
+        let (range, flags) = self.mapping_range(hint, len, prot)?;
+        if !offset.is_multiple_of(PAGE_SIZE as u64)
+            || offset
+                .checked_add(range.len() as u64)
+                .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Err(EINVAL);
+        }
+        if file.kind() != NodeKind::RegularFile {
+            return Err(ENODEV);
+        }
+        let may_write = file.flags().contains(OpenFlags::RDWR);
+        if file.flags().contains(OpenFlags::WRONLY) || prot & 2 != 0 && !may_write {
+            return Err(EACCES);
+        }
+        let size = file.stat().map_err(FsError::to_errno)?.size;
+        let start = range.start;
+        for addr in range.step_by(PAGE_SIZE) {
+            let result = maps
+                .acquire(file, offset + (addr - start) as u64, size)
+                .and_then(|page| {
+                    self.insert_frame(
+                        VirtAddr(addr).floor(),
+                        flags,
+                        PageFrame::Shared { page, may_write },
+                    )
+                });
+            if let Err(e) = result {
+                self.release(start..addr);
+                maps.reap()?;
+                return Err(e);
+            }
+        }
+        if flags.contains(Flags::X) {
+            crate::hal::sync_instruction_cache();
+        }
+        Ok(start)
+    }
+
+    /// 截断/增长会改变 EOF 后整页的可访问性。在本地址空间重新进入用户态前更新 PTE。
+    pub fn refresh_files(&mut self, revision: u64) {
+        if revision == self.file_revision {
+            return;
+        }
+        for p in &self.pages {
+            if let PageFrame::Shared { page, .. } = &p.frame {
+                let want = page.present() && !p.flags.is_empty();
+                let mapped = self.table.translate_va(p.vpn.start_addr()).is_some();
+                if want && !mapped {
+                    assert!(self.table.map(p.vpn, p.frame.ppn, p.flags | Flags::U));
+                }
+                if !want && mapped {
+                    assert!(self.table.unmap(p.vpn));
+                }
+            }
+        }
+        self.file_revision = revision;
+    }
+
+    pub fn past_file_end(&self, address: usize) -> bool {
+        self.index(VirtAddr(address).floor())
+            .is_ok_and(|i| !self.pages[i].frame.present())
+    }
+
+    pub fn sync_range(&self, addr: usize, len: usize, holes_ok: bool) -> Result<()> {
+        let end = addr
+            .checked_add(len)
+            .filter(|v| *v <= USER_END)
+            .ok_or(EINVAL)?;
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(EINVAL);
+        }
+        let first = addr / PAGE_SIZE;
+        let last = end.div_ceil(PAGE_SIZE);
+        let lo = self.pages.partition_point(|p| p.vpn.0 < first);
+        let hi = self.pages.partition_point(|p| p.vpn.0 < last);
+        if !holes_ok && hi - lo != last - first {
+            return Err(ENOMEM);
+        }
+        for p in &self.pages[lo..hi] {
+            if let PageFrame::Shared { page, .. } = &p.frame {
+                page.flush()?;
+            }
+        }
+        Ok(())
     }
 
     pub fn munmap(&mut self, addr: usize, len: usize) -> Result<()> {
@@ -606,6 +759,7 @@ impl Memory {
         if !addr.is_multiple_of(PAGE_SIZE) || len == 0 {
             return Err(EINVAL);
         }
+        self.sync_range(addr, len, true)?;
         self.release(addr..end);
         Ok(())
     }
@@ -623,7 +777,18 @@ impl Memory {
             .ok_or(ENOMEM)?;
         let range = addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
         for n in range.clone() {
-            self.index(VirtPageNum(n)).map_err(|_| ENOMEM)?;
+            let i = self.index(VirtPageNum(n)).map_err(|_| ENOMEM)?;
+            if prot & 2 != 0
+                && matches!(
+                    self.pages[i].frame,
+                    PageFrame::Shared {
+                        may_write: false,
+                        ..
+                    }
+                )
+            {
+                return Err(EACCES);
+            }
         }
         self.relocation_pages.retain(|vpn| !range.contains(&vpn.0));
         let mut flags = Flags::empty();
@@ -639,8 +804,8 @@ impl Memory {
         for n in range {
             let i = self.index(VirtPageNum(n)).map_err(|_| ENOMEM)?;
             let page = &mut self.pages[i];
-            if flags.is_empty() {
-                if !page.flags.is_empty() {
+            if flags.is_empty() || !page.frame.present() {
+                if self.table.translate_va(page.vpn.start_addr()).is_some() {
                     assert!(self.table.unmap(page.vpn));
                 }
             } else {

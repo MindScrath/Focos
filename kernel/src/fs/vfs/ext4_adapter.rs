@@ -67,6 +67,19 @@ fn ino_u32(ino: u64) -> Result<u32, FsError> {
 }
 
 impl<D: BlockDevice + Send + 'static> Filesystem for Ext4Filesystem<D> {
+    fn io_sectors(&self) -> (u64, u64) {
+        let fs = self.inner.lock();
+        (fs.sectors_read(), fs.sectors_written())
+    }
+
+    fn stats(&self) -> Result<super::FsStats, FsError> {
+        Ok(self.inner.lock().stats(self.dev_id))
+    }
+
+    fn set_times(&self, ino: u64, times: [super::FileTime; 2]) -> Result<(), FsError> {
+        self.inner.lock().set_times(ino_u32(ino)?, times)
+    }
+
     fn name(&self) -> &'static str {
         "ext4"
     }

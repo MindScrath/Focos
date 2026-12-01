@@ -12,9 +12,13 @@ use rsext4::{
     MkfsOptions, MountOptions, MountServices, MountedServices, MutationContext, NoopObserver,
     RenameOptions, SectorId, UnlinkOutcome,
 };
+use rsext4::{InodeMetadataUpdate, endian::DiskFormat, superblock::Ext4Superblock};
 
 use crate::block::{BLOCK_SIZE, BlockDevice, BlockError};
-use crate::fs::error::FsError;
+use crate::fs::{
+    error::FsError,
+    vfs::{FileTime, FsStats},
+};
 
 /// POSIX 符号链接最大解析层数（超过返回 `TooManySymlinks` / `ELOOP`）。
 const MAX_SYMLINK_DEPTH: usize = 40;
@@ -252,6 +256,8 @@ type MountedExt4<D> = Ext4<BlockDeviceIo<D>, MountedServices<(), NoopObserver, (
 /// 已挂载的可读写/只读 Ext4 文件系统实例。
 pub struct Ext4Fs<D: BlockDevice> {
     inner: MountedExt4<D>,
+    clock: FsClock,
+    reserved_blocks: u64,
     counters: Arc<IoCounters>,
     read_only: bool,
 }
@@ -291,6 +297,17 @@ impl<D: BlockDevice> Ext4Fs<D> {
         } else {
             probe_flush(&mut device)?
         };
+        // rsext4 的 statfs 提供动态自由块数。保留块配额取自主超级块，挂载期间保持不变。
+        let mut superblock = [0u8; 1024];
+        for (i, sector) in superblock
+            .as_chunks_mut::<BLOCK_SIZE>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            device.read_block(2 + i as u64, sector)?;
+        }
+        let reserved_blocks = Ext4Superblock::from_disk_bytes(&superblock).reserved_blocks_count();
         let counters = Arc::new(IoCounters::default());
         let io = BlockDeviceIo::new(device, read_only, supports_flush, counters.clone());
         let services = MountServices::new(clock, (), NoopObserver);
@@ -302,6 +319,8 @@ impl<D: BlockDevice> Ext4Fs<D> {
         let inner = Ext4::mount(io, services, options)?;
         Ok(Self {
             inner,
+            clock,
+            reserved_blocks,
             counters,
             read_only,
         })
@@ -309,6 +328,46 @@ impl<D: BlockDevice> Ext4Fs<D> {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    pub fn stats(&self, id: u64) -> FsStats {
+        let stats = self.inner.statfs();
+        FsStats {
+            magic: 0xef53,
+            block_size: stats.block_size,
+            blocks: stats.total_blocks,
+            free: stats.free_blocks,
+            available: stats.free_blocks.saturating_sub(self.reserved_blocks),
+            inodes: u64::from(stats.total_inodes),
+            free_inodes: u64::from(stats.free_inodes),
+            id,
+            read_only: self.read_only,
+        }
+    }
+
+    pub fn set_times(&mut self, ino: u32, times: [FileTime; 2]) -> Result<(), FsError> {
+        let now = if times.contains(&FileTime::Now) {
+            Some(u32::try_from(self.clock.now()?.sec).map_err(|_| FsError::InvalidInput)?)
+        } else {
+            None
+        };
+        let [atime, mtime] = times.map(|t| {
+            match t {
+                FileTime::Omit => None,
+                FileTime::Now => now,
+                FileTime::Set(s) => Some(s),
+            }
+            .map(|s| Ext4Timestamp::new(i64::from(s), 0))
+        });
+        self.inner.update_inode_metadata(
+            inode_num(ino)?,
+            InodeMetadataUpdate {
+                atime,
+                mtime,
+                ..Default::default()
+            },
+        )?;
+        Ok(())
     }
 
     pub fn sectors_read(&self) -> u64 {

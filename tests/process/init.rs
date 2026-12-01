@@ -401,6 +401,236 @@ fn exec_check(path: &core::ffi::CStr, arg: &core::ffi::CStr, expected: i32) {
     assert_eq!(wait(child), expected << 8);
 }
 
+// 将 statfs 给出的容量与临时盘大小对照；utimensat 写入的时间由宿主再读一次。
+fn check_fs_metadata(dir: usize) {
+    const CWD: usize = (-100isize) as usize;
+    let mut stats = [0u64; 15];
+    let mut by_fd = [0u64; 15];
+    assert_eq!(
+        call(43, c"/".as_ptr() as usize, stats.as_mut_ptr() as usize, 0),
+        0
+    );
+    assert_eq!(call(44, dir, by_fd.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(stats, by_fd);
+    assert_eq!(stats[0], 0xef53);
+    assert_eq!(stats[1] * stats[2], 16 * 1024 * 1024);
+    assert!(0 < stats[4] && stats[4] < stats[3] && stats[3] <= stats[2]);
+    assert!(0 < stats[6] && stats[6] < stats[5]);
+    assert_eq!(stats[10] & 1, 0);
+    assert_eq!(
+        call(
+            43,
+            c"/proc".as_ptr() as usize,
+            stats.as_mut_ptr() as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!((stats[0], stats[2], stats[10] & 1), (0x9fa0, 0, 1));
+
+    let path = c"times".as_ptr() as usize;
+    let fd = syscall(56, [dir, path, 0x42, 0o600, 0, 0]);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    let times = [1_600_000_000i64, 500_000_000, 1_700_000_001, 999_999_999];
+    assert_eq!(call(88, dir, path, times.as_ptr() as usize), 0);
+    let times = [1_600_000_001i64, 1, -1, 0x3fff_fffe]; // UTIME_OMIT 保留 mtime。
+    assert_eq!(call(88, fd, 0, times.as_ptr() as usize), 0);
+    let mut st = [0u64; 16];
+    assert_eq!(call(80, fd, st.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(&st[9..13], &[1_600_000_001, 0, 1_700_000_001, 0]);
+    let invalid = [0i64, 1_000_000_000, 0, 0];
+    assert_eq!(call(88, fd, 0, invalid.as_ptr() as usize), -22);
+    let overflow = [i64::MAX, 0, 0, 0];
+    assert_eq!(call(88, fd, 0, overflow.as_ptr() as usize), -75);
+    let omit = [0i64, 0x3fff_fffe, 0, 0x3fff_fffe];
+    assert_eq!(
+        call(
+            88,
+            CWD,
+            c"/absent".as_ptr() as usize,
+            omit.as_ptr() as usize
+        ),
+        0
+    );
+    assert_eq!(call(57, fd, 0, 0), 0);
+}
+
+/// 在可写临时盘通过真正的 Linux 用户 ABI 检查文件和共享映射。
+fn check_mapped_file() {
+    const CWD: usize = (-100isize) as usize;
+    let open = |dir: usize, path: &core::ffi::CStr, flags: usize| {
+        syscall(56, [dir, path.as_ptr() as usize, flags, 0o644, 0, 0])
+    };
+    let map = |fd: usize, len: usize, prot: usize, offset: usize| {
+        syscall(222, [0, len, prot, 1, fd, offset])
+    };
+    assert_eq!(call(34, CWD, c"/mapped".as_ptr() as usize, 0o755), 0);
+    let dir = open(CWD, c"/mapped", 0x10000);
+    assert!(dir >= 0);
+    let dir = dir as usize;
+    // 打开目录和 cwd 均按 inode 跟随改名，原名可以指向另一个目录。
+    assert_eq!(call(49, c"/mapped".as_ptr() as usize, 0, 0), 0);
+    let rename = |from: &core::ffi::CStr, to: &core::ffi::CStr| {
+        syscall(
+            38,
+            [CWD, from.as_ptr() as usize, CWD, to.as_ptr() as usize, 0, 0],
+        )
+    };
+    assert_eq!(rename(c"/mapped", c"/moved"), 0);
+    assert_eq!(call(34, CWD, c"/mapped".as_ptr() as usize, 0o755), 0);
+    let mut cwd = [0; 24];
+    assert_eq!(call(17, cwd.as_mut_ptr() as usize, cwd.len(), 0), 7);
+    assert_eq!(&cwd[..7], b"/moved\0");
+    let marker = open(dir, c"marker", 0x42);
+    assert!(marker >= 0);
+    assert_eq!(open(CWD, c"/mapped/marker", 0), -2);
+    assert_eq!(call(57, marker as usize, 0, 0), 0);
+    assert_eq!(call(35, dir, c"marker".as_ptr() as usize, 0), 0);
+    assert_eq!(call(35, CWD, c"/mapped".as_ptr() as usize, 0x200), 0);
+    assert_eq!(
+        call(
+            36,
+            c"/moved".as_ptr() as usize,
+            CWD,
+            c"/mapped".as_ptr() as usize
+        ),
+        0
+    );
+    assert_eq!(call(17, cwd.as_mut_ptr() as usize, cwd.len(), 0), 7);
+    assert_eq!(&cwd[..7], b"/moved\0");
+    assert_eq!(call(35, CWD, c"/mapped".as_ptr() as usize, 0), 0);
+    assert_eq!(rename(c"/moved", c"/mapped"), 0);
+    let fd = open(dir, c"first", 0x42);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    assert_eq!(call(62, fd, i64::MAX as usize, 0), i64::MAX as isize);
+    assert_eq!(call(62, fd, 1, 1), -22);
+    assert_eq!(call(62, fd, 0, 1), i64::MAX as isize);
+    assert_eq!(call(62, fd, 0, 0), 0);
+    let seed = [0x57u8; 5000];
+    assert_eq!(write(fd, &seed), 5000);
+    assert_eq!(
+        syscall(
+            38,
+            [
+                dir,
+                c"first".as_ptr() as usize,
+                dir,
+                c"result".as_ptr() as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    // 同一 inode 经两个硬链接打开，仍共享映射与普通 I/O。
+    assert_eq!(
+        syscall(
+            37,
+            [
+                dir,
+                c"result".as_ptr() as usize,
+                dir,
+                c"alias".as_ptr() as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    let reader = open(dir, c"alias", 0);
+    assert!(reader >= 0);
+    let reader = reader as usize;
+    assert_eq!(call(64, reader, 0, 0), -9); // 零长写也要检查访问模式。
+    assert_eq!(call(50, reader, 0, 0), -20);
+    assert_eq!(call(50, dir, 0, 0), 0);
+    assert_eq!(call(35, dir, c"alias".as_ptr() as usize, 0), 0);
+    let mut entries = [0u8; 128];
+    assert_eq!(call(61, dir, entries.as_mut_ptr() as usize, 8), -22);
+    let n = call(61, dir, entries.as_mut_ptr() as usize, entries.len());
+    assert!(n > 0 && entries[..n as usize].windows(7).any(|s| s == b"result\0"));
+    assert_eq!(
+        call(61, dir, entries.as_mut_ptr() as usize, entries.len()),
+        0
+    );
+    check_fs_metadata(dir);
+    // 文件映射的页和干净副本来自帧分配器，17 MiB 映射不能耗尽 16 MiB 内核堆。
+    let large_len = 17 * 1024 * 1024;
+    let large = map(fd, large_len, 3, 0);
+    assert!(large > 0);
+    assert_eq!(unsafe { (large as *const u8).read_volatile() }, b'W');
+    assert_eq!(call(215, large as usize, large_len, 0), 0);
+    let mapping = map(fd, 8192, 3, 0);
+    let alias = map(reader, 4096, 1, 4096);
+    assert!(mapping > 0 && alias > 0);
+    let addr = mapping as usize;
+    let at = (addr + 4096) as *mut u8;
+    let second = alias as *const u8;
+    assert_eq!(map(reader, 4096, 3, 0), -13);
+    assert_eq!(map(fd, 4096, 3, 1), -22);
+    assert_eq!(call(226, alias as usize, 4096, 3), -13);
+    unsafe {
+        assert_eq!(second.read_volatile(), 0x57);
+        at.write_volatile(b'A');
+        assert_eq!(second.read_volatile(), b'A');
+        // 最后一个不足整页的尾部补零，写它不能扩大文件。
+        assert_eq!((addr as *const u8).add(5100).read_volatile(), 0);
+        (addr as *mut u8).add(5100).write_volatile(99);
+    }
+    assert_eq!(call(62, reader, 4096, 0), 4096);
+    let mut b = [0];
+    assert_eq!(read(reader, &mut b), 1);
+    assert_eq!(b, [b'A']);
+    assert_eq!(call(62, fd, 4096, 0), 4096);
+    assert_eq!(write(fd, b"B"), 1);
+    assert_eq!(unsafe { second.read_volatile() }, b'B');
+    let child = fork();
+    if child == 0 {
+        unsafe {
+            at.write_volatile(b'C');
+        }
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(unsafe { second.read_volatile() }, b'C');
+    assert_eq!(call(227, addr, 8192, 4), 0);
+    assert_eq!(call(62, fd, 0, 2), 5000);
+    // 截断后引用越过 EOF 的整页产生 SIGBUS。重新增长不能暴露旧数据。
+    assert_eq!(call(46, fd, 4, 0), 0);
+    let child = fork();
+    if child == 0 {
+        unsafe { at.read_volatile() };
+        exit(12);
+    }
+    assert_eq!(wait(child), 7);
+    assert_eq!(call(46, fd, 8192, 0), 0);
+    assert_eq!(unsafe { second.read_volatile() }, 0);
+    assert_eq!(call(215, alias as usize, 4096, 0), 0);
+    assert_eq!(call(215, addr + 4096, 4096, 0), 0);
+    assert_eq!(call(46, fd, 4, 0), 0);
+    assert_eq!(call(57, fd, 0, 0), 0);
+    assert_eq!(call(57, reader, 0, 0), 0);
+    // fd 已关闭，映射仍持有 inode。解除映射后由宿主机核对实际磁盘字节。
+    for (i, &byte) in b"Foc!".iter().enumerate() {
+        unsafe {
+            (addr as *mut u8).add(i).write_volatile(byte);
+        }
+    }
+    assert_eq!(call(215, addr, 4096, 0), 0);
+    let fd = open(dir, c"unlinked", 0x42) as usize;
+    assert_eq!(write(fd, b"kept"), 4);
+    assert_eq!(call(35, dir, c"unlinked".as_ptr() as usize, 0), 0);
+    assert_eq!(open(dir, c"unlinked", 0), -2);
+    assert_eq!(call(62, fd, 0, 0), 0);
+    let mut kept = [0; 4];
+    assert_eq!(read(fd, &mut kept), 4);
+    assert_eq!(&kept, b"kept");
+    assert_eq!(call(57, fd, 0, 0), 0);
+    assert_eq!(call(57, dir, 0, 0), 0);
+    write(1, b"user: VFS and shared file mappings PASS\n");
+}
+
 fn check_review_abi() {
     for fd in [0, u32::MAX as usize, usize::MAX] {
         let page = syscall(222, [0, 4096, 3, 0x22, fd, 0]);
@@ -413,6 +643,7 @@ fn check_review_abi() {
     assert_eq!(call(155, high | pid, 0, 0), pid as isize);
     assert_eq!(call(154, pid, u32::MAX as usize, 0), -22);
     let dirfd = (-100isize) as usize;
+    assert_eq!(call(88, dirfd, c"/letters".as_ptr() as usize, 0), -30);
     assert_eq!(call(34, dirfd, c"/new".as_ptr() as usize, 0o755), -30);
     assert_eq!(call(34, dirfd, c"/letters".as_ptr() as usize, 0o755), -17);
     assert_eq!(
@@ -518,6 +749,10 @@ extern "C" fn start(stack: *const usize) -> ! {
     };
     if argc == 2 {
         match string(2) {
+            b"vfs" => {
+                check_mapped_file();
+                exit(0);
+            }
             b"layout" => {
                 let data = &raw mut LAYOUT_DATA;
                 unsafe {
@@ -605,6 +840,9 @@ extern "C" fn start(stack: *const usize) -> ! {
         probe(b"user: stripped ELF", || {
             exec_check(c"/stripped", c"layout", 39)
         }),
+        probe(b"user: sparse ELF", || {
+            exec_check(c"/sparse-app", c"layout", 39)
+        }),
         probe(b"user: shared ELF page and loader placement", || {
             exec_check(c"/overlap", c"layout", 39);
             exec_check(c"/high-app", c"layout", 39)
@@ -650,7 +888,13 @@ extern "C" fn start(stack: *const usize) -> ! {
         0
     );
     let mask = u32::from_le_bytes(stat[..4].try_into().unwrap());
-    assert!(mask & 0x200 != 0 && mask & 0x100 == 0);
+    assert_eq!(mask & 0x304, 0x304); // 大小、inode 和硬链接数均由 Ext4 提供。
+    let ino = u64::from_le_bytes(stat[32..40].try_into().unwrap());
+    assert!(ino > 0);
+    assert_eq!(u32::from_le_bytes(stat[16..20].try_into().unwrap()), 1);
+    let mut legacy = [0u8; 128];
+    assert_eq!(call(80, file as usize, legacy.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(u64::from_le_bytes(legacy[8..16].try_into().unwrap()), ino);
     assert_eq!(u64::from_le_bytes(stat[40..48].try_into().unwrap()), 2);
     let mut private = 19u8;
     let child = fork();

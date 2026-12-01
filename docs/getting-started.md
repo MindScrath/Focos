@@ -36,18 +36,18 @@ make check
 | `make fmt` / `make lint` | 格式检查与 riscv64 / host Clippy（`-D warnings`） |
 | `make test` | 运行 Rust 开发机单测与 `scripts/test_*.py` |
 | `make smoke` | 在 QEMU `128M`/`1G` 下运行启动冒烟，并验收 VirtIO-MMIO 块设备读写落盘（[scripts/smoke.py](../scripts/smoke.py)） |
-| `make process-smoke` | 构建临时 Ext4 盘，实测中断、进程、管道与 ELF 装载。另两次启动验证死锁诊断和无设备树随机种子时的行为，串口见 `target/evidence/process-{deadlock,seedless}.log` |
+| `make process-smoke` | 在临时 Ext4 盘实测中断、进程、管道、ELF、目录改名和共享文件映射。卸载后用 `e2fsck -fn` 检查磁盘，并用 `debugfs` 读回映射写入的字节和用户指定的文件时间。串口见 `target/evidence/process-*.log` |
 | `make check` | 一次执行 `fmt`、`lint`、`test`、`smoke` 与 `process-smoke` |
 
 运行官方 2025 测试镜像入口见 [scripts/official_test.py](../scripts/official_test.py) 与 [官方入口核查记录](reference/official-test-entry.md)。
 
-已有固定版本的 `sdcard-rv.img` 时，可在 `make build` 后运行 `python3 scripts/process_smoke.py --image /path/to/sdcard-rv.img`。脚本核对镜像 SHA-256，以只读方式挂载。它分别让 musl/glibc 的 BusyBox 执行并核对真实 shell 管道，再显式用 `sh ./run-all.sh` 读取镜像中的 basic 脚本。后者只记录逐项输出，完整串口见 `target/evidence/basic-process-{musl,glibc}.log`。未指定启动程序时，内核优先运行 `/init`；比赛盘上运行两个原版 `basic_testcode.sh`。
+已有固定版本的 `sdcard-rv.img` 时，可在 `make build` 后运行 `python3 scripts/process_smoke.py --image /path/to/sdcard-rv.img`。脚本核对镜像 SHA-256，每次 QEMU 启动使用独立的可写快照，退出后丢弃改动。它分别让 musl/glibc 的 BusyBox 执行并核对真实 shell 管道，再显式用 `sh ./run-all.sh` 读取镜像中的 basic 脚本。完整串口见 `target/evidence/basic-process-{musl,glibc}.log`。未指定启动程序时，内核优先运行 `/init`；比赛盘上运行两个原版 `basic_testcode.sh`。
 
-要取得 basic、BusyBox、Lua 的逐项成绩，在同一命令后加 `--groups basic busybox lua --judge-dir /path/to/autotest-for-oskernel/kernel/judge`。BusyBox 和 Lua 运行原盘的 `*_testcode.sh`。脚本核对判分器 SHA-256，将六份 JSON 写入 `target/evidence/<组名>-<libc>-judge.json`，同时显示完整通过的用例数和断言数。单独的 shell 管道回归还会核对 `while read` 是否依次输出 `one`、`two`。[固定版官方判分器](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge)
+要取得 basic、BusyBox、Lua 的逐项成绩，在同一命令后加 `--groups basic busybox lua --judge-dir /path/to/autotest-for-oskernel/kernel/judge`。BusyBox 和 Lua 运行原盘的 `*_testcode.sh`。脚本核对判分器 SHA-256，将六份 JSON 写入 `target/evidence/<组名>-<libc>-judge.json`，同时显示完整通过的用例数和断言数。管道回归核对 `while read` 依次输出 `one`、`two`。Lua 另行检查原版 `file_io.lua` 的返回值，写文件后关闭并重新打开，比对读回的字节。两份串口保存在 `target/evidence/lua-io-{musl,glibc}.log`。[固定版官方判分器](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge)
 
 `pre-20250615` 比赛盘内，两份 `basic/run-all.sh` 的权限都是 `0644`。原版外层脚本执行 `./run-all.sh` 会收到 `Permission denied`，随后仍打印组结束标记。核对成绩时要看组内逐项输出。可用 `debugfs -R 'stat /musl/basic/run-all.sh' sdcard-rv.img` 查看原盘权限。
 
-进程层通过 `ProgramFiles` 读取程序和启动文件。`statx` 用结果掩码返回可用的权限、大小、所有者及时间。旧式 `fstat` 和目录枚举还需要后端提供 inode 编号与硬链接数，当前返回 `EOPNOTSUPP`。写文件、挂载以及文件映射留给 VFS、Ext4 和内存任务联调。
+用户文件描述符和 ELF 加载器共用虚拟文件系统（VFS）。普通文件支持读写、目录枚举、元数据查询、同步和共享映射。当前根卷为 Ext4，`/dev` 和 `/proc` 在启动时挂载。basic 的 `mount` 和 `umount` 需要用户态可挂载的 vfat 设备。
 
 | 遇到问题 | 先检查 |
 | --- | --- |
