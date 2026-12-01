@@ -86,12 +86,6 @@ pub(super) fn start(
         let mut buf = [0; 8];
         mem.read(mask_ptr, &mut buf)?;
         let mask = u64::from_le_bytes(buf) & !super::abi::UNMASKABLE_SIGNALS;
-        if task.pipe_signal_pending
-            && mask & super::PIPE_SIGNAL_BIT == 0
-            && task.signal_action(super::SIGPIPE as usize).handler != 1
-        {
-            return Ok(Action::Exit(super::SIGPIPE));
-        }
         saved_mask = Some(core::mem::replace(&mut task.signal_mask, mask));
     }
     drop(mem);
@@ -167,6 +161,10 @@ impl WaitSet {
                     && fds.get(e.fd as usize).is_ok_and(|f| f.is_console_input())
             })
     }
+    pub(super) fn interrupt(&mut self, task: &mut Task) {
+        task.restore_mask = self.saved_mask.take();
+    }
+
     pub(super) fn deadline(&self) -> Option<u64> {
         self.timeout.map(|(_, d)| d)
     }

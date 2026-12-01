@@ -98,7 +98,7 @@ def verify_processes(lines):
                  "timer: initial SIE=1 restored, pending delivered once", "user: preempted",
                  "user: registers, TLS and FCSR restored", "user: atomic pipe writev",
                  "user: child groups and automatic reaping",
-                 "user: mmap pid and mkdir ABI PASS", "user: clone exit signal PASS",
+                 "user: signal frame and timer PASS", "user: mmap pid and mkdir ABI PASS", "user: clone exit signal PASS",
                  "user: stripped ELF PASS", "user: sparse ELF PASS", "user: shared ELF page and loader placement PASS",
                  "user: cross-suite exec PASS", "irq: masked unhandled user interrupt 1",
                  "user: large write PASS", "user: large writev PASS",

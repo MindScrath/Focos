@@ -265,7 +265,7 @@ impl Scheduler {
                 .div_ceil(1_000_000_000);
                 let until =
                     hal::read_time().saturating_add(u64::try_from(ticks).map_err(|_| EINVAL)?);
-                return Ok(Action::Block(Wait::Until(until)));
+                return Ok(Action::Block(Wait::Until(until, b)));
             }
             nr::CLOCK_GETTIME => {
                 if matches!(a, 0 | 5) {
@@ -283,6 +283,15 @@ impl Scheduler {
                 0
             }
             nr::SCHED_YIELD => return Ok(Action::Yield),
+            nr::GETITIMER | nr::SETITIMER => {
+                return task.itimer(number, a, b, c, self.timer.frequency);
+            }
+            nr::KILL | nr::TKILL | nr::TGKILL => return self.send_signal(task, number, a, b, c),
+            nr::RT_SIGRETURN => return task.return_from_handler(),
+            nr::SIGALTSTACK => return task.sigaltstack(a, b),
+            nr::RT_SIGPENDING | nr::RT_SIGSUSPEND | nr::RT_SIGTIMEDWAIT => {
+                return task.signal_wait(number, args, self.timer.frequency);
+            }
             nr::RT_SIGACTION => {
                 signal_action(task, a, b, c, d)?;
                 0
@@ -408,7 +417,10 @@ impl Scheduler {
                 task.clear_tid = 0;
                 task.did_exec = true;
                 task.exit_signal = super::SIGCHLD;
-                task.signal_actions.retain(|_, action| {
+                let actions = task.signal_actions.borrow().clone();
+                task.signal_actions = Rc::new(RefCell::new(actions));
+                task.altstack = [0, 2, 0];
+                task.signal_actions.borrow_mut().retain(|_, action| {
                     action.flags = 0;
                     action.mask = 0;
                     action.handler == 1
@@ -702,7 +714,7 @@ impl PipeWrite {
         let space = match self.file.pipe_space().expect("pipe writer") {
             Ok(n) => n,
             Err(e) => {
-                task.pipe_signal_pending = task.signal_action(super::SIGPIPE as usize).handler != 1;
+                task.queue_thread_signal(super::signal::Info::kernel(super::SIGPIPE as usize))?;
                 return self.partial_or_error(e);
             }
         };
@@ -940,14 +952,9 @@ fn signal_action(
         let mut data = [0; 24];
         mem.read(new, &mut data)?;
         let mut action = hal::UserSignalAction::decode(data);
-        // 用户回调及信号帧归 #23。这里只接受默认或忽略处置。
-        if action.handler > 1 {
-            return Err(ENOSYS);
-        }
-        // RV64 通用 SA_* 位。没有用户回调时，回调专用标志只参与查询。
-        if action.flags & !abi::SUPPORTED_SA_FLAGS != 0 {
-            return Err(EOPNOTSUPP);
-        }
+        // 部分 libc 会把 32 位 sa_flags 符号扩展。RV64 不使用用户提供的 restorer。
+        action.flags &= u32::MAX as usize;
+        action.flags &= abi::SUPPORTED_SA_FLAGS;
         action.mask &= !abi::UNMASKABLE_SIGNALS; // SIGKILL / SIGSTOP
         Some(action)
     };
@@ -956,14 +963,15 @@ fn signal_action(
         mem.check(old, bytes.len(), true)?;
         mem.write(old, &bytes)?;
     }
+    drop(mem);
     if let Some(action) = update {
         if action == hal::UserSignalAction::default() {
-            task.signal_actions.remove(&signal);
+            task.signal_actions.borrow_mut().remove(&signal);
         } else {
-            task.signal_actions.insert(signal, action);
+            task.signal_actions.borrow_mut().insert(signal, action);
         }
-        if signal == super::SIGPIPE as usize && action.handler == 1 {
-            task.pipe_signal_pending = false;
+        if task.ignores(signal) {
+            task.discard_signal(signal);
         }
     }
     Ok(())

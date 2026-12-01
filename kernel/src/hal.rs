@@ -11,7 +11,8 @@ pub use crate::arch::riscv64::{ELF_MACHINE, MACHINE_NAME, USER_HWCAP, console_tr
 
 #[cfg(target_arch = "riscv64")]
 pub use crate::arch::riscv64::trap::{
-    Timer, UserContext, UserEvent, UserSignalAction, check_irq_delivery, enter_user, install_traps,
+    SIGNAL_FRAME_BYTES, SIGNAL_RETURN_CODE, Timer, UserContext, UserEvent, UserSignalAction,
+    check_irq_delivery, enter_user, install_traps,
 };
 
 #[cfg(target_arch = "riscv64")]

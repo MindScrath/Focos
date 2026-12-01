@@ -780,6 +780,51 @@ fn check_mapped_file() {
     write(1, b"user: VFS and shared file mappings PASS\n");
 }
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
+static CAUGHT: AtomicU32 = AtomicU32::new(0);
+static SIGNAL_ADDRESS: AtomicU32 = AtomicU32::new(0);
+extern "C" fn record_signal(sig: usize, info: *const i32, context: usize) {
+    let local = 0u32;
+    if !info.is_null() && unsafe { info.read() } == sig as i32 && context != 0 {
+        SIGNAL_ADDRESS.store((&raw const local) as usize as u32, Ordering::SeqCst);
+        CAUGHT.fetch_or(1 << sig, Ordering::SeqCst);
+    }
+}
+fn check_runtime_signals() {
+    let area = syscall(222, [0, 16384, 3, 0x22, usize::MAX, 0]) as usize;
+    let alternate = [area, 0, 16384];
+    assert_eq!(call(132, alternate.as_ptr() as usize, 0, 0), 0);
+    let act = [record_signal as *const () as usize, 4 | 0x0800_0000, 0];
+    for sig in [10, 14] {
+        assert_eq!(syscall(134, [sig, act.as_ptr() as usize, 0, 8, 0, 0]), 0);
+    }
+    let pid = call(172, 0, 0, 0) as usize;
+    let mask = 1u64 << 9;
+    assert_eq!(syscall(135, [0, (&raw const mask) as usize, 0, 8, 0, 0]), 0);
+    assert_eq!(call(129, pid, 10, 0), 0);
+    let mut pending = 0u64;
+    assert_eq!(call(136, (&raw mut pending) as usize, 8, 0), 0);
+    assert_eq!(pending & mask, mask);
+    assert_eq!(CAUGHT.load(Ordering::SeqCst), 0);
+    assert_eq!(syscall(135, [1, (&raw const mask) as usize, 0, 8, 0, 0]), 0);
+    assert_eq!(CAUGHT.load(Ordering::SeqCst), 1 << 10);
+    assert!((area..area + 16384).contains(&(SIGNAL_ADDRESS.load(Ordering::SeqCst) as usize)));
+    let timer = [0u64, 0, 0, 40_000];
+    assert_eq!(call(103, 0, timer.as_ptr() as usize, 0), 0);
+    let delay = [1u64, 0];
+    let mut left = [0u64; 2];
+    assert_eq!(
+        call(101, delay.as_ptr() as usize, left.as_mut_ptr() as usize, 0),
+        -4
+    );
+    assert!(left[0] == 0 && left[1] > 0 && left[1] < 1_000_000_000);
+    assert_eq!(CAUGHT.load(Ordering::SeqCst), (1 << 10) | (1 << 14));
+    let mut current = [1u64; 4];
+    assert_eq!(call(102, 0, current.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(current, [0; 4]);
+}
+
 fn check_review_abi() {
     for fd in [0, u32::MAX as usize, usize::MAX] {
         let page = syscall(222, [0, 4096, 3, 0x22, fd, 0]);
@@ -1014,6 +1059,7 @@ extern "C" fn start(stack: *const usize) -> ! {
     }
     assert_eq!(call(9999, 0, 0, 0), -38);
     let checks = [
+        probe(b"user: signal frame and timer", check_runtime_signals),
         probe(b"user: mmap pid and mkdir ABI", check_review_abi),
         probe(b"user: clone exit signal", check_clone_wait),
         probe(b"user: stripped ELF", || {

@@ -40,7 +40,7 @@ impl BootVolume {
             return Ok(Cow::Borrowed(path));
         };
         let alias = match path {
-            "/bin/sh" | "/bin/busybox" => format!("{dir}/busybox"),
+            "/bin/sh" | "/bin/busybox" | "/bin/true" => format!("{dir}/busybox"),
             "/lib/ld-linux-riscv64-lp64d.so.1" => "/glibc/lib/ld-linux-riscv64-lp64d.so.1".into(),
             "/lib/ld-musl-riscv64-sf.so.1" => "/musl/lib/libc.so".into(),
             s if s.starts_with("/lib/") => format!("{dir}{s}"),

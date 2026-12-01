@@ -17,6 +17,10 @@ pub struct UserContext {
 }
 
 impl UserContext {
+    pub fn stack(&self) -> usize {
+        self.regs[2]
+    }
+
     pub fn set_tls(&mut self, address: usize) {
         self.regs[4] = address;
     }
@@ -40,6 +44,73 @@ impl UserContext {
     }
     pub fn pc(&self) -> usize {
         self.pc
+    }
+}
+
+/// RV64 Linux rt_sigframe: siginfo_t, ucontext_t（含整数与 F/D 寄存器）。
+pub const SIGNAL_FRAME_BYTES: usize = 1088;
+const UCONTEXT: usize = 128;
+const MCONTEXT: usize = UCONTEXT + 176;
+pub const SIGNAL_RETURN_CODE: [u32; 2] = [0x08b0_0893, 0x0000_0073];
+
+impl UserContext {
+    pub fn signal_frame(
+        &self,
+        info: [u8; 128],
+        mask: u64,
+        alt: [usize; 3],
+    ) -> [u8; SIGNAL_FRAME_BYTES] {
+        let mut frame = [0; SIGNAL_FRAME_BYTES];
+        frame[..128].copy_from_slice(&info);
+        let mut word =
+            |at: usize, value: usize| frame[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        for (i, value) in alt.into_iter().enumerate() {
+            word(UCONTEXT + 16 + i * 8, value);
+        }
+        word(UCONTEXT + 40, mask as usize);
+        word(MCONTEXT, self.pc);
+        for i in 1..32 {
+            word(MCONTEXT + 8 * i, self.regs[i]);
+        }
+        for i in 0..32 {
+            word(MCONTEXT + 256 + 8 * i, self.fp[i] as usize);
+        }
+        word(MCONTEXT + 512, self.fcsr & 0xff);
+        frame
+    }
+
+    pub fn start_handler(&mut self, signal: usize, handler: usize, frame: usize, restorer: usize) {
+        self.pc = handler;
+        self.regs[1] = restorer;
+        self.regs[2] = frame;
+        self.regs[10] = signal;
+        self.regs[11] = frame;
+        self.regs[12] = frame + UCONTEXT;
+    }
+
+    /// 仅恢复用户可控寄存器。内核栈、地址空间和特权状态始终由 trap 入口管理。
+    pub fn restore_signal_frame(
+        &mut self,
+        frame: &[u8; SIGNAL_FRAME_BYTES],
+        user_end: usize,
+    ) -> Option<(u64, [usize; 3])> {
+        let word = |at: usize| usize::from_le_bytes(frame[at..at + 8].try_into().unwrap());
+        let pc = word(MCONTEXT);
+        if pc >= user_end || pc & 1 != 0 || word(MCONTEXT + 16) >= user_end {
+            return None;
+        }
+        self.pc = pc;
+        for i in 1..32 {
+            self.regs[i] = word(MCONTEXT + i * 8);
+        }
+        for i in 0..32 {
+            self.fp[i] = word(MCONTEXT + 256 + i * 8) as u64;
+        }
+        self.fcsr = word(MCONTEXT + 512) & 0xff;
+        Some((
+            word(UCONTEXT + 40) as u64,
+            core::array::from_fn(|i| word(UCONTEXT + 16 + i * 8)),
+        ))
     }
 }
 

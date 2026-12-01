@@ -16,7 +16,8 @@ use alloc::{string::String, vec::Vec};
 use core::ops::Range;
 use elf::abi;
 
-const STACK_TOP: usize = USER_END - PAGE_SIZE;
+pub(super) const SIGNAL_RETURN: usize = USER_END - PAGE_SIZE;
+const STACK_TOP: usize = SIGNAL_RETURN;
 const STACK_BASE: usize = STACK_TOP - 256 * 1024;
 const MMAP_END: usize = STACK_BASE - PAGE_SIZE;
 const ARG_MAX: usize = 128 * 1024;
@@ -393,6 +394,17 @@ impl Memory {
         } else {
             (image.entry, 0)
         };
+        let trampoline = VirtAddr(SIGNAL_RETURN).floor();
+        space.insert(trampoline, Flags::R | Flags::X)?;
+        let code = crate::hal::SIGNAL_RETURN_CODE.map(u32::to_le_bytes);
+        // SAFETY: 装载阶段的私有页，尚未进入用户态。
+        unsafe {
+            space.pages[space.index(trampoline).unwrap()]
+                .frame
+                .ppn
+                .as_bytes_mut()[..8]
+                .copy_from_slice(code.as_flattened());
+        }
         space.allocate(STACK_BASE..STACK_TOP, Flags::R | Flags::W)?;
         let mut cursor = STACK_TOP;
         let mut words = Vec::new();
