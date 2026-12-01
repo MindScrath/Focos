@@ -780,6 +780,41 @@ fn check_mapped_file() {
     write(1, b"user: VFS and shared file mappings PASS\n");
 }
 
+fn check_private_mappings() {
+    let fd = call(56, (-100isize) as usize, c"/letters".as_ptr() as usize, 0) as usize;
+    let addr = syscall(222, [0, 4096, 3, 2, fd, 0]) as usize;
+    let view = syscall(222, [0, 4096, 1, 1, fd, 0]) as usize;
+    let p = addr as *mut u8;
+    let q = view as *const u8;
+    unsafe {
+        let first = q.read_volatile();
+        assert_eq!(p.read_volatile(), first);
+        p.write_volatile(0x72);
+        assert_eq!(q.read_volatile(), first);
+        assert_eq!(syscall(222, [addr, 4096, 3, 0x100022, 0, 0]), -17);
+        assert_eq!(syscall(222, [addr, 4096, 3, 0x12, fd, 1]), -22);
+        assert_eq!(p.read_volatile(), 0x72);
+        let child = fork();
+        if child == 0 {
+            // read 需要内核向用户页写回，随后还会直接从用户态写同一页。
+            assert_eq!(call(63, fd, addr, 1), 1);
+            assert_eq!(p.read_volatile(), first);
+            p.write_volatile(0x36);
+            exit(0);
+        }
+        assert_eq!(wait(child), 0);
+        assert_eq!(p.read_volatile(), 0x72);
+        assert_eq!(q.read_volatile(), first);
+        assert_eq!(
+            syscall(222, [addr, 4096, 3, 0x32, usize::MAX, 0]),
+            addr as isize
+        );
+        assert_eq!(p.read_volatile(), 0);
+    }
+    assert_eq!(call(215, addr, 4096, 0), 0);
+    assert_eq!(call(215, view, 4096, 0), 0);
+}
+
 fn check_review_abi() {
     for fd in [0, u32::MAX as usize, usize::MAX] {
         let page = syscall(222, [0, 4096, 3, 0x22, fd, 0]);
@@ -1014,6 +1049,10 @@ extern "C" fn start(stack: *const usize) -> ! {
     }
     assert_eq!(call(9999, 0, 0, 0), -38);
     let checks = [
+        probe(
+            b"user: file private fixed and fork COW",
+            check_private_mappings,
+        ),
         probe(b"user: mmap pid and mkdir ABI", check_review_abi),
         probe(b"user: clone exit signal", check_clone_wait),
         probe(b"user: stripped ELF", || {

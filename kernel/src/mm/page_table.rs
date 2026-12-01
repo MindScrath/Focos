@@ -136,6 +136,7 @@ impl PageTable {
                 return Some(pte);
             }
             if !pte.is_valid() {
+                self.frames.try_reserve(1).ok()?;
                 let frame = alloc_frame()?;
                 *pte = PageTableEntry::new(frame.ppn, PTEFlags::V);
                 self.frames.push(frame);
@@ -145,6 +146,47 @@ impl PageTable {
             ppn = pte.ppn();
         }
         None
+    }
+
+    /// 在替换用户映射前预留中间页表，保留原叶项。
+    #[cfg(target_arch = "riscv64")]
+    pub fn prepare_user_leaf(&mut self, vpn: VirtPageNum) -> bool {
+        self.find_pte_create(vpn, 0).is_some()
+    }
+
+    /// 只回收用户槽位中完全空的下级页表。每个候选子表均由当前根独占。
+    #[cfg(target_arch = "riscv64")]
+    pub fn prune_user_path(&mut self, vpn: VirtPageNum) {
+        if vpn.start_addr().0 >= super::address::USER_END {
+            return;
+        }
+        let mut parent = self.root_ppn;
+        let mut path = [None; 2];
+        for (slot, idx) in path.iter_mut().zip(vpn.indexes()) {
+            // SAFETY: 只读当前根或已拥有的下级页表，单 hart 在内核态。
+            let entry = unsafe { parent.as_pte_array_mut()[idx] };
+            if !entry.is_valid() || entry.is_leaf() {
+                break;
+            }
+            let child = entry.ppn();
+            *slot = Some((parent, idx, child));
+            parent = child;
+        }
+        for (parent, idx, child) in path.into_iter().flatten().rev() {
+            // SAFETY: 没有子项之后先断开父引用，再归还子表。
+            unsafe {
+                if child.as_pte_array_mut().iter().any(|p| p.is_valid()) {
+                    break;
+                }
+                parent.as_pte_array_mut()[idx] = PageTableEntry::empty();
+            }
+            let pos = self
+                .frames
+                .iter()
+                .position(|f| f.ppn == child)
+                .expect("owned user page table");
+            self.frames.swap_remove(pos);
+        }
     }
 
     /// 映射单个 4 KiB 页。

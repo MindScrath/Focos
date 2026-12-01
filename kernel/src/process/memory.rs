@@ -7,13 +7,14 @@ use super::{
 };
 use crate::fs::{FsError, NodeKind, OpenFileDescription, OpenFlags};
 use crate::hal::UserContext;
+use crate::mm::address::PhysPageNum;
 use crate::mm::address::USER_END;
 use crate::mm::{
     self, FrameTracker, PAGE_SIZE, PTEFlags as Flags, PageTable, VirtAddr, VirtPageNum,
 };
 use alloc::{rc::Rc, sync::Arc};
 use alloc::{string::String, vec::Vec};
-use core::ops::Range;
+use core::{cell::RefCell, ops::Range};
 use elf::abi;
 
 const STACK_TOP: usize = USER_END - PAGE_SIZE;
@@ -50,31 +51,89 @@ fn elf_page_flags(elf: &Headers, page: u64, flags: Flags) -> Result<Flags> {
     Ok(page_flags)
 }
 
+#[derive(Clone)]
 enum PageFrame {
-    Private(FrameTracker),
-    Shared { page: Rc<FilePage>, may_write: bool },
-}
-impl core::ops::Deref for PageFrame {
-    type Target = FrameTracker;
-    fn deref(&self) -> &FrameTracker {
-        match self {
-            Self::Private(f) => f,
-            Self::Shared { page, .. } => &page.frame,
-        }
-    }
+    Private(RefCell<Rc<FrameTracker>>),
+    SharedAnon(Rc<FrameTracker>),
+    Shared {
+        page: Rc<FilePage>,
+        may_write: bool,
+    },
+    FilePrivate {
+        page: Rc<FilePage>,
+        copy: RefCell<Option<Rc<FrameTracker>>>,
+    },
 }
 impl PageFrame {
+    fn zeroed() -> Result<Self> {
+        Ok(Self::Private(RefCell::new(Rc::new(
+            mm::alloc_frame().ok_or(ENOMEM)?,
+        ))))
+    }
+    fn ppn(&self) -> PhysPageNum {
+        match self {
+            Self::Private(f) => f.borrow().ppn,
+            Self::SharedAnon(f) => f.ppn,
+            Self::Shared { page, .. } => page.frame.ppn,
+            Self::FilePrivate { page, copy } => {
+                copy.borrow().as_ref().map_or(page.frame.ppn, |f| f.ppn)
+            }
+        }
+    }
     fn present(&self) -> bool {
         match self {
-            Self::Private(_) => true,
-            Self::Shared { page, .. } => page.present(),
+            Self::Private(_) | Self::SharedAnon(_) => true,
+            Self::Shared { page, .. } | Self::FilePrivate { page, .. } => page.present(),
         }
+    }
+    fn needs_copy(&self) -> bool {
+        match self {
+            Self::Private(f) => Rc::strong_count(&f.borrow()) > 1,
+            Self::Shared { .. } | Self::SharedAnon(_) => false,
+            Self::FilePrivate { copy, .. } => copy
+                .borrow()
+                .as_ref()
+                .is_none_or(|f| Rc::strong_count(f) > 1),
+        }
+    }
+    fn pte_flags(&self, flags: Flags) -> Flags {
+        if flags.contains(Flags::W) && self.needs_copy() {
+            flags - Flags::W
+        } else {
+            flags
+        }
+    }
+    fn make_private(&self) -> Result<()> {
+        if !self.needs_copy() {
+            return Ok(());
+        }
+        let dst = Rc::new(mm::alloc_frame().ok_or(ENOMEM)?);
+        // SAFETY: 单 hart 已退出用户态。新帧尚未发布，与源帧互不重叠。
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.ppn().start_addr().0 as *const u8,
+                dst.ppn.start_addr().0 as *mut u8,
+                PAGE_SIZE,
+            );
+        }
+        match self {
+            Self::Private(f) => {
+                f.replace(dst);
+            }
+            Self::FilePrivate { page, copy } => {
+                page.track_copy(&dst)?;
+                copy.replace(Some(dst));
+            }
+            Self::Shared { .. } | Self::SharedAnon(_) => unreachable!(),
+        }
+        Ok(())
     }
 }
 struct Page {
     vpn: VirtPageNum,
     frame: PageFrame,
     flags: Flags,
+    text_reloc: bool,
 }
 
 struct LoadedElf {
@@ -88,7 +147,7 @@ struct LoadedElf {
 }
 
 pub struct Memory {
-    table: PageTable,
+    table: RefCell<PageTable>,
     pages: Vec<Page>,
     file_revision: u64,
     heap_base: usize,
@@ -100,7 +159,7 @@ pub struct Memory {
 impl Memory {
     fn empty() -> Result<Self> {
         Ok(Self {
-            table: PageTable::new_user(mm::kernel_root_ppn()).ok_or(ENOMEM)?,
+            table: RefCell::new(PageTable::new_user(mm::kernel_root_ppn()).ok_or(ENOMEM)?),
             pages: Vec::new(),
             file_revision: 0,
             heap_base: 0,
@@ -110,7 +169,7 @@ impl Memory {
     }
 
     pub fn token(&self) -> usize {
-        self.table.token()
+        self.table.borrow().token()
     }
 
     pub fn resident_kib(&self) -> u64 {
@@ -122,7 +181,10 @@ impl Memory {
     }
 
     fn insert(&mut self, vpn: VirtPageNum, flags: Flags) -> Result<()> {
-        let frame = PageFrame::Private(mm::alloc_frame().ok_or(ENOMEM)?);
+        if !(USER_MIN..USER_END).contains(&vpn.start_addr().0) {
+            return Err(EINVAL);
+        }
+        let frame = PageFrame::zeroed()?;
         self.insert_frame(vpn, flags, frame)
     }
 
@@ -134,13 +196,25 @@ impl Memory {
         let at = self.index(vpn).err().ok_or(EINVAL)?;
         self.pages.try_reserve(1).map_err(|_| ENOMEM)?;
         let pte_flags = if flags.is_empty() { Flags::R } else { flags };
-        if !self.table.map(vpn, frame.ppn, pte_flags | Flags::U) {
+        if !self
+            .table
+            .get_mut()
+            .map(vpn, frame.ppn(), frame.pte_flags(pte_flags) | Flags::U)
+        {
             return Err(ENOMEM);
         }
         if flags.is_empty() || !frame.present() {
-            assert!(self.table.unmap(vpn));
+            assert!(self.table.get_mut().unmap(vpn));
         }
-        self.pages.insert(at, Page { vpn, frame, flags });
+        self.pages.insert(
+            at,
+            Page {
+                vpn,
+                frame,
+                flags,
+                text_reloc: false,
+            },
+        );
         Ok(())
     }
 
@@ -152,35 +226,21 @@ impl Memory {
         new.pages
             .try_reserve_exact(self.pages.len())
             .map_err(|_| ENOMEM)?;
-        for page in &self.pages {
-            if let PageFrame::Shared {
-                page: backing,
-                may_write,
-            } = &page.frame
-            {
-                new.insert_frame(
-                    page.vpn,
-                    page.flags,
-                    PageFrame::Shared {
-                        page: backing.clone(),
-                        may_write: *may_write,
-                    },
-                )?;
-                continue;
-            }
-            new.insert(page.vpn, page.flags)?;
-            let dest = new.pages.last().ok_or(ENOMEM)?;
-            // SAFETY: 两个 RAII 句柄分别拥有父/子物理页，内核恒等映射有效。
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    page.frame.ppn.start_addr().0 as *const u8,
-                    dest.frame.ppn.start_addr().0 as *mut u8,
-                    PAGE_SIZE,
-                );
+        new.file_revision = self.file_revision;
+        for p in &self.pages {
+            new.insert_frame(p.vpn, p.flags, p.frame.clone())?;
+            new.pages
+                .last_mut()
+                .expect("fork inserts in VPN order")
+                .text_reloc = p.text_reloc;
+            if p.flags.contains(Flags::W) && p.frame.present() && p.frame.needs_copy() {
+                assert!(self.table.borrow_mut().map(
+                    p.vpn,
+                    p.frame.ppn(),
+                    p.frame.pte_flags(p.flags) | Flags::U
+                ));
             }
         }
-        // fork 的代码页也使用新物理帧；同一 hart 可能已执行过该帧的旧内容。
-        crate::hal::sync_instruction_cache();
         Ok(new)
     }
 
@@ -240,6 +300,7 @@ impl Memory {
             _ => return Err(ENOEXEC),
         };
         let entry = base.checked_add(elf.ehdr.e_entry as usize).ok_or(ENOEXEC)?;
+        let text_relocations = elf.text_relocations(file)?;
         let headers = elf.segments();
         let space = self;
         let mut image_end = 0;
@@ -330,19 +391,25 @@ impl Memory {
                 if let Ok(i) = space.index(vpn) {
                     let p = &mut space.pages[i];
                     p.flags = flags;
-                    if !space.table.map(vpn, p.frame.ppn, p.flags | Flags::U) {
+                    if !space
+                        .table
+                        .get_mut()
+                        .map(vpn, p.frame.ppn(), p.flags | Flags::U)
+                    {
                         return Err(ENOEXEC);
                     }
                 } else {
                     space.insert(vpn, flags)?;
                 }
-                let page = &space.pages[space.index(vpn).map_err(|_| ENOEXEC)?];
+                let at = space.index(vpn).map_err(|_| ENOEXEC)?;
+                let page = &mut space.pages[at];
+                page.text_reloc |= text_relocations && segment.p_flags & abi::PF_X != 0;
                 let addr = n * PAGE_SIZE;
                 let lo = begin.max(addr);
                 let hi = end.min(addr + PAGE_SIZE);
                 let data_end = (begin + file_size).clamp(lo, hi);
                 // SAFETY: 当前正在构造未发布的独占页，填充文件数据及段尾 BSS。
-                let dest = unsafe { page.frame.ppn.as_bytes_mut() };
+                let dest = unsafe { page.frame.ppn().as_bytes_mut() };
                 if lo < data_end {
                     file.read_exact_at(
                         segment.p_offset + (lo - begin) as u64,
@@ -487,18 +554,61 @@ impl Memory {
         let i = self.index(vpn).expect("staged ELF page missing");
         let page = &mut self.pages[i];
         page.flags = Flags::R | Flags::X;
-        assert!(self.table.map(vpn, page.frame.ppn, page.flags | Flags::U));
+        assert!(
+            self.table
+                .get_mut()
+                .map(vpn, page.frame.ppn(), page.flags | Flags::U)
+        );
         // 解释器刚写过数据/重定位，重新取指前保证本 hart I/D 可见。
         crate::hal::sync_instruction_cache();
         true
     }
 
     pub fn read(&self, addr: usize, dst: &mut [u8]) -> Result<()> {
-        self.table.copy_from_user(addr, dst).map_err(|_| EFAULT)
+        self.table
+            .borrow()
+            .copy_from_user(addr, dst)
+            .map_err(|_| EFAULT)
     }
 
     pub fn write(&self, addr: usize, src: &[u8]) -> Result<()> {
-        self.table.copy_to_user(addr, src).map_err(|_| EFAULT)
+        self.check(addr, src.len(), true)?;
+        if !src.is_empty() {
+            for n in addr / PAGE_SIZE..(addr + src.len()).div_ceil(PAGE_SIZE) {
+                self.resolve_write(VirtPageNum(n))?;
+            }
+        }
+        self.table
+            .borrow()
+            .copy_to_user(addr, src)
+            .map_err(|_| EFAULT)
+    }
+
+    fn resolve_write(&self, vpn: VirtPageNum) -> Result<bool> {
+        let Some((_, flags)) = self.table.borrow().translate_va(vpn.start_addr()) else {
+            return Ok(false);
+        };
+        if flags.contains(Flags::W) {
+            return Ok(false);
+        }
+        let p = &self.pages[self.index(vpn).map_err(|_| EFAULT)?];
+        if !p.flags.contains(Flags::W) || !p.frame.present() {
+            return Ok(false);
+        }
+        p.frame.make_private()?;
+        assert!(
+            self.table
+                .borrow_mut()
+                .map(vpn, p.frame.ppn(), p.flags | Flags::U)
+        );
+        Ok(true)
+    }
+
+    pub fn write_fault(&self, address: usize) -> bool {
+        address < USER_END
+            && self
+                .resolve_write(VirtAddr(address).floor())
+                .unwrap_or(false)
     }
 
     pub fn string(&self, addr: usize, limit: usize) -> Result<String> {
@@ -558,10 +668,27 @@ impl Memory {
         for n in first..end {
             if let Err(e) = self.insert(VirtPageNum(n), flags) {
                 self.release(first * PAGE_SIZE..n * PAGE_SIZE);
+                self.prune_range(first * PAGE_SIZE..(n + 1) * PAGE_SIZE);
                 return Err(e);
             }
         }
         Ok(())
+    }
+
+    fn prune_range(&mut self, range: Range<usize>) {
+        // 每个叶表覆盖 512 页。无效 PTE 也可能是保留给 PROT_NONE / EOF 的逻辑映射。
+        if range.is_empty() {
+            return;
+        }
+        for block in
+            (range.start / PAGE_SIZE / 512)..=(range.end.saturating_sub(1) / PAGE_SIZE / 512)
+        {
+            let first = block * 512;
+            let at = self.pages.partition_point(|p| p.vpn.0 < first);
+            if self.pages.get(at).is_none_or(|p| p.vpn.0 >= first + 512) {
+                self.table.get_mut().prune_user_path(VirtPageNum(first));
+            }
+        }
     }
 
     fn release(&mut self, range: Range<usize>) {
@@ -574,8 +701,13 @@ impl Memory {
             .pages
             .partition_point(|p| p.vpn.0 < range.end.div_ceil(PAGE_SIZE));
         for p in self.pages.drain(lo..hi) {
-            if self.table.translate_va(p.vpn.start_addr()).is_some() {
-                assert!(self.table.unmap(p.vpn));
+            if self
+                .table
+                .get_mut()
+                .translate_va(p.vpn.start_addr())
+                .is_some()
+            {
+                assert!(self.table.get_mut().unmap(p.vpn));
             }
         }
     }
@@ -586,6 +718,7 @@ impl Memory {
             let new = requested.next_multiple_of(PAGE_SIZE);
             if new < old {
                 self.release(new..old);
+                self.prune_range(new..old);
             }
             if new <= old || self.allocate(old..new, Flags::R | Flags::W).is_ok() {
                 self.brk = requested;
@@ -594,7 +727,13 @@ impl Memory {
         self.brk
     }
 
-    fn mapping_range(&self, hint: usize, len: usize, prot: usize) -> Result<(Range<usize>, Flags)> {
+    fn mapping_range(
+        &self,
+        hint: usize,
+        len: usize,
+        prot: usize,
+        options: usize,
+    ) -> Result<(Range<usize>, Flags)> {
         if prot & 6 == 6 {
             return Err(EACCES);
         }
@@ -609,12 +748,24 @@ impl Memory {
                 .iter()
                 .any(|p| (lo..hi).contains(&p.vpn.start_addr().0))
         };
+        let fixed = options & (super::abi::MAP_FIXED | super::abi::MAP_FIXED_NOREPLACE) != 0;
+        if fixed
+            && (!hint.is_multiple_of(PAGE_SIZE)
+                || hint < USER_MIN
+                || hint.checked_add(len).is_none_or(|end| end > STACK_TOP))
+        {
+            return Err(EINVAL);
+        }
+        if options & super::abi::MAP_FIXED_NOREPLACE != 0 && !free(hint, hint + len) {
+            return Err(EEXIST);
+        }
         let hint = hint & !(PAGE_SIZE - 1);
         let mut top = MMAP_END;
-        let addr = if hint >= floor
-            && hint
-                .checked_add(len)
-                .is_some_and(|end| end <= top && free(hint, end))
+        let addr = if fixed
+            || hint >= floor
+                && hint
+                    .checked_add(len)
+                    .is_some_and(|end| end <= top && free(hint, end))
         {
             hint
         } else {
@@ -645,58 +796,100 @@ impl Memory {
         Ok((addr..addr + len, flags))
     }
 
-    pub fn anonymous(&mut self, hint: usize, len: usize, prot: usize) -> Result<usize> {
-        let (range, flags) = self.mapping_range(hint, len, prot)?;
-        let addr = range.start;
-        self.allocate(range, flags)?;
-        if flags.contains(Flags::X) {
-            crate::hal::sync_instruction_cache();
-        }
-        Ok(addr)
-    }
-
-    pub fn map_file(
+    pub fn mmap(
         &mut self,
         maps: &FileMappings,
-        file: &Arc<OpenFileDescription>,
-        hint: usize,
-        len: usize,
-        prot: usize,
-        offset: u64,
+        file: Option<&Arc<OpenFileDescription>>,
+        args: [usize; 6],
     ) -> Result<usize> {
-        let (range, flags) = self.mapping_range(hint, len, prot)?;
-        if !offset.is_multiple_of(PAGE_SIZE as u64)
-            || offset
-                .checked_add(range.len() as u64)
-                .is_none_or(|end| end > i64::MAX as u64)
+        use super::abi::*;
+        let [hint, len, prot, options, _, offset] = args;
+        let shared = options & MAP_TYPE == MAP_SHARED;
+        if (!shared && options & MAP_TYPE != MAP_PRIVATE)
+            || options
+                & !(MAP_TYPE
+                    | MAP_FIXED
+                    | MAP_FIXED_NOREPLACE
+                    | MAP_DENYWRITE
+                    | MAP_ANONYMOUS
+                    | MAP_STACK
+                    | MAP_NORESERVE)
+                != 0
         {
-            return Err(EINVAL);
+            return Err(EOPNOTSUPP);
         }
-        if file.kind() != NodeKind::RegularFile {
-            return Err(ENODEV);
-        }
-        let may_write = file.flags().contains(OpenFlags::RDWR);
-        if file.flags().contains(OpenFlags::WRONLY) || prot & 2 != 0 && !may_write {
-            return Err(EACCES);
-        }
-        let size = file.stat().map_err(FsError::to_errno)?.size;
+        let (range, flags) = self.mapping_range(hint, len, prot, options)?;
+        let (size, may_write) = if let Some(f) = file {
+            if !offset.is_multiple_of(PAGE_SIZE)
+                || offset
+                    .checked_add(range.len())
+                    .is_none_or(|n| n > i64::MAX as usize)
+            {
+                return Err(EINVAL);
+            }
+            if f.kind() != NodeKind::RegularFile {
+                return Err(ENODEV);
+            }
+            let may_write = f.flags().contains(OpenFlags::RDWR);
+            if f.flags().contains(OpenFlags::WRONLY) || (shared && prot & 2 != 0 && !may_write) {
+                return Err(EACCES);
+            }
+            (f.stat().map_err(FsError::to_errno)?.size, may_write)
+        } else {
+            (0, false)
+        };
         let start = range.start;
-        for addr in range.step_by(PAGE_SIZE) {
-            let result = maps
-                .acquire(file, offset + (addr - start) as u64, size)
-                .and_then(|page| {
-                    self.insert_frame(
-                        VirtAddr(addr).floor(),
-                        flags,
-                        PageFrame::Shared { page, may_write },
-                    )
-                });
-            if let Err(e) = result {
-                self.release(start..addr);
-                maps.reap()?;
-                return Err(e);
+        let count = range.len() / PAGE_SIZE;
+        if count > mm::available_frames() && file.is_none() {
+            return Err(ENOMEM);
+        }
+        let mut staged = Vec::new();
+        staged.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+        self.pages.try_reserve(count).map_err(|_| ENOMEM)?;
+        for addr in range.clone().step_by(PAGE_SIZE) {
+            let vpn = VirtAddr(addr).floor();
+            let frame = if let Some(f) = file {
+                let page = maps.acquire(f, (offset + (addr - start)) as u64, size)?;
+                if shared {
+                    PageFrame::Shared { page, may_write }
+                } else {
+                    PageFrame::FilePrivate {
+                        page,
+                        copy: RefCell::default(),
+                    }
+                }
+            } else if shared {
+                PageFrame::SharedAnon(Rc::new(mm::alloc_frame().ok_or(ENOMEM)?))
+            } else {
+                PageFrame::zeroed()?
+            };
+            staged.push(Page {
+                vpn,
+                flags,
+                frame,
+                text_reloc: false,
+            });
+        }
+        // 页帧、Vec 容量和中间页表已经就绪。即使前面的分配或写回失败，旧映射仍在。
+        self.sync_range(start, range.len(), true)?;
+        for page in &staged {
+            if !self.table.get_mut().prepare_user_leaf(page.vpn) {
+                self.prune_range(start..page.vpn.start_addr().0 + PAGE_SIZE);
+                return Err(ENOMEM);
             }
         }
+        self.release(range);
+        let at = self.pages.partition_point(|p| p.vpn.start_addr().0 < start);
+        for p in &staged {
+            if !flags.is_empty() && p.frame.present() {
+                assert!(self.table.get_mut().map(
+                    p.vpn,
+                    p.frame.ppn(),
+                    p.frame.pte_flags(flags) | Flags::U
+                ));
+            }
+        }
+        self.pages.splice(at..at, staged);
         if flags.contains(Flags::X) {
             crate::hal::sync_instruction_cache();
         }
@@ -709,14 +902,22 @@ impl Memory {
             return;
         }
         for p in &self.pages {
-            if let PageFrame::Shared { page, .. } = &p.frame {
+            if let PageFrame::Shared { page, .. } | PageFrame::FilePrivate { page, .. } = &p.frame {
                 let want = page.present() && !p.flags.is_empty();
-                let mapped = self.table.translate_va(p.vpn.start_addr()).is_some();
+                let mapped = self
+                    .table
+                    .get_mut()
+                    .translate_va(p.vpn.start_addr())
+                    .is_some();
                 if want && !mapped {
-                    assert!(self.table.map(p.vpn, p.frame.ppn, p.flags | Flags::U));
+                    assert!(self.table.get_mut().map(
+                        p.vpn,
+                        p.frame.ppn(),
+                        p.frame.pte_flags(p.flags) | Flags::U
+                    ));
                 }
                 if !want && mapped {
-                    assert!(self.table.unmap(p.vpn));
+                    assert!(self.table.get_mut().unmap(p.vpn));
                 }
             }
         }
@@ -761,13 +962,12 @@ impl Memory {
         }
         self.sync_range(addr, len, true)?;
         self.release(addr..end);
+        self.prune_range(addr..end);
         Ok(())
     }
 
     pub fn protect(&mut self, addr: usize, len: usize, prot: usize) -> Result<()> {
-        if prot & 6 == 6 {
-            return Err(EACCES);
-        }
+        let text_reloc = prot & 6 == 6;
         if !addr.is_multiple_of(PAGE_SIZE) || prot & !7 != 0 {
             return Err(EINVAL);
         }
@@ -778,6 +978,9 @@ impl Memory {
         let range = addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
         for n in range.clone() {
             let i = self.index(VirtPageNum(n)).map_err(|_| ENOMEM)?;
+            if text_reloc && !self.pages[i].text_reloc {
+                return Err(EACCES);
+            }
             if prot & 2 != 0
                 && matches!(
                     self.pages[i].frame,
@@ -790,6 +993,11 @@ impl Memory {
                 return Err(EACCES);
             }
         }
+        if text_reloc {
+            self.relocation_pages
+                .try_reserve(range.len())
+                .map_err(|_| ENOMEM)?;
+        }
         self.relocation_pages.retain(|vpn| !range.contains(&vpn.0));
         let mut flags = Flags::empty();
         if prot & 3 != 0 {
@@ -798,18 +1006,30 @@ impl Memory {
         if prot & 2 != 0 {
             flags |= Flags::W;
         }
-        if prot & 4 != 0 {
+        if prot & 4 != 0 && !text_reloc {
             flags |= Flags::X;
         }
         for n in range {
+            if text_reloc {
+                self.relocation_pages.push(VirtPageNum(n));
+            }
             let i = self.index(VirtPageNum(n)).map_err(|_| ENOMEM)?;
             let page = &mut self.pages[i];
             if flags.is_empty() || !page.frame.present() {
-                if self.table.translate_va(page.vpn.start_addr()).is_some() {
-                    assert!(self.table.unmap(page.vpn));
+                if self
+                    .table
+                    .get_mut()
+                    .translate_va(page.vpn.start_addr())
+                    .is_some()
+                {
+                    assert!(self.table.get_mut().unmap(page.vpn));
                 }
             } else {
-                assert!(self.table.map(page.vpn, page.frame.ppn, flags | Flags::U));
+                assert!(self.table.get_mut().map(
+                    page.vpn,
+                    page.frame.ppn(),
+                    page.frame.pte_flags(flags) | Flags::U
+                ));
             }
             page.flags = flags;
         }
@@ -818,4 +1038,64 @@ impl Memory {
         }
         Ok(())
     }
+}
+
+/// 在 QEMU 的实际页帧分配器和 Sv39 页表上核对私有槽位、写时复制及回收。
+pub(super) fn check_user_memory() -> Result<()> {
+    let before = mm::available_frames();
+    {
+        let mut parent = Memory::empty()?;
+        let flags = Flags::R | Flags::W;
+        let empty = mm::available_frames();
+        assert_eq!(parent.insert(VirtPageNum(1), flags), Err(EINVAL));
+        assert_eq!(empty, mm::available_frames());
+        let start = USER_MIN;
+        let end = start + 32 * PAGE_SIZE;
+        parent.allocate(start..end, flags)?;
+        let leaf = |m: &Memory, addr| {
+            m.table
+                .borrow()
+                .translate_va(VirtAddr(addr))
+                .expect("mapped page")
+        };
+        assert!(leaf(&parent, start).1.contains(Flags::U | Flags::W));
+        assert!(
+            !leaf(&parent, mm::kernel_root_ppn().start_addr().0)
+                .1
+                .contains(Flags::U)
+        );
+        let source = leaf(&parent, start).0;
+        let before_fork = mm::available_frames();
+        let mut child = parent.fork()?;
+        // 一个根、一个中间表、一个叶表。32 个数据页此时都没有拷贝。
+        assert_eq!(before_fork - mm::available_frames(), 3);
+        for m in [&parent, &child] {
+            let (pa, f) = leaf(m, start);
+            assert_eq!(pa, source);
+            assert!(f.contains(Flags::U) && !f.contains(Flags::W));
+        }
+        let before_write = mm::available_frames();
+        child.write(start, &[42])?;
+        assert_eq!(before_write - mm::available_frames(), 1);
+        assert_ne!(leaf(&child, start).0, source);
+        assert_eq!(
+            leaf(&child, start + PAGE_SIZE).0,
+            leaf(&parent, start + PAGE_SIZE).0
+        );
+        let mut byte = [1];
+        parent.read(start, &mut byte)?;
+        assert_eq!(byte, [0]);
+        child.munmap(start, end - start)?;
+        drop(child);
+        assert_eq!(mm::available_frames(), before_fork);
+        parent.write(start, &[17])?;
+        assert_eq!(leaf(&parent, start).0, source);
+        parent.munmap(start, end - start)?;
+        assert_eq!(mm::available_frames(), empty);
+    }
+    assert_eq!(mm::available_frames(), before);
+    crate::hal::console_write(
+        "mm: user/kernel U bits, 32 shared COW pages, one private copy and reclamation PASS\n",
+    );
+    Ok(())
 }

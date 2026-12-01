@@ -94,7 +94,8 @@ def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None,
 
 
 def verify_processes(lines):
-    for line in ("timer: initial SIE=0 restored, pending delivered once",
+    for line in ("mm: user/kernel U bits, 32 shared COW pages, one private copy and reclamation PASS",
+                 "user: file private fixed and fork COW PASS", "timer: initial SIE=0 restored, pending delivered once",
                  "timer: initial SIE=1 restored, pending delivered once", "user: preempted",
                  "user: registers, TLS and FCSR restored", "user: atomic pipe writev",
                  "user: child groups and automatic reaping",
@@ -215,7 +216,7 @@ def local_fixture():
             stream.truncate(16 * 1024 * 1024)
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(root), str(disk)],
                        env={**os.environ, "LC_ALL": "C"}, check=True)
-        run_qemu(disk, "focos.check-irq", "128M", "process-qemu-rv.log",
+        run_qemu(disk, "focos.check-irq focos.check-mm", "128M", "process-qemu-rv.log",
                  verify_processes, "PASS: CORE-001 user processes")
         run_qemu(disk, "init=/init -- console", "128M", "process-console.log",
                  partial(verify_marker, marker="user: shared console input PASS"),

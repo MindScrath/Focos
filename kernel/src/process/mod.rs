@@ -30,6 +30,10 @@ use fd::Fds;
 pub use files::BootVolume;
 use memory::Memory;
 
+pub fn check_user_memory() {
+    memory::check_user_memory().expect("user memory self-check");
+}
+
 #[derive(Clone, Copy, Default)]
 struct Usage {
     user: u64,
@@ -550,7 +554,12 @@ impl Scheduler {
                         cause,
                         address,
                         instruction_page_fault,
+                        store_page_fault,
                     } => {
+                        if store_page_fault && task.memory.borrow().write_fault(address) {
+                            task.usage.minor_faults += 1;
+                            continue;
+                        }
                         let signal = if task.memory.borrow().past_file_end(address) {
                             7
                         } else {
