@@ -122,8 +122,7 @@ impl PageFrame {
             Self::Private(f) => {
                 f.replace(dst);
             }
-            Self::FilePrivate { page, copy } => {
-                page.track_copy(&dst)?;
+            Self::FilePrivate { copy, .. } => {
                 copy.replace(Some(dst));
             }
             Self::Shared { .. } | Self::SharedAnon(_) => unreachable!(),

@@ -819,6 +819,21 @@ fn check_mapped_file() {
     assert_eq!(read(fd, &mut kept), 4);
     assert_eq!(&kept, b"kept");
     assert_eq!(call(57, fd, 0, 0), 0);
+    // 已写时复制的 MAP_PRIVATE 私有副本与文件脱钩，文件扩展或页内截断都不应清零其字节。
+    let pfd = open(dir, c"privcopy", 0x42) as usize;
+    assert_eq!(write(pfd, b"init"), 4);
+    let pmap = syscall(222, [0, 4096, 3, 2, pfd, 0]) as usize;
+    let pbyte = unsafe { (pmap as *mut u8).add(16) };
+    unsafe {
+        pbyte.write_volatile(0x5a);
+    }
+    assert_eq!(write(pfd, &[b'X'; 32]), 32);
+    assert_eq!(unsafe { pbyte.read_volatile() }, 0x5a);
+    assert_eq!(call(46, pfd, 8, 0), 0);
+    assert_eq!(unsafe { pbyte.read_volatile() }, 0x5a);
+    assert_eq!(call(215, pmap, 4096, 0), 0);
+    assert_eq!(call(57, pfd, 0, 0), 0);
+    assert_eq!(call(35, dir, c"privcopy".as_ptr() as usize, 0), 0);
     assert_eq!(call(57, dir, 0, 0), 0);
     check_vfat_mount();
     write(1, b"user: VFS and shared file mappings PASS\n");
