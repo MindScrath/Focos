@@ -371,11 +371,11 @@ impl Scheduler {
             }
             nr::GETPGID => {
                 let a = usize::try_from(a as i32).map_err(|_| ESRCH)?;
-                if a == 0 || a == task.tgid {
+                if a == 0 || a == task.pid || a == task.tgid {
                     task.group
                 } else {
                     self.live()
-                        .find(|t| t.pid == a)
+                        .find(|t| t.pid == a || t.tgid == a)
                         .map(|t| t.group)
                         .or_else(|| self.zombies.iter().find(|z| z.pid == a).map(|z| z.group))
                         .ok_or(ESRCH)?
@@ -412,7 +412,7 @@ impl Scheduler {
                 if resource as u32 != 3 {
                     return Err(EOPNOTSUPP);
                 }
-                let target = if pid == 0 || pid == task.pid as i32 {
+                let target = if pid == 0 || pid == task.pid as i32 || pid == task.tgid as i32 {
                     &*task
                 } else {
                     self.live()
@@ -484,6 +484,9 @@ impl Scheduler {
             }
             nr::GET_ROBUST_LIST => {
                 let tid = a as i32;
+                if tid < 0 {
+                    return Err(EINVAL);
+                }
                 let head = if tid == 0 || tid == task.pid as i32 {
                     task.robust_list
                 } else {
@@ -525,6 +528,7 @@ impl Scheduler {
                 task.files = program.files;
                 task.clear_tid = 0;
                 task.did_exec = true;
+                // Linux execve(2) 在替换映像并合并线程组时统一将进程退出信号重置为 SIGCHLD。
                 task.exit_signal = super::SIGCHLD;
                 let actions = task.signal_actions.borrow().clone();
                 task.signal_actions = Rc::new(RefCell::new(actions));
@@ -630,20 +634,19 @@ impl Scheduler {
             || group == task.group
             || self.live().any(|t| t.group == group)
             || self.zombies.iter().any(|z| z.group == group);
-        let target = if pid == task.tgid {
-            &mut task.group
-        } else {
-            let (parent, did_exec, group) = self
-                .ready
-                .iter_mut()
-                .chain(self.blocked.iter_mut().map(|(t, _)| t))
-                .find(|t| t.pid == pid)
-                .map(|t| (t.parent, t.did_exec, &mut t.group))
+        if pid != task.tgid {
+            if task.pid == pid || self.live().any(|t| t.pid == pid && t.tgid != pid) {
+                return Err(EINVAL);
+            }
+            let (parent, did_exec) = self
+                .live()
+                .find(|t| t.tgid == pid)
+                .map(|t| (t.parent, t.did_exec))
                 .or_else(|| {
                     self.zombies
-                        .iter_mut()
+                        .iter()
                         .find(|z| z.pid == pid)
-                        .map(|z| (z.parent, z.did_exec, &mut z.group))
+                        .map(|z| (z.parent, z.did_exec))
                 })
                 .ok_or(ESRCH)?;
             if parent != task.tgid {
@@ -652,12 +655,13 @@ impl Scheduler {
             if did_exec {
                 return Err(EACCES);
             }
-            group
-        };
+        }
         if pid == 1 || !exists {
             return Err(EPERM);
         }
-        *target = group;
+        if task.tgid == pid {
+            task.group = group;
+        }
         for t in self
             .ready
             .iter_mut()
@@ -665,6 +669,11 @@ impl Scheduler {
         {
             if t.tgid == pid {
                 t.group = group;
+            }
+        }
+        for z in &mut self.zombies {
+            if z.pid == pid {
+                z.group = group;
             }
         }
         Ok(())

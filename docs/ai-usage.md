@@ -63,7 +63,7 @@
 | 12/1 私有映射与写时复制 | Codex 辅助实现定址映射、独占写入、ELF 文本重定位和页表回收。见 [MM-004](../specs/MM-004.md) | QEMU 实测页表权限、物理帧变化、父子隔离及冻结盘 glibc 动态程序。 |
 | 12/1 用户 VFS 接入评审修复 | Codex 按 [PR #77](https://github.com/MindScrath/Focos/pull/77) 的评审统一控制台就绪与唤醒，修正创建目录与链接的尾斜杠、目录回溯、文件操作错误码和读链接路径别名，补充 QEMU 回归 | 单核 QEMU 通过交互串口和可写 Ext4 用户态回归。完整检查、固定比赛盘的逐组复测及串口证据见 PR。VisionFive2 未运行。 |
 | 12/1 进程信号与定时器 | Codex 辅助实现 RISC-V 用户信号帧、进程信号、实时定时器和阻塞唤醒，补充用户态回归。见 [CORE-001](../specs/CORE-001.md) | 单核 QEMU 运行信号、备用栈、休眠中断和原版 musl 进程基准。 |
-| 12/1 线程与比赛盘联调 | Codex 辅助实现线程创建、TLS、futex 和退出唤醒，并编写两套 libc 的实测入口。见 [CORE-001](../specs/CORE-001.md) | 单核 QEMU 验证静态及动态条件变量、健壮锁与线程退出。UnixBench 和 lmbench 的原始串口与逐项结果见 PR。VisionFive2 未运行。 |
+| 12/1 线程与比赛盘联调 | Codex 与 Antigravity 辅助实现线程创建、TLS、futex、退出唤醒及进程组审阅修复，编写两套 libc 实测入口。见 [CORE-001](../specs/CORE-001.md) | 单核 QEMU 验证静态及动态条件变量、健壮锁与线程退出。UnixBench 和 lmbench 的原始串口与逐项结果见 PR。VisionFive2 未运行。 |
 
 ## 后续怎样记
 

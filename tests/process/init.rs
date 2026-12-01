@@ -932,9 +932,28 @@ fn check_job_control() {
 
 static THREAD_TID: AtomicU32 = AtomicU32::new(0);
 static THREAD_STATE: AtomicU32 = AtomicU32::new(0);
+static THREAD_MODE: AtomicU32 = AtomicU32::new(0);
 static TLS_VALUE: usize = 0x51a7;
 #[unsafe(no_mangle)]
 extern "C" fn runtime_thread() -> ! {
+    match THREAD_MODE.load(Ordering::SeqCst) {
+        1 => {
+            let tid = call(178, 0, 0, 0);
+            assert!(tid > 0);
+            assert_eq!(call(155, tid as usize, 0, 0), call(155, 0, 0, 0));
+            assert_eq!(call(154, tid as usize, 0, 0), -22);
+            assert_eq!(write(97, &(tid as i32).to_le_bytes()), 4);
+            assert_eq!(read(98, &mut [0]), 1);
+            exit(29);
+        }
+        2 => {
+            let name = c"/init".as_ptr() as usize;
+            let argv = [name, c"layout".as_ptr() as usize, 0];
+            call(221, name, argv.as_ptr() as usize, 0);
+            exit(118);
+        }
+        _ => {}
+    }
     let tp: usize;
     unsafe {
         asm!("mv {}, tp",out(reg)tp);
@@ -963,8 +982,10 @@ fn check_thread_futex() {
     assert_eq!(observed, head);
     assert_eq!(list[0], observed);
     assert_eq!(call(100, i32::MAX as usize, headp, lenp), -3);
+    assert_eq!(call(100, (-1isize) as usize, headp, lenp), -22);
     assert_eq!(call(100, 0, headp, usize::MAX), -14);
     assert_eq!(call(99, previous, size, 0), 0);
+    THREAD_MODE.store(0, Ordering::SeqCst);
     let stack = syscall(222, [0, 32768, 3, 0x22, usize::MAX, 0]) as usize;
     let addr = THREAD_TID.as_ptr() as usize;
     let state = THREAD_STATE.as_ptr() as usize;
@@ -1040,6 +1061,27 @@ fn check_clone_wait() {
         );
         assert_eq!(status, 42 << 8);
     }
+    let default = [0usize; 3];
+    assert_eq!(syscall(134, [17, default.as_ptr() as usize, 0, 8, 0, 0]), 0);
+    let mut sync = [0i32; 2];
+    assert_eq!(call(59, sync.as_mut_ptr() as usize, 0x80000, 0), 0);
+    let child = call(220, 0, 0, 0);
+    if child == 0 {
+        call(57, sync[0] as usize, 0, 0);
+        let stack = syscall(222, [0, 16384, 3, 0x22, usize::MAX, 0]) as usize;
+        THREAD_MODE.store(2, Ordering::SeqCst);
+        THREAD_STATE.store(0, Ordering::SeqCst);
+        assert!(unsafe { clone_worker(0x10f00, stack + 16384, 0, 0, 0) } > 0);
+        loop {
+            call(98, THREAD_STATE.as_ptr() as usize, 128, 0);
+        }
+    }
+    assert!(child > 0);
+    assert_eq!(call(57, sync[1] as usize, 0, 0), 0);
+    assert_eq!(read(sync[0] as usize, &mut [0]), 0);
+    assert_eq!(call(57, sync[0] as usize, 0, 0), 0);
+    assert_eq!(call(260, child as usize, 0, 0x8000_0000), -10);
+    assert_eq!(wait(child), 39 << 8);
 }
 
 static mut LAYOUT_DATA: u8 = 1;
@@ -1087,6 +1129,63 @@ fn check_child_reaping() {
     assert_eq!(call(260, 0, 0, 1), -10);
     assert_eq!(write(gate[1] as usize, b"x"), 1);
     assert_eq!(call(260, (-child) as usize, 0, 0), child);
+    let (mut info, mut hold) = ([0i32; 2], [0i32; 2]);
+    assert_eq!(call(59, info.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(59, hold.as_mut_ptr() as usize, 0, 0), 0);
+    let grouped = fork();
+    if grouped == 0 {
+        call(57, info[0] as usize, 0, 0);
+        call(57, hold[1] as usize, 0, 0);
+        assert_eq!(call(24, info[1] as usize, 97, 0), 97);
+        assert_eq!(call(24, hold[0] as usize, 98, 0), 98);
+        let stack = syscall(222, [0, 16384, 3, 0x22, usize::MAX, 0]) as usize;
+        THREAD_MODE.store(1, Ordering::SeqCst);
+        assert!(unsafe { clone_worker(0x10f00, stack + 16384, 0, 0, 0) } > 0);
+        assert_eq!(read(gate[0] as usize, &mut [0]), 1);
+        exit(27);
+    }
+    assert_eq!(call(57, info[1] as usize, 0, 0), 0);
+    assert_eq!(call(57, hold[0] as usize, 0, 0), 0);
+    let mut tid_bytes = [0u8; 4];
+    assert_eq!(read(info[0] as usize, &mut tid_bytes), 4);
+    let worker_tid = i32::from_le_bytes(tid_bytes) as usize;
+    let parent_pgid = call(155, 0, 0, 0);
+    assert_eq!(call(154, worker_tid, worker_tid, 0), -22);
+    assert_eq!(call(154, worker_tid, 0, 0), -22);
+    assert_eq!(call(155, grouped as usize, 0, 0), parent_pgid);
+    assert_eq!(call(155, worker_tid, 0, 0), parent_pgid);
+    assert_eq!(call(154, grouped as usize, grouped as usize, 0), 0);
+    assert_eq!(call(155, grouped as usize, 0, 0), grouped);
+    assert_eq!(call(155, worker_tid, 0, 0), grouped);
+    assert_eq!(write(gate[1] as usize, b"x"), 1);
+    let (mut head, mut len) = (0usize, 0usize);
+    while call(
+        100,
+        grouped as usize,
+        (&raw mut head) as usize,
+        (&raw mut len) as usize,
+    ) != -3
+    {
+        assert_eq!(call(124, 0, 0, 0), 0);
+    }
+    assert_eq!(call(155, grouped as usize, 0, 0), grouped);
+    assert_eq!(call(154, grouped as usize, parent_pgid as usize, 0), 0);
+    assert_eq!(call(155, worker_tid, 0, 0), parent_pgid);
+    assert_eq!(call(154, grouped as usize, grouped as usize, 0), 0);
+    assert_eq!(write(hold[1] as usize, b"x"), 1);
+    let mut grouped_status = 0i32;
+    assert_eq!(
+        call(
+            260,
+            (-grouped) as usize,
+            (&raw mut grouped_status) as usize,
+            0
+        ),
+        grouped
+    );
+    assert_eq!(grouped_status, 27 << 8);
+    assert_eq!(call(57, info[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, hold[1] as usize, 0, 0), 0);
     let middle = fork();
     if middle == 0 {
         if fork() == 0 {
