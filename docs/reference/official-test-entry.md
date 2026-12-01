@@ -94,7 +94,7 @@ python3 scripts/official_test.py --image /绝对路径/sdcard-rv.img --out targe
 
 选择尚未存在的输出目录。每次运行使用输出目录下独立的 `cargo-target/` 构建、计算内核哈希并启动 QEMU。入口优先采用环境中的 `RUSTC`，其次采用 `CARGO_BUILD_RUSTC`，默认使用 PATH 中的 rustc。官方入口禁用 Cargo 的两层 rustc 包装器。传给 Cargo 的编译器和输出路径记录在 `run.json` 的 `build_env` 中。构建输出见 `build.log`，串口原文见 `serial.log`，QEMU 宿主诊断见 `qemu.stderr`。运行结束后查看 `run.json` 中的内核、固件和镜像哈希、QEMU 实际命令、版本和结束原因。测试超时默认为 3600 秒。
 
-[#69](https://github.com/MindScrath/Focos/pull/69) 修复了 1 GiB 内存布局。现在能进入冻结镜像的外层 basic 脚本。内层 `run-all.sh` 的权限为 `0644`，直接执行会报 `Permission denied`。显式用 `sh` 读取原脚本的命令见[上手指南](../getting-started.md)。
+[#69](https://github.com/MindScrath/Focos/pull/69) 修复了 1 GiB 内存布局；内核默认入口在检测到 `0644` 的内层 `basic/run-all.sh` 时自动用 `busybox sh ./run-all.sh` 读取执行（不放宽 `execve` 权限校验），并已提供自研 FAT32 与 `/dev/vda2` 支持 `basic` 的 `mount`/`umount` 用例。
 
 输出目录保留只读的镜像副本（逻辑大小 4 GiB），QEMU 从已校验的副本启动。运行记录的 `build_env` 保留传入的 Rust 编译标志，以及通过 `CARGO_PROFILE_RELEASE_*` 环境变量设置的 release 构建参数（例如优化级别和链接时优化）。Git 查询和构建保留工具所需的 `LD_LIBRARY_PATH`、`NIX_LD` 和 `NIX_LD_LIBRARY_PATH`，已设置的值记录在 `build_env`。宿主收到 SIGTERM 时先清理本次进程组，再记录退出码 143。
 

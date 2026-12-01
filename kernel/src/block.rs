@@ -1,8 +1,13 @@
 //! HAL-001：以 512 字节为单位的同步块设备接口。
 
 mod memory;
+mod sparse;
 
 pub use memory::MemoryDisk;
+pub use sparse::{
+    ArcBlockDevice, MutexBlockDevice, PartitionBlockDevice, SharedBlockDevice, SparseBlockDevice,
+    probe_mbr_partition,
+};
 /// 块大小固定为 512 字节
 pub const BLOCK_SIZE: usize = 512;
 
