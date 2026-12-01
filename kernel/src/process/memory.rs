@@ -19,7 +19,8 @@ use elf::abi;
 
 pub(super) const SIGNAL_RETURN: usize = USER_END - PAGE_SIZE;
 const STACK_TOP: usize = SIGNAL_RETURN;
-const STACK_BASE: usize = STACK_TOP - 256 * 1024;
+pub(super) const STACK_CAPACITY: usize = 256 * 1024;
+const STACK_BASE: usize = STACK_TOP - STACK_CAPACITY;
 const MMAP_END: usize = STACK_BASE - PAGE_SIZE;
 const ARG_MAX: usize = 128 * 1024;
 const USER_MIN: usize = 64 * 1024;
@@ -446,7 +447,12 @@ impl Memory {
         file: &Executable,
         argv: &[Vec<u8>],
         env: &[Vec<u8>],
+        stack_limit: usize,
     ) -> Result<(Self, UserContext)> {
+        if stack_limit == 0 || stack_limit > STACK_CAPACITY {
+            return Err(E2BIG);
+        }
+        let stack_base = STACK_TOP - stack_limit;
         let mut space = Self::empty()?;
         let image = space.map_elf(file, false)?;
         space.heap_base = image.end;
@@ -472,7 +478,7 @@ impl Memory {
                 .as_bytes_mut()[..8]
                 .copy_from_slice(code.as_flattened());
         }
-        space.allocate(STACK_BASE..STACK_TOP, Flags::R | Flags::W)?;
+        space.allocate(stack_base..STACK_TOP, Flags::R | Flags::W)?;
         let mut cursor = STACK_TOP;
         let mut words = Vec::new();
         let random = super::runtime::startup_bytes();
@@ -481,7 +487,7 @@ impl Memory {
         let random_addr = cursor;
         cursor = cursor
             .checked_sub(name.len() + 1)
-            .filter(|p| *p >= STACK_BASE)
+            .filter(|p| *p >= stack_base)
             .ok_or(E2BIG)?;
         space.write(cursor, name.as_bytes())?;
         let execfn = cursor;
@@ -490,7 +496,7 @@ impl Memory {
             for arg in group {
                 cursor = cursor
                     .checked_sub(arg.len() + 1)
-                    .filter(|p| *p >= STACK_BASE)
+                    .filter(|p| *p >= stack_base)
                     .ok_or(E2BIG)?;
                 space.write(cursor, arg).map_err(|_| E2BIG)?;
                 words.push(cursor);
@@ -528,7 +534,7 @@ impl Memory {
             0,
         ]);
         let sp = cursor.checked_sub(words.len() * 8).ok_or(E2BIG)? & !15;
-        if sp < STACK_BASE {
+        if sp < stack_base {
             return Err(E2BIG);
         }
         for (i, word) in words.iter().enumerate() {
@@ -614,6 +620,28 @@ impl Memory {
                 .map(vpn, p.frame.ppn(), p.flags | Flags::U)
         );
         Ok(true)
+    }
+
+    pub fn futex_key(&self, addr: usize, private: bool) -> Result<super::futex::Key> {
+        use super::futex::Key;
+        if !addr.is_multiple_of(4) {
+            return Err(EINVAL);
+        }
+        self.check(addr, 4, false)?;
+        let va = VirtAddr(addr);
+        let page = &self.pages[self.index(va.floor()).map_err(|_| EFAULT)?];
+        if !private {
+            match &page.frame {
+                PageFrame::Shared { page, .. } => {
+                    return Ok(Key::File(page.clone(), va.page_offset()));
+                }
+                PageFrame::SharedAnon(frame) => {
+                    return Ok(Key::Anonymous(frame.clone(), va.page_offset()));
+                }
+                _ => {}
+            }
+        }
+        Ok(Key::Local(self as *const Self as usize, addr))
     }
 
     pub fn write_fault(&self, address: usize) -> bool {
@@ -764,7 +792,7 @@ impl Memory {
         if fixed
             && (!hint.is_multiple_of(PAGE_SIZE)
                 || hint < USER_MIN
-                || hint.checked_add(len).is_none_or(|end| end > STACK_TOP))
+                || hint.checked_add(len).is_none_or(|end| end > SIGNAL_RETURN))
         {
             return Err(EINVAL);
         }

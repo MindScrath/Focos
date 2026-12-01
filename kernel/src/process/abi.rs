@@ -36,6 +36,8 @@ pub mod nr {
     pub const EXIT: usize = 93;
     pub const EXIT_GROUP: usize = 94;
     pub const SET_TID_ADDRESS: usize = 96;
+    pub const FUTEX: usize = 98;
+    pub const SET_ROBUST_LIST: usize = 99;
     pub const GETITIMER: usize = 102;
     pub const SETITIMER: usize = 103;
     pub const KILL: usize = 129;
@@ -55,6 +57,9 @@ pub mod nr {
     pub const SETPGID: usize = 154;
     pub const GETPGID: usize = 155;
     pub const UNAME: usize = 160;
+    pub const GETRLIMIT: usize = 163;
+    pub const SETRLIMIT: usize = 164;
+    pub const PRLIMIT64: usize = 261;
     pub const GETRUSAGE: usize = 165;
     pub const UMASK: usize = 166;
     pub const GETTIMEOFDAY: usize = 169;

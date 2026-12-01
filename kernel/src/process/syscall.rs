@@ -22,7 +22,12 @@ impl Scheduler {
         let result = match number {
             nr::GETCWD => {
                 // getcwd
-                let cwd = task.cwd.directory_path().map_err(FsError::to_errno)?;
+                let cwd = task
+                    .fs_context
+                    .borrow()
+                    .cwd
+                    .directory_path()
+                    .map_err(FsError::to_errno)?;
                 let len = cwd.len() + 1;
                 if len > b {
                     return Err(ERANGE);
@@ -44,7 +49,11 @@ impl Scheduler {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 task.files
                     .vfs
-                    .mkdir("/", &path, (c & !task.umask & 0o7777) as u16)
+                    .mkdir(
+                        "/",
+                        &path,
+                        (c & !task.fs_context.borrow().umask & 0o7777) as u16,
+                    )
                     .map_err(FsError::to_errno)?;
                 0
             }
@@ -144,18 +153,20 @@ impl Scheduler {
                 if (b as isize) < 0 {
                     return Err(EINVAL);
                 }
-                let node = task.fds.get(a)?.node().map_err(|_| EINVAL)?;
+                let fd = task.fds.get(a)?;
+                let node = fd.node().map_err(|_| EINVAL)?;
                 node.truncate(b as u64).map_err(FsError::to_errno)?;
                 task.files.mappings.truncated(node, b as u64);
                 0
             }
             nr::FSYNC | nr::FDATASYNC => {
-                let node = task.fds.get(a)?.node().map_err(|_| EINVAL)?;
+                let fd = task.fds.get(a)?;
+                let node = fd.node().map_err(|_| EINVAL)?;
                 task.files.mappings.sync_file(node)?;
                 node.sync().map_err(FsError::to_errno)?;
                 0
             }
-            nr::UMASK => core::mem::replace(&mut task.umask, a & 0o777),
+            nr::UMASK => core::mem::replace(&mut task.fs_context.borrow_mut().umask, a & 0o777),
             nr::FACCESSAT | nr::FACCESSAT2 => {
                 // faccessat / faccessat2
                 if c & !7 != 0 || (number == nr::FACCESSAT2 && d != 0) {
@@ -174,20 +185,23 @@ impl Scheduler {
             nr::CHDIR => {
                 let path =
                     task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
-                task.cwd = task.files.open(&path, OpenFlags::DIRECTORY, 0)?;
+                task.fs_context.borrow_mut().cwd =
+                    task.files.open(&path, OpenFlags::DIRECTORY, 0)?;
                 0
             }
             nr::FCHDIR => {
-                let dir = task.fds.get(a)?.node().map_err(|_| ENOTDIR)?;
+                let fd = task.fds.get(a)?;
+                let dir = fd.node().map_err(|_| ENOTDIR)?;
                 if dir.kind() != NodeKind::Directory {
                     return Err(ENOTDIR);
                 }
-                task.cwd = dir.clone();
+                task.fs_context.borrow_mut().cwd = dir.clone();
                 0
             }
             nr::OPENAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                task.fds.open(&task.files, &path, c, d & !task.umask)?
+                task.fds
+                    .open(&task.files, &path, c, d & !task.fs_context.borrow().umask)?
             }
             nr::CLOSE => {
                 task.fds.close(a)?;
@@ -247,7 +261,8 @@ impl Scheduler {
                 stat(task, b, &task.fds.get(a)?.metadata()?)?;
                 0
             }
-            nr::EXIT | nr::EXIT_GROUP => return Ok(Action::Exit(((a as i32) & 255) << 8)),
+            nr::EXIT => return Ok(Action::ExitThread(((a as i32) & 255) << 8)),
+            nr::EXIT_GROUP => return Ok(Action::Exit(((a as i32) & 255) << 8)),
             nr::SET_TID_ADDRESS => {
                 task.clear_tid = a;
                 task.pid
@@ -276,7 +291,11 @@ impl Scheduler {
                 // CLOCK_MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE, BOOTTIME
                 let ticks = match a {
                     1 | 4 | 6 | 7 => hal::read_time(),
-                    2 | 3 => task.usage.user.saturating_add(task.usage.system),
+                    2 => {
+                        let sum = self.group_usage(task, false);
+                        sum.user.saturating_add(sum.system)
+                    }
+                    3 => task.usage.user.saturating_add(task.usage.system),
                     _ => return Err(EINVAL),
                 };
                 self.write_time(task, b, ticks, 1_000_000_000)?;
@@ -294,6 +313,17 @@ impl Scheduler {
             }
             nr::RT_SIGACTION => {
                 signal_action(task, a, b, c, d)?;
+                if b != 0 && task.ignores(a) {
+                    for t in self
+                        .ready
+                        .iter_mut()
+                        .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                    {
+                        if Rc::ptr_eq(&t.signal_actions, &task.signal_actions) {
+                            t.discard_signal(a);
+                        }
+                    }
+                }
                 0
             }
             nr::RT_SIGPROCMASK => {
@@ -327,13 +357,10 @@ impl Scheduler {
                     (u128::from(ticks) * 100 / u128::from(self.timer.frequency)) as u64
                 };
                 if a != 0 {
-                    let times = [
-                        task.usage.user,
-                        task.usage.system,
-                        task.children_usage.user,
-                        task.children_usage.system,
-                    ]
-                    .map(|ticks| clock(ticks).to_le_bytes());
+                    let own = self.group_usage(task, false);
+                    let children = self.group_usage(task, true);
+                    let times = [own.user, own.system, children.user, children.system]
+                        .map(|ticks| clock(ticks).to_le_bytes());
                     task.memory.borrow().write(a, times.as_flattened())?;
                 }
                 clock(hal::read_time()) as usize
@@ -344,7 +371,7 @@ impl Scheduler {
             }
             nr::GETPGID => {
                 let a = usize::try_from(a as i32).map_err(|_| ESRCH)?;
-                if a == 0 || a == task.pid {
+                if a == 0 || a == task.tgid {
                     task.group
                 } else {
                     self.live()
@@ -373,10 +400,55 @@ impl Scheduler {
                 task.memory.borrow().write(a, &data)?;
                 0
             }
+            nr::GETRLIMIT | nr::SETRLIMIT | nr::PRLIMIT64 => {
+                let (pid, resource, new, old) = match number {
+                    nr::GETRLIMIT => (0, a, 0, b),
+                    nr::SETRLIMIT => (0, a, b, 0),
+                    _ => (a as i32, b, c, d),
+                };
+                if resource as u32 >= 16 {
+                    return Err(EINVAL);
+                }
+                if resource as u32 != 3 {
+                    return Err(EOPNOTSUPP);
+                }
+                let target = if pid == 0 || pid == task.pid as i32 {
+                    &*task
+                } else {
+                    self.live()
+                        .find(|t| t.pid as i32 == pid || t.tgid as i32 == pid)
+                        .ok_or(ESRCH)?
+                };
+                let limits = target.stack_limit.get();
+                let mem = task.memory.borrow();
+                let update = if new != 0 || number == nr::SETRLIMIT {
+                    let mut bytes = [0; 16];
+                    mem.read(new, &mut bytes)?;
+                    let soft = usize::from_le_bytes(bytes[..8].try_into().unwrap());
+                    let hard = usize::from_le_bytes(bytes[8..].try_into().unwrap());
+                    if soft > hard {
+                        return Err(EINVAL);
+                    }
+                    if hard > super::memory::STACK_CAPACITY {
+                        return Err(EPERM);
+                    }
+                    Some([soft, hard])
+                } else {
+                    None
+                };
+                if old != 0 || number == nr::GETRLIMIT {
+                    mem.write(old, limits.map(usize::to_le_bytes).as_flattened())?;
+                }
+                if let Some(update) = update {
+                    target.stack_limit.set(update);
+                }
+                0
+            }
             nr::GETRUSAGE => {
                 let usage = match a as isize {
-                    0 | 1 => &task.usage,
-                    -1 => &task.children_usage,
+                    0 => self.group_usage(task, false),
+                    1 => task.usage,
+                    -1 => self.group_usage(task, true),
                     _ => return Err(EINVAL),
                 };
                 usage.write(&task.memory.borrow(), b, self.timer.frequency)?;
@@ -392,13 +464,22 @@ impl Scheduler {
                 }
                 0
             }
-            nr::GETPID | nr::GETTID => task.pid,
+            nr::GETPID => task.tgid,
+            nr::GETTID => task.pid,
             nr::GETPPID => task.parent,
             nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0, // 启动进程与子进程使用同一组 root UID/GID。
             nr::BRK => task.memory.borrow_mut().brk(a),
             nr::MUNMAP => {
                 task.memory.borrow_mut().munmap(a, b)?;
                 task.files.mappings.reap()?;
+                0
+            }
+            nr::FUTEX => return self.futex(task, args),
+            nr::SET_ROBUST_LIST => {
+                if b != 24 {
+                    return Err(EINVAL);
+                }
+                task.robust_list = a;
                 0
             }
             nr::CLONE => return self.fork(task, args),
@@ -409,7 +490,18 @@ impl Scheduler {
                 let argv = mem.strings(b, &mut budget)?;
                 let env = mem.strings(c, &mut budget)?;
                 drop(mem);
-                let program = load_program(task.files.clone(), &path, argv, &env)?;
+                let program = load_program(
+                    task.files.clone(),
+                    &path,
+                    argv,
+                    &env,
+                    task.stack_limit.get()[0],
+                )?;
+                self.end_peers(task.tgid);
+                self.release_thread_words(task);
+                task.pid = task.tgid;
+                task.dead_threads.borrow_mut().leader_status = None;
+                task.robust_list = 0;
                 task.memory = Rc::new(RefCell::new(program.memory));
                 let _ = task.files.mappings.reap();
                 task.context = program.context;
@@ -425,6 +517,7 @@ impl Scheduler {
                     action.mask = 0;
                     action.handler == 1
                 });
+                task.fds = task.fds.fork_copy();
                 task.fds.on_exec();
                 return Ok(Action::Exec);
             }
@@ -494,7 +587,11 @@ impl Scheduler {
         let name = task.memory.borrow().string(address, 4096)?;
         if name.is_empty() && flags & EMPTY_PATH != 0 {
             return if dirfd as i32 == -100 {
-                task.cwd.stat().map_err(FsError::to_errno)
+                task.fs_context
+                    .borrow()
+                    .cwd
+                    .stat()
+                    .map_err(FsError::to_errno)
             } else {
                 task.fds.get(dirfd)?.metadata()
             };
@@ -510,13 +607,13 @@ impl Scheduler {
     fn set_group(&mut self, task: &mut Task, pid: usize, pgid: usize) -> Result<()> {
         let pid = usize::try_from(pid as i32).map_err(|_| ESRCH)?;
         let pgid = usize::try_from(pgid as i32).map_err(|_| EINVAL)?;
-        let pid = if pid == 0 { task.pid } else { pid };
+        let pid = if pid == 0 { task.tgid } else { pid };
         let group = if pgid == 0 { pid } else { pgid };
         let exists = group == pid
             || group == task.group
             || self.live().any(|t| t.group == group)
             || self.zombies.iter().any(|z| z.group == group);
-        let target = if pid == task.pid {
+        let target = if pid == task.tgid {
             &mut task.group
         } else {
             let (parent, did_exec, group) = self
@@ -532,7 +629,7 @@ impl Scheduler {
                         .map(|z| (z.parent, z.did_exec, &mut z.group))
                 })
                 .ok_or(ESRCH)?;
-            if parent != task.pid {
+            if parent != task.tgid {
                 return Err(ESRCH);
             }
             if did_exec {
@@ -544,6 +641,15 @@ impl Scheduler {
             return Err(EPERM);
         }
         *target = group;
+        for t in self
+            .ready
+            .iter_mut()
+            .chain(self.blocked.iter_mut().map(|(t, _)| t))
+        {
+            if t.tgid == pid {
+                t.group = group;
+            }
+        }
         Ok(())
     }
 
@@ -817,9 +923,9 @@ fn set_file_times(
     let path = mem.string(path_ptr, 4096)?;
     if path.is_empty() && flags & EMPTY_PATH != 0 {
         let node = if dirfd as i32 == -100 {
-            &task.cwd
+            task.fs_context.borrow().cwd.clone()
         } else {
-            task.fds.get(dirfd)?.node()?
+            task.fds.get(dirfd)?.node()?.clone()
         };
         return node.set_times(times).map_err(FsError::to_errno);
     }
@@ -880,7 +986,8 @@ fn statx(task: &Task, address: usize, m: Metadata) -> Result<()> {
 }
 
 fn getdents(task: &Task, fd: usize, address: usize, count: usize) -> Result<usize> {
-    let open = task.fds.get(fd)?.node().map_err(|_| ENOTDIR)?;
+    let fd = task.fds.get(fd)?;
+    let open = fd.node().map_err(|_| ENOTDIR)?;
     let entries = open.read_dir().map_err(FsError::to_errno)?;
     let start = usize::try_from(open.offset()).map_err(|_| EINVAL)?;
     let mut written = 0;

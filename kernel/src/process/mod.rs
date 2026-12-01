@@ -5,6 +5,7 @@ mod error;
 mod fd;
 mod filemap;
 mod files;
+mod futex;
 mod memory;
 mod poll;
 pub mod runtime;
@@ -25,7 +26,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use error::*;
 use fd::Fds;
 pub use files::BootVolume;
@@ -82,6 +83,19 @@ impl Usage {
 const SIGPIPE: i32 = 13;
 const SIGCHLD: usize = 17;
 
+#[derive(Clone)]
+struct FsContext {
+    cwd: Arc<OpenFileDescription>,
+    umask: usize,
+}
+
+#[derive(Default)]
+struct DeadThreads {
+    usage: Usage,
+    children: Usage,
+    leader_status: Option<i32>,
+}
+
 struct Task {
     pid: usize,
     tgid: usize,
@@ -93,9 +107,11 @@ struct Task {
     context: UserContext,
     memory: Rc<RefCell<Memory>>,
     fds: Fds,
-    cwd: Arc<OpenFileDescription>,
-    umask: usize,
+    fs_context: Rc<RefCell<FsContext>>,
+    dead_threads: Rc<RefCell<DeadThreads>>,
+    stack_limit: Rc<Cell<[usize; 2]>>,
     clear_tid: usize,
+    robust_list: usize,
     signal_mask: u64,
     signal_actions: Rc<RefCell<BTreeMap<usize, UserSignalAction>>>,
     group_signals: Rc<RefCell<signal::GroupSignals>>,
@@ -129,12 +145,13 @@ impl Task {
             return Ok(path.to_string());
         }
         let dir = if dirfd as i32 == -100 {
-            &self.cwd
+            self.fs_context.borrow().cwd.clone()
         } else {
             self.fds
                 .get(dirfd as u32 as usize)?
                 .node()
                 .map_err(|_| ENOTDIR)?
+                .clone()
         };
         let base = dir.directory_path().map_err(FsError::to_errno)?;
         Ok(format!("{}/{}", base.trim_end_matches('/'), path))
@@ -153,6 +170,7 @@ enum Wait {
     Vfork(usize),
     Until(u64, usize),
     Suspend,
+    Futex(futex::FutexWait),
     Stopped,
     SignalSet(u64, usize, Option<u64>),
 }
@@ -160,6 +178,7 @@ enum Wait {
 impl Wait {
     fn external_wakeup(&self, fds: &Fds) -> bool {
         match self {
+            Self::Futex(f) => f.deadline.is_some(),
             Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
             Self::Read(fd) => fds.get(*fd).is_ok_and(|f| f.is_console_input()),
             Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
@@ -202,6 +221,7 @@ enum Action {
     Exec,
     Block(Wait),
     Exit(i32),
+    ExitThread(i32),
 }
 
 struct Zombie {
@@ -268,10 +288,18 @@ impl Scheduler {
                 true
             } else {
                 match wait {
-                    Wait::Read(fd) => task.fds.get(*fd).is_ok_and(|f| f.read_ready()),
+                    Wait::Read(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()),
                     Wait::Until(until, _) => {
                         if hal::read_time() >= *until {
                             task.finish(0);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Wait::Futex(f) => {
+                        if f.deadline.is_some_and(|t| hal::read_time() >= t) {
+                            task.finish(-ETIMEDOUT);
                             true
                         } else {
                             false
@@ -308,7 +336,7 @@ impl Scheduler {
                         }
                     }
                     Wait::Child(wanted) => {
-                        let (parent_pid, parent_group, wanted) = (task.pid, task.group, *wanted);
+                        let (parent_pid, parent_group, wanted) = (task.tgid, task.group, *wanted);
                         let matches = |parent, pid, group, signal| {
                             parent == parent_pid && wanted.matches(pid, group, signal, parent_group)
                         };
@@ -318,7 +346,7 @@ impl Scheduler {
                             || !self
                                 .live()
                                 .chain(running)
-                                .any(|t| matches(t.parent, t.pid, t.group, t.exit_signal))
+                                .any(|t| matches(t.parent, t.tgid, t.group, t.exit_signal))
                     }
                     Wait::Vfork(_) => false,
                 }
@@ -351,12 +379,34 @@ impl Scheduler {
         const PARENT_SETTID: usize = 0x0010_0000;
         const CHILD_CLEARTID: usize = 0x0020_0000;
         const CHILD_SETTID: usize = 0x0100_0000;
-        let vf = flags & VFORK_VM == VFORK_VM;
+        const FS: usize = 0x200;
+        const FILES: usize = 0x400;
+        const SIGHAND: usize = 0x800;
+        const THREAD: usize = 0x10000;
+        const SYSVSEM: usize = 0x40000;
+        // musl 仍传入已废弃、在 Linux 上无效果的 CLONE_DETACHED。
+        const DETACHED: usize = 0x400000;
+        let vf = flags & abi::CLONE_VFORK != 0;
+        let thread = flags & THREAD != 0;
+        let vm = flags & abi::CLONE_VM != 0;
+        let sighand = flags & SIGHAND != 0;
         let exit_signal = flags & abi::CSIGNAL;
         if flags
-            & !(abi::CSIGNAL | VFORK_VM | SETTLS | PARENT_SETTID | CHILD_CLEARTID | CHILD_SETTID)
+            & !(abi::CSIGNAL
+                | VFORK_VM
+                | SETTLS
+                | PARENT_SETTID
+                | CHILD_CLEARTID
+                | CHILD_SETTID
+                | FS
+                | FILES
+                | SIGHAND
+                | THREAD
+                | SYSVSEM
+                | DETACHED)
             != 0
-            || (flags & VFORK_VM != 0 && !vf)
+            || (vf || sighand) && !vm
+            || thread && (!sighand || vf || exit_signal != 0)
             || !matches!(exit_signal, 0 | SIGCHLD)
         {
             return Err(EINVAL);
@@ -366,7 +416,7 @@ impl Scheduler {
                 task.memory.borrow().check(ptr, 4, true)?;
             }
         }
-        let memory = if vf {
+        let memory = if vm {
             task.memory.clone()
         } else {
             Rc::new(RefCell::new(task.memory.borrow().fork()?))
@@ -398,29 +448,59 @@ impl Scheduler {
         self.next_pid = next;
         self.ready.push_back(Task {
             pid,
-            tgid: pid,
-            parent: task.tgid,
+            tgid: if thread { task.tgid } else { pid },
+            parent: if thread { task.parent } else { task.tgid },
             group: task.group,
-            did_exec: false,
-            exit_signal,
+            did_exec: thread && task.did_exec,
+            exit_signal: if thread {
+                task.exit_signal
+            } else {
+                exit_signal
+            },
             files: task.files.clone(),
             context,
             memory,
-            fds: task.fds.clone(),
-            cwd: task.cwd.clone(),
-            umask: task.umask,
+            fds: if flags & FILES != 0 {
+                task.fds.clone()
+            } else {
+                task.fds.fork_copy()
+            },
+            fs_context: if flags & FS != 0 {
+                task.fs_context.clone()
+            } else {
+                Rc::new(RefCell::new(task.fs_context.borrow().clone()))
+            },
+            stack_limit: if thread {
+                task.stack_limit.clone()
+            } else {
+                Rc::new(Cell::new(task.stack_limit.get()))
+            },
+            dead_threads: if thread {
+                task.dead_threads.clone()
+            } else {
+                Rc::default()
+            },
+            robust_list: 0,
             clear_tid: if flags & CHILD_CLEARTID != 0 {
                 child_tid
             } else {
                 0
             },
             signal_mask: task.signal_mask,
-            signal_actions: Rc::new(RefCell::new(task.signal_actions.borrow().clone())),
-            group_signals: Rc::default(),
+            signal_actions: if sighand {
+                task.signal_actions.clone()
+            } else {
+                Rc::new(RefCell::new(task.signal_actions.borrow().clone()))
+            },
+            group_signals: if thread {
+                task.group_signals.clone()
+            } else {
+                Rc::default()
+            },
             pending: signal::Signals::default(),
             claimed: None,
             restore_mask: None,
-            altstack: task.altstack,
+            altstack: if vm && !vf { [0, 2, 0] } else { task.altstack },
             usage: Usage::default(),
             children_usage: Usage::default(),
         });
@@ -446,7 +526,7 @@ impl Scheduler {
         if let Some(i) = self
             .zombies
             .iter()
-            .position(|z| z.parent == task.pid && matches(z.pid, z.group, z.exit_signal))
+            .position(|z| z.parent == task.tgid && matches(z.pid, z.group, z.exit_signal))
         {
             let z = &self.zombies[i];
             let m = task.memory.borrow();
@@ -465,7 +545,7 @@ impl Scheduler {
         }
         if !self
             .live()
-            .any(|t| t.parent == task.pid && matches(t.pid, t.group, t.exit_signal))
+            .any(|t| t.parent == task.tgid && matches(t.tgid, t.group, t.exit_signal))
         {
             return Err(ECHILD);
         }
@@ -476,30 +556,72 @@ impl Scheduler {
         }
     }
 
-    fn exit_task(&mut self, task: Task, status: i32) {
+    fn group_usage(&self, current: &Task, children: bool) -> Usage {
+        let dead = current.dead_threads.borrow();
+        let mut sum = if children { dead.children } else { dead.usage };
+        for t in core::iter::once(current).chain(self.live().filter(|t| t.tgid == current.tgid)) {
+            sum.accumulate(if children { t.children_usage } else { t.usage });
+        }
+        sum
+    }
+
+    fn end_thread(&mut self, task: &Task) {
         self.release_vfork(task.pid);
-        if task.clear_tid != 0 {
-            let _ = task
-                .memory
-                .borrow()
-                .write(task.clear_tid, &0i32.to_le_bytes());
+        self.release_thread_words(task);
+        let mut dead = task.dead_threads.borrow_mut();
+        dead.usage.accumulate(task.usage);
+        dead.children.accumulate(task.children_usage);
+    }
+
+    fn end_peers(&mut self, tgid: usize) {
+        loop {
+            let member = if let Some(i) = self.ready.iter().position(|t| t.tgid == tgid) {
+                self.ready.remove(i)
+            } else {
+                self.blocked
+                    .iter()
+                    .position(|(t, _)| t.tgid == tgid)
+                    .map(|i| self.blocked.swap_remove(i).0)
+            };
+            let Some(member) = member else { break };
+            self.end_thread(&member);
+        }
+    }
+
+    fn exit_task(&mut self, task: Task, status: i32, whole_group: bool) -> Option<i32> {
+        if whole_group {
+            self.end_peers(task.tgid);
+        }
+        self.end_thread(&task);
+        if task.pid == task.tgid {
+            task.dead_threads.borrow_mut().leader_status = Some(status);
         }
         drop(task.memory);
-        // 最后一个映射随子进程释放。写回失败的页仍保存在根卷，供后续同步重试。
         let _ = task.files.mappings.reap();
+        if self.live().any(|t| t.tgid == task.tgid) {
+            return None;
+        }
+        let status = if whole_group {
+            status
+        } else {
+            task.dead_threads.borrow().leader_status.unwrap_or(status)
+        };
+        if task.tgid == 1 {
+            return Some(status);
+        }
         for child in self
             .ready
             .iter_mut()
             .chain(self.blocked.iter_mut().map(|(t, _)| t))
         {
-            if child.parent == task.pid {
+            if child.parent == task.tgid {
                 child.parent = 1;
                 child.exit_signal = SIGCHLD;
             }
         }
-        let init_auto_reaps = self.live().any(|t| t.pid == 1 && t.auto_reap_children());
+        let init_auto_reaps = self.live().any(|t| t.tgid == 1 && t.auto_reap_children());
         self.zombies.retain_mut(|z| {
-            if z.parent == task.pid {
+            if z.parent == task.tgid {
                 z.parent = 1;
                 z.exit_signal = SIGCHLD;
                 return !init_auto_reaps;
@@ -510,20 +632,21 @@ impl Scheduler {
             && let Some(parent) = self.live().find(|t| t.tgid == task.parent)
         {
             parent
-                .queue_group_signal(signal::Info::child(task.pid, status))
+                .queue_group_signal(signal::Info::child(task.tgid, status))
                 .expect("standard SIGCHLD");
         }
         if task.exit_signal == SIGCHLD
             && self
                 .live()
-                .any(|t| t.pid == task.parent && t.auto_reap_children())
+                .any(|t| t.tgid == task.parent && t.auto_reap_children())
         {
-            return;
+            return None;
         }
-        let mut total_usage = task.usage;
-        total_usage.accumulate(task.children_usage);
+        let dead = task.dead_threads.borrow();
+        let mut total_usage = dead.usage;
+        total_usage.accumulate(dead.children);
         self.zombies.push(Zombie {
-            pid: task.pid,
+            pid: task.tgid,
             parent: task.parent,
             group: task.group,
             did_exec: task.did_exec,
@@ -531,7 +654,7 @@ impl Scheduler {
             status,
             total_usage,
         });
-        // task 离开作用域立即释放用户页和描述符，父进程等到的是退出记录。
+        None
     }
 
     fn run(&mut self) -> Result<i32> {
@@ -559,6 +682,7 @@ impl Scheduler {
                             task.timer_deadline(),
                             match w {
                                 Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
+                                Wait::Futex(f) => f.deadline,
                                 Wait::Pending(Pending::Poll(p)) => p.deadline(),
                                 _ => None,
                             },
@@ -574,10 +698,9 @@ impl Scheduler {
             loop {
                 task.update_timer();
                 if let Some(status) = task.deliver_signal() {
-                    if task.pid == 1 {
-                        return Ok(status);
+                    if let Some(exit) = self.exit_task(task, status, true) {
+                        return Ok(exit);
                     }
-                    self.exit_task(task, status);
                     break;
                 }
                 if task.group_signals.borrow().stopped {
@@ -647,10 +770,9 @@ impl Scheduler {
                             task.context.pc(),
                             address
                         ));
-                        if task.pid == 1 {
-                            return Ok(signal);
+                        if let Some(exit) = self.exit_task(task, signal, true) {
+                            return Ok(exit);
                         }
-                        self.exit_task(task, signal);
                         break;
                     }
                     UserEvent::Syscall { number, args } => {
@@ -703,11 +825,15 @@ impl Scheduler {
                                 self.blocked.push((task, wait));
                                 break;
                             }
-                            Ok(Action::Exit(status)) => {
-                                if task.pid == 1 {
-                                    return Ok(status);
+                            Ok(action @ (Action::Exit(_) | Action::ExitThread(_))) => {
+                                let (status, whole) = match action {
+                                    Action::Exit(status) => (status, true),
+                                    Action::ExitThread(status) => (status, false),
+                                    _ => unreachable!(),
+                                };
+                                if let Some(exit) = self.exit_task(task, status, whole) {
+                                    return Ok(exit);
                                 }
-                                self.exit_task(task, status);
                                 break;
                             }
                         }
@@ -729,6 +855,7 @@ fn load_program(
     path: &str,
     mut argv: Vec<Vec<u8>>,
     env: &[Vec<u8>],
+    stack_limit: usize,
 ) -> Result<Program> {
     let mut name = path.to_string();
     for _ in 0..4 {
@@ -740,7 +867,8 @@ fn load_program(
         let bytes = &mut prefix[..len];
         file.read_exact_at(0, bytes)?;
         if !bytes.starts_with(b"#!") {
-            let (memory, context) = Memory::load(fs.as_ref(), &name, &file, &argv, env)?;
+            let (memory, context) =
+                Memory::load(fs.as_ref(), &name, &file, &argv, env, stack_limit)?;
             return Ok(Program {
                 memory,
                 context,
@@ -801,6 +929,7 @@ pub unsafe fn run(
         program,
         argv.into_iter().map(String::into_bytes).collect(),
         &env,
+        memory::STACK_CAPACITY,
     )?;
     let fds = Fds::stdio(&files)?;
     let cwd = files.open(cwd, OpenFlags::DIRECTORY, 0)?;
@@ -824,8 +953,10 @@ pub unsafe fn run(
         context,
         memory: Rc::new(RefCell::new(memory)),
         fds,
-        cwd,
-        umask: 0o022,
+        fs_context: Rc::new(RefCell::new(FsContext { cwd, umask: 0o022 })),
+        dead_threads: Rc::default(),
+        stack_limit: Rc::new(Cell::new([memory::STACK_CAPACITY; 2])),
+        robust_list: 0,
         clear_tid: 0,
         signal_mask: 0,
         signal_actions: Rc::default(),

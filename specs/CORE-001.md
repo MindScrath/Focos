@@ -10,6 +10,7 @@
 - 程序和用户文件共用 VFS。普通文件可创建、读写、同步和删除。`statfs` 报告挂载卷的块和 inode 计数，可用空间扣除 Ext4 保留块。`utimensat` 可更新或保留访问与修改时间，当前 VFS 精度为整秒，超出其 32 位无符号秒数范围时返回 `-EOVERFLOW`。目录改名后，当前目录及已打开的目录描述符仍指向原目录。
 - 创建目录或链接时，目标名字可以位于符号链接指向的父目录中。已有末级链接时，`mkdirat("link/")` 返回 `-EEXIST`，保留链接及其目标。比赛盘上的 `readlinkat` 使用进程自己的库目录，按缓冲区大小返回原始链接内容。
 - 定时器 `ITIMER_REAL` 到期向进程投递 `SIGALRM`。`kill` 可向进程或进程组发信号。`rt_sigreturn` 从用户信号帧恢复寄存器、浮点状态及信号掩码。处理函数可使用备用栈，阻塞的休眠在信号处理后返回 `-EINTR` 和剩余时长。
+- 同一进程内的线程各有线程号、TLS、信号掩码和用户栈。按 `clone` 标志共享地址空间、文件描述符、工作目录和信号处理方式。线程退出时清零子线程号并唤醒等待者，整个进程结束后父进程才可回收退出记录。`futex` 支持比较后等待、唤醒、位掩码和重排队，超时返回 `-ETIMEDOUT`。优先级继承操作返回 `-ENOSYS`。
 - 普通文件的共享映射（`MAP_SHARED`）按 inode 和文件偏移共享页。对同一页的改动可由其他映射、子进程和文件描述符看见。关闭描述符后映射仍有效，`msync`、`fsync` 和 `munmap` 写回有效字节。访问文件末尾以外的整页产生 `SIGBUS`，只读描述符不能创建可写共享映射。
 - ELF 按程序头从文件直接读入目标页，文件可以大于内核堆，也可以省略节表。代码与可写数据共享的页先允许重定位，首次取指时仅将该页切成只读可执行，之后写该页会触发异常。动态解释器放入空闲且对齐的区间。比赛盘上的进程跨 `/musl`、`/glibc` 执行程序时，库目录随目标切换。
 - 普通文件的私有映射可通过只读描述符创建。写入对文件及其他进程不可见。`MAP_FIXED` 在新页和页表就绪后替换旧映射，`MAP_FIXED_NOREPLACE` 遇到重叠返回 `-EEXIST`。带 `DT_TEXTREL` 的 ELF 可临时把私有代码页切为可写，恢复执行时页表始终保持写、执行互斥。
@@ -20,10 +21,15 @@
 - 子进程退出时释放地址空间和描述符。`wait4` 按 PID 或进程组回收。`clone` 的退出信号为 0 时用 `__WCLONE` 或 `__WALL` 等待。对于请求 `SIGCHLD` 的子进程，父进程显式忽略该信号或设置 `SA_NOCLDWAIT` 时自动回收。
 - 硬件异步中断与用户故障分别处理。单核没有就绪任务时，定时器或串口仍能唤醒等待者。所有任务都在等待彼此且没有外部唤醒源时，内核报告死锁并结束本次运行。
 
+两套 libc 的线程用例通过比赛盘中的 `runtest.exe` 运行。它固定返回 1，验收按原版程序输出的 `START`、`Pass!` 和 `END` 核对，并检查中间有无错误。[冻结版测试驱动](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/libc-test/src/common/runtest.c)
+
+UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单独复测。QEMU 临时快照内补入[同版测试输入](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/scripts/unixbench/sort.src)，恢复两个脚本的执行位，核对脚本字节一致后运行原脚本。这条命令要求 27 个正数结果。
+
 ## 怎样验收
 
 | 入口 | 可观察结果 |
 | --- | --- |
+| `python3 -B scripts/runtime_smoke.py --image <比赛盘> --suite musl --groups unixbench lmbench pthread`，另用 `glibc` 重跑 | UnixBench 分项报告正数指标，`--require-all` 要求原版全部 27 项。lmbench 进程、信号用例打印微秒值。静态、动态线程程序均实际执行。 |
 | `make process-smoke` | 中断初始开、关均恢复。硬件时钟切换两个用户进程，线程指针和浮点值保持。父进程读到子进程写入的字节及退出状态，结束时页帧计数归还到启动值。宿主从串口分次送入字节，验证重新打开的控制台能从读和轮询等待中唤醒。可写临时盘还需通过一致性检查，并从已卸载的磁盘读回 `Foc!` 和指定的文件时间。 |
 | 固定比赛盘的 `process_smoke.py --image` | 两套 BusyBox 的 `while read` 都从管道逐行输出 `one`、`two`。加 `--groups basic busybox lua` 可运行三组子用例，配合 `--judge-dir` 核对成绩。basic 显式用 shell 读取内层脚本。Lua 另行创建、写入并重开文件核对字节。 |
 | 官方入口 `scripts/official_test.py` | 保留原版外层脚本和完整串口。结合 #4 内存、#7 VFS、#22 Ext4、#23 运行时联调后，复查实际执行的子用例。 |

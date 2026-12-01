@@ -9,6 +9,13 @@ global_asm!(
     "_start:",
     "mv a0, sp",
     "tail start",
+    ".global clone_worker",
+    "clone_worker:",
+    "li a7, 220",
+    "ecall",
+    "bnez a0, 1f",
+    "tail runtime_thread",
+    "1: ret",
     // vfork 子进程复用父栈，只在寄存器中运行到 exit。
     ".global check_vfork",
     "check_vfork:",
@@ -69,6 +76,7 @@ global_asm!(
 );
 
 unsafe extern "C" {
+    fn clone_worker(flags: usize, sp: usize, ptid: usize, tls: usize, ctid: usize) -> isize;
     fn check_vfork(shared: *mut u8) -> isize;
     fn check_registers(tag: usize) -> usize;
 }
@@ -860,6 +868,58 @@ fn check_private_mappings() {
     assert_eq!(call(215, view, 4096, 0), 0);
 }
 
+static THREAD_TID: AtomicU32 = AtomicU32::new(0);
+static THREAD_STATE: AtomicU32 = AtomicU32::new(0);
+static TLS_VALUE: usize = 0x51a7;
+#[unsafe(no_mangle)]
+extern "C" fn runtime_thread() -> ! {
+    let tp: usize;
+    unsafe {
+        asm!("mv {}, tp",out(reg)tp);
+    }
+    assert_eq!(tp, (&raw const TLS_VALUE) as usize);
+    assert_ne!(call(172, 0, 0, 0), call(178, 0, 0, 0));
+    assert_eq!(call(57, 99, 0, 0), 0);
+    THREAD_STATE.store(1, Ordering::SeqCst);
+    call(98, THREAD_STATE.as_ptr() as usize, 129, 1);
+    exit(0);
+}
+
+fn check_thread_futex() {
+    let stack = syscall(222, [0, 32768, 3, 0x22, usize::MAX, 0]) as usize;
+    let addr = THREAD_TID.as_ptr() as usize;
+    let state = THREAD_STATE.as_ptr() as usize;
+    for _ in 0..16 {
+        THREAD_STATE.store(0, Ordering::SeqCst);
+        assert_eq!(call(24, 1, 99, 0), 99);
+        let tid = unsafe {
+            clone_worker(
+                0x3d0f00,
+                stack + 32768,
+                addr,
+                (&raw const TLS_VALUE) as usize,
+                addr,
+            )
+        };
+        assert!(tid > 0);
+        while THREAD_STATE.load(Ordering::SeqCst) == 0 {
+            assert!(matches!(call(98, state, 128, 0), 0 | -11));
+        }
+        while THREAD_TID.load(Ordering::SeqCst) != 0 {
+            assert!(matches!(call(98, addr, 0, tid as usize), 0 | -11));
+        }
+        assert_eq!(call(25, 99, 1, 0), -9);
+        assert_eq!(call(260, tid as usize, 0, 1), -10);
+    }
+    assert_eq!(call(98, state, 128, 2), -11);
+    let timeout = [0u64, 10_000_000];
+    assert_eq!(
+        syscall(98, [state, 128, 1, timeout.as_ptr() as usize, 0, 0]),
+        -110
+    );
+    assert_eq!(call(215, stack, 32768, 0), 0);
+}
+
 fn check_review_abi() {
     for fd in [0, u32::MAX as usize, usize::MAX] {
         let page = syscall(222, [0, 4096, 3, 0x22, fd, 0]);
@@ -1099,6 +1159,7 @@ extern "C" fn start(stack: *const usize) -> ! {
             b"user: file private fixed and fork COW",
             check_private_mappings,
         ),
+        probe(b"user: clone TLS and futex", check_thread_futex),
         probe(b"user: mmap pid and mkdir ABI", check_review_abi),
         probe(b"user: clone exit signal", check_clone_wait),
         probe(b"user: stripped ELF", || {

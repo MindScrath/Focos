@@ -195,35 +195,38 @@ impl OpenFile {
 }
 
 #[derive(Clone)]
-pub struct Fds(FdTable<Rc<OpenFile>>);
+pub struct Fds(Rc<RefCell<FdTable<Rc<OpenFile>>>>);
 
 impl Fds {
+    pub fn fork_copy(&self) -> Self {
+        Self(Rc::new(RefCell::new(self.0.borrow().clone())))
+    }
     pub fn stdio(fs: &BootVolume) -> Result<Self> {
-        let mut fds = Self(FdTable::new());
+        let mut fds = Self(Rc::new(RefCell::new(FdTable::new())));
         fds.open(fs, "/dev/console", 0, 0)?;
         let out = fds.open(fs, "/dev/console", 1, 0)?;
         fds.dup(out, 2, false)?;
         Ok(fds)
     }
     fn add(&mut self, file: Rc<OpenFile>, from: usize, cloexec: bool) -> Result<usize> {
-        let fd = self.0.free_from(from, FD_LIMIT).ok_or(EMFILE)?;
-        self.0.install(fd, file, cloexec);
+        let fd = self.0.borrow().free_from(from, FD_LIMIT).ok_or(EMFILE)?;
+        self.0.borrow_mut().install(fd, file, cloexec);
         Ok(fd)
     }
-    pub fn get(&self, n: usize) -> Result<&Rc<OpenFile>> {
-        self.0.get_ref(n).map_err(FsError::to_errno)
+    pub fn get(&self, n: usize) -> Result<Rc<OpenFile>> {
+        self.0.borrow().get(n).map_err(FsError::to_errno)
     }
     pub fn close(&mut self, n: usize) -> Result<()> {
-        self.0.close(n).map_err(FsError::to_errno)
+        self.0.borrow_mut().close(n).map_err(FsError::to_errno)
     }
     pub fn on_exec(&mut self) {
-        self.0.close_cloexec();
+        self.0.borrow_mut().close_cloexec();
     }
     pub fn dup(&mut self, old: usize, from: usize, cloexec: bool) -> Result<usize> {
         if from >= FD_LIMIT {
             return Err(EINVAL);
         }
-        self.add(self.get(old)?.clone(), from, cloexec)
+        self.add(self.get(old)?, from, cloexec)
     }
     pub fn dup3(&mut self, old: usize, new: usize, flags: usize) -> Result<usize> {
         if flags & !CLOEXEC != 0 {
@@ -232,17 +235,21 @@ impl Fds {
         if new >= FD_LIMIT {
             return Err(EBADF);
         }
-        self.0.dup3(old, new, flags != 0).map_err(FsError::to_errno)
+        self.0
+            .borrow_mut()
+            .dup3(old, new, flags != 0)
+            .map_err(FsError::to_errno)
     }
     pub fn fcntl(&mut self, fd: usize, cmd: usize, arg: usize) -> Result<usize> {
         let file = self.get(fd)?;
         match cmd {
             0 | 1030 => self.dup(fd, arg, cmd == 1030),
             1 => Ok(usize::from(
-                self.0.is_cloexec(fd).map_err(FsError::to_errno)?,
+                self.0.borrow().is_cloexec(fd).map_err(FsError::to_errno)?,
             )),
             2 => {
                 self.0
+                    .borrow_mut()
                     .set_cloexec(fd, arg & 1 != 0)
                     .map_err(FsError::to_errno)?;
                 Ok(0)
@@ -291,7 +298,7 @@ impl Fds {
         flags: usize,
         mode: usize,
     ) -> Result<usize> {
-        let fd = self.0.free_from(0, FD_LIMIT).ok_or(EMFILE)?;
+        let fd = self.0.borrow().free_from(0, FD_LIMIT).ok_or(EMFILE)?;
         let mut options = match flags & 3 {
             0 => OpenFlags::RDONLY,
             1 => OpenFlags::WRONLY,
@@ -335,7 +342,7 @@ impl Fds {
         }
         let node = fs.open(path, options, mode as u16 & 0o7777)?;
         let keep = flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY);
-        self.0.install(
+        self.0.borrow_mut().install(
             fd,
             OpenFile::new(Kind::Node(node), 0, keep),
             flags & CLOEXEC != 0,

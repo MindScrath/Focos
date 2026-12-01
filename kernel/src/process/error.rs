@@ -4,6 +4,7 @@ pub const EPERM: isize = 1;
 pub const ENOENT: isize = 2;
 pub const ESRCH: isize = 3;
 pub const EINTR: isize = 4;
+pub const ETIMEDOUT: isize = 110;
 pub const EIO: isize = 5;
 pub const E2BIG: isize = 7;
 pub const ENOEXEC: isize = 8;

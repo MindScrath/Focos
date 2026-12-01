@@ -54,7 +54,7 @@ async def console_session(cmd, exchange):
 
 
 def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None, deadlock=False,
-             drive_mode="readonly=on", exchange=()):
+             drive_mode="readonly=on", exchange=(), timeout=120):
     cmd = [
         "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
         "-m", memory, "-smp", "1", "-nographic", "-no-reboot", "-append", bootargs,
@@ -70,7 +70,7 @@ def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None,
             result = asyncio.run(console_session(cmd, exchange))
         else:
             result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, timeout=120, text=True, errors="replace")
+                                    stderr=subprocess.STDOUT, timeout=timeout, text=True, errors="replace")
     except subprocess.TimeoutExpired as error:
         write_log(log, version, cmd, (error.stdout or b"").decode(errors="replace"), "TIMEOUT")
         raise SystemExit(f"FAIL: QEMU timed out; see {log}") from error
@@ -95,11 +95,12 @@ def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None,
 
 def verify_processes(lines):
     for line in ("mm: user/kernel U bits, 32 shared COW pages, one private copy and reclamation PASS",
-                 "user: file private fixed and fork COW PASS", "timer: initial SIE=0 restored, pending delivered once",
+                 "timer: initial SIE=0 restored, pending delivered once",
                  "timer: initial SIE=1 restored, pending delivered once", "user: preempted",
                  "user: registers, TLS and FCSR restored", "user: atomic pipe writev",
                  "user: child groups and automatic reaping",
-                 "user: signal frame and timer PASS", "user: mmap pid and mkdir ABI PASS", "user: clone exit signal PASS",
+                 "user: signal frame and timer PASS", "user: file private fixed and fork COW PASS",
+                 "user: clone TLS and futex PASS", "user: mmap pid and mkdir ABI PASS", "user: clone exit signal PASS",
                  "user: stripped ELF PASS", "user: sparse ELF PASS", "user: shared ELF page and loader placement PASS",
                  "user: cross-suite exec PASS", "irq: masked unhandled user interrupt 1",
                  "user: large write PASS", "user: large writev PASS",
