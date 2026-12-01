@@ -10,6 +10,8 @@ pub mod nr {
     pub const SYMLINKAT: usize = 36;
     pub const LINKAT: usize = 37;
     pub const RENAMEAT: usize = 38;
+    pub const UMOUNT2: usize = 39;
+    pub const MOUNT: usize = 40;
     pub const STATFS: usize = 43;
     pub const FSTATFS: usize = 44;
     pub const FTRUNCATE: usize = 46;

@@ -234,6 +234,10 @@ impl FsClock {
     pub const fn new(now_timespec: fn() -> (i64, u32)) -> Self {
         Self { now_timespec }
     }
+
+    pub fn now_sec_ns(&self) -> (i64, u32) {
+        (self.now_timespec)()
+    }
 }
 
 impl Default for FsClock {

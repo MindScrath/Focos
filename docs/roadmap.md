@@ -15,7 +15,7 @@ FAT32 是基础与研究对象；Ext4 用于历史原版镜像。动态链接、
 | 里程碑 | 目标日期 | 完成时能看到什么 | 对应 Issue |
 | --- | --- | --- | --- |
 | **M0 底座瘦身重构** | 11/30（已完成） | `alloc` 堆、`fdt` 动态 128M/1G 内存、O(1) 页帧分配、简洁 Sv39 页表，官方入口接入 | [PR #64](https://github.com/MindScrath/Focos/pull/64)、[PR #69](https://github.com/MindScrath/Focos/pull/69) |
-| **M1 最小用户态垂直闭环** | 12/06 | 通用 Trap/Timer/Syscall + 进程/ELF/管道（[PR #72](https://github.com/MindScrath/Focos/pull/72) 已合入）+ `virtio-drivers`（[PR #71](https://github.com/MindScrath/Focos/pull/71) 已合入）+ 可读写 Ext4 与统一 VFS/FD 及用户态接入（[PR #74](https://github.com/MindScrath/Focos/pull/74)、[PR #77](https://github.com/MindScrath/Focos/pull/77) 已合入，`basic` 30/32）；待补齐 `basic` 挂载用例并输出原 11 组差距表 | `#5`、`#22`、`#7`、`#8` |
+| **M1 最小用户态垂直闭环** | 12/06 | 通用 Trap/Timer/Syscall + 进程/ELF/管道（[PR #72](https://github.com/MindScrath/Focos/pull/72)）+ `virtio-drivers`（[PR #71](https://github.com/MindScrath/Focos/pull/71)）+ Ext4/VFS/FD 与自研 FAT32 挂载（[PR #74](https://github.com/MindScrath/Focos/pull/74)、[PR #77](https://github.com/MindScrath/Focos/pull/77)，`basic` musl/glibc 均 **32/32**）；待输出原 11 组差距表 | `#5`、`#22`、`#7`、`#8` |
 | **M2 2025 兼容与工具冲刺** | 12/13 | `mmap`/`brk`/COW、动态链接/线程/信号、`smoltcp` 回环、原 11 组与 LTP 逐组冲刺、`vim`/`gcc`/`make` 闭环 | `#4`、`#23`、`#24`、`#25` |
 | **M3 VF2 真板与 FAT32/缓存** | 12/17 | VisionFive2 启动/UART/Timer/`visionfive2-sd`、自研 FAT32 重启校验、块缓存对照实验与图表 | `#2`、`#3`、`#6`、`#9` |
 | **M4 冻结与区域赛提交** | 12/20 | 队友独立复现、开源许可、设计/教学文档、演示与赛方 GitLab 提交（留至 12/24 缓冲） | `#10` |

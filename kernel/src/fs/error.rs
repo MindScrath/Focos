@@ -29,6 +29,8 @@ pub enum FsError {
     IllegalSeek,
     WouldBlock,
     CrossDevice,
+    NotBlockDevice,
+    NoDevice,
 }
 
 impl FsError {
@@ -41,9 +43,11 @@ impl FsError {
             Self::WouldBlock => 11,       // EAGAIN
             Self::NoMemory => 12,         // ENOMEM
             Self::PermissionDenied => 13, // EACCES
+            Self::NotBlockDevice => 15,   // ENOTBLK
             Self::Busy => 16,             // EBUSY
             Self::AlreadyExists => 17,    // EEXIST
             Self::CrossDevice => 18,      // EXDEV
+            Self::NoDevice => 19,         // ENODEV
             Self::NotADirectory => 20,    // ENOTDIR
             Self::IsADirectory => 21,     // EISDIR
             Self::InvalidInput => 22,     // EINVAL

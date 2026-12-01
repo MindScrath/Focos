@@ -812,7 +812,145 @@ fn check_mapped_file() {
     assert_eq!(&kept, b"kept");
     assert_eq!(call(57, fd, 0, 0), 0);
     assert_eq!(call(57, dir, 0, 0), 0);
+    check_vfat_mount();
     write(1, b"user: VFS and shared file mappings PASS\n");
+}
+
+fn check_vfat_mount() {
+    const CWD: usize = (-100isize) as usize;
+    let mount_call =
+        |src: &core::ffi::CStr, dst: &core::ffi::CStr, fstype: &core::ffi::CStr, flags: usize| {
+            syscall(
+                40,
+                [
+                    src.as_ptr() as usize,
+                    dst.as_ptr() as usize,
+                    fstype.as_ptr() as usize,
+                    flags,
+                    0,
+                    0,
+                ],
+            )
+        };
+    let umount_call = |dst: &core::ffi::CStr, flags: usize| {
+        syscall(39, [dst.as_ptr() as usize, flags, 0, 0, 0, 0])
+    };
+    assert_eq!(call(34, CWD, c"/vfat_mnt".as_ptr() as usize, 0o755), 0);
+    assert_eq!(call(34, CWD, c"/vfat_other".as_ptr() as usize, 0o755), 0);
+
+    // 负例：非块设备、缺失设备、缺失挂载点、未支持文件系统、未挂载目录卸载。
+    assert_eq!(mount_call(c"/dev/null", c"/vfat_mnt", c"vfat", 0), -15);
+    assert_eq!(mount_call(c"/dev/missing", c"/vfat_mnt", c"vfat", 0), -2);
+    assert_eq!(mount_call(c"/dev/vda2", c"/no_such_dir", c"vfat", 0), -2);
+    assert_eq!(mount_call(c"/dev/vda2", c"/vfat_mnt", c"unknownfs", 0), -19);
+    assert_eq!(mount_call(c"none", c"/vfat_mnt", c"unknownfs", 0), -19);
+    assert_eq!(mount_call(c"/dev/vda2", c"/vfat_mnt", c"vfat", 8), -22);
+    assert_eq!(umount_call(c"/vfat_mnt", 0), -22);
+    assert_eq!(umount_call(c"/no_such_dir", 0), -2);
+
+    // 正常挂载、重复挂载拒绝、statfs、LFN 与跨簇读写、busy 卸载拒绝、卸载与只读重挂载校验。
+    // 兼容 BusyBox mount 默认传入的 MS_SILENT (0x8000)。
+    assert_eq!(mount_call(c"/dev/vda2", c"/vfat_mnt", c"vfat", 0x8000), 0);
+    assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
+    assert_eq!(mount_call(c"/dev/vda2", c"/vfat_mnt", c"vfat", 0), 0);
+    assert_eq!(mount_call(c"/dev/vda2", c"/vfat_other", c"vfat", 0), -16);
+    let mut stats = [0u64; 15];
+    assert_eq!(
+        call(
+            43,
+            c"/vfat_mnt".as_ptr() as usize,
+            stats.as_mut_ptr() as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(stats[0], 0x4d44);
+    assert_eq!(
+        call(34, CWD, c"/vfat_mnt/sub_dir".as_ptr() as usize, 0o755),
+        0
+    );
+    let fd = syscall(
+        56,
+        [
+            CWD,
+            c"/vfat_mnt/sub_dir/long_file_name.txt".as_ptr() as usize,
+            0x42,
+            0o644,
+            0,
+            0,
+        ],
+    );
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    let payload = [0x4bu8; 1200];
+    assert_eq!(write(fd, &payload), 1200);
+    let map = syscall(222, [0, 4096, 3, 1, fd, 0]);
+    assert!(map > 0);
+    unsafe {
+        (map as *mut u8).write_volatile(b'V');
+    }
+    assert_eq!(umount_call(c"/vfat_mnt", 0), -16);
+    assert_eq!(call(215, map as usize, 4096, 0), 0);
+    assert_eq!(umount_call(c"/vfat_mnt", 0), -16);
+    assert_eq!(call(57, fd, 0, 0), 0);
+    assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
+
+    // 只读重挂载（带 MS_MGC_VAL | MS_SILENT | MS_RDONLY）并读回之前写入的字节。
+    assert_eq!(
+        mount_call(c"/dev/vda2", c"/vfat_mnt", c"vfat", 0xc0ed_8001),
+        0
+    );
+    assert_eq!(
+        syscall(
+            56,
+            [
+                CWD,
+                c"/vfat_mnt/sub_dir/long_file_name.txt".as_ptr() as usize,
+                2,
+                0,
+                0,
+                0,
+            ],
+        ),
+        -30
+    );
+    let rfd = syscall(
+        56,
+        [
+            CWD,
+            c"/vfat_mnt/sub_dir/long_file_name.txt".as_ptr() as usize,
+            0,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(rfd >= 0);
+    let mut readback = [0u8; 1200];
+    assert_eq!(read(rfd as usize, &mut readback), 1200);
+    assert_eq!(readback[0], b'V');
+    assert!(readback[1..].iter().all(|&b| b == 0x4b));
+    assert_eq!(call(57, rfd as usize, 0, 0), 0);
+
+    // 同一长文件名也应可通过其 8.3 短名读取。
+    let sfd = syscall(
+        56,
+        [
+            CWD,
+            c"/vfat_mnt/sub_dir/LONG_F~1.TXT".as_ptr() as usize,
+            0,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(sfd >= 0);
+    let mut sreadback = [0u8; 1200];
+    assert_eq!(read(sfd as usize, &mut sreadback), 1200);
+    assert_eq!(sreadback, readback);
+    assert_eq!(call(57, sfd as usize, 0, 0), 0);
+
+    assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
 }
 
 fn check_review_abi() {

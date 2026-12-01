@@ -4,10 +4,13 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::block::{BLOCK_SIZE, BlockDevice, BlockError, MemoryDisk};
+use crate::block::{BLOCK_SIZE, BlockDevice, BlockError, MemoryDisk, SparseBlockDevice};
 use crate::fs::error::FsError;
 use crate::fs::ext4::Ext4Fs;
-use crate::fs::vfs::{DevFs, Ext4Filesystem, FdTable, NullConsole, OpenFlags, SeekFrom, Vfs};
+use crate::fs::fat32::Fat32Fs;
+use crate::fs::vfs::{
+    DevFs, Ext4Filesystem, Fat32Filesystem, FdTable, NullConsole, OpenFlags, SeekFrom, Vfs,
+};
 
 struct VecDisk(Vec<u8>);
 
@@ -168,6 +171,198 @@ fn vfs_symlink_dotdot_trailing_slash_and_mount_boundaries() {
         Err(FsError::NotADirectory)
     );
     vfs.umount("/real/sub/child").unwrap();
+
+    vfs.umount("/dev").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}
+
+#[test]
+fn vfs_mount_on_case_insensitive_fat32_matches_host_inode_for_all_aliases() {
+    let (vfs, root_fs) = make_ext4_vfs();
+    vfs.mkdir("/", "/fat", 0o755).unwrap();
+    let fat_disk = Fat32Fs::format(SparseBlockDevice::new(67_072, 8192)).unwrap();
+    let fat_fs = Arc::new(Fat32Filesystem::new(Fat32Fs::mount(fat_disk).unwrap()));
+    vfs.mount("/fat", fat_fs).unwrap();
+
+    vfs.mkdir("/", "/fat/Data", 0o755).unwrap();
+    vfs.mkdir("/", "/fat/LongMountDir", 0o755).unwrap();
+    let under = vfs
+        .open(
+            "/",
+            "/fat/Data/under.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    under.write(b"under").unwrap();
+    drop(under);
+
+    // 挂载子文件系统到 /fat/Data（保留大小写拼写），再通过 /fat/data 访问和卸载。
+    let sub_disk = Fat32Fs::format(SparseBlockDevice::new(67_072, 8192)).unwrap();
+    let sub_fs = Arc::new(Fat32Filesystem::new(Fat32Fs::mount(sub_disk).unwrap()));
+    vfs.mount_existing_with("/", "/fat/Data", Some(1001), || Ok(sub_fs.clone()))
+        .unwrap();
+
+    let mounted = vfs
+        .open(
+            "/",
+            "/fat/Data/mounted.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    mounted.write(b"mounted").unwrap();
+    drop(mounted);
+
+    let alias = vfs
+        .open("/", "/fat/data/mounted.txt", OpenFlags::RDONLY, 0)
+        .unwrap();
+    let mut buf = [0u8; 7];
+    assert_eq!(alias.read(&mut buf).unwrap(), 7);
+    assert_eq!(&buf, b"mounted");
+    drop(alias);
+
+    assert_eq!(
+        vfs.stat("/", "/fat/data/under.txt", true),
+        Err(FsError::NotFound)
+    );
+    assert_eq!(
+        vfs.mount_existing_with("/", "/fat/data", Some(1002), || Ok(sub_fs.clone())),
+        Err(FsError::Busy.to_errno())
+    );
+    assert_eq!(vfs.rmdir("/", "/fat/data"), Err(FsError::Busy));
+    assert_eq!(vfs.unlink("/", "/fat/data"), Err(FsError::Busy));
+    assert_eq!(
+        vfs.read_dir("/", "/fat")
+            .unwrap()
+            .iter()
+            .filter(|e| e.name.eq_ignore_ascii_case("data"))
+            .count(),
+        1
+    );
+
+    vfs.umount_existing("/", "/fat/data", false).unwrap();
+    let restored = vfs
+        .open("/", "/fat/data/under.txt", OpenFlags::RDONLY, 0)
+        .unwrap();
+    let mut ubuf = [0u8; 5];
+    assert_eq!(restored.read(&mut ubuf).unwrap(), 5);
+    assert_eq!(&ubuf, b"under");
+    drop(restored);
+
+    // 8.3 短名别名同样受宿主 `(mount_id, ino)` 挂载点识别保护。
+    let sub_disk2 = Fat32Fs::format(SparseBlockDevice::new(67_072, 8192)).unwrap();
+    let sub_fs2 = Arc::new(Fat32Filesystem::new(Fat32Fs::mount(sub_disk2).unwrap()));
+    vfs.mount_existing_with("/", "/fat/LongMountDir", Some(1003), || Ok(sub_fs2))
+        .unwrap();
+    let child = vfs
+        .open(
+            "/",
+            "/fat/LONGMO~1/child.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    child.write(b"sfn").unwrap();
+    drop(child);
+    assert!(vfs.stat("/", "/fat/LongMountDir/child.txt", true).is_ok());
+
+    // 同一 inode 两个独立 O_APPEND FD 并发追加必须按同一锁内原子 EOF 顺序落盘。
+    let a1 = vfs
+        .open(
+            "/",
+            "/fat/LONGMO~1/append.txt",
+            OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::APPEND,
+            0o644,
+        )
+        .unwrap();
+    let a2 = vfs
+        .open(
+            "/",
+            "/fat/LongMountDir/append.txt",
+            OpenFlags::WRONLY | OpenFlags::APPEND,
+            0o644,
+        )
+        .unwrap();
+    assert_eq!(a1.write(b"FIRST").unwrap(), 5);
+    assert_eq!(a2.write(b"SECOND").unwrap(), 6);
+    drop(a1);
+    drop(a2);
+    let r = vfs
+        .open("/", "/fat/LongMountDir/append.txt", OpenFlags::RDONLY, 0)
+        .unwrap();
+    let mut abuf = [0u8; 11];
+    assert_eq!(r.read(&mut abuf).unwrap(), 11);
+    assert_eq!(&abuf, b"FIRSTSECOND");
+    drop(r);
+
+    vfs.umount_existing("/", "/fat/LONGMO~1", false).unwrap();
+
+    vfs.umount("/fat").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}
+
+#[test]
+fn devfs_block_device_sync_and_truncate_semantics() {
+    use crate::block::SharedBlockDevice;
+    use crate::fs::vfs::Filesystem;
+
+    struct CustomFlushDev {
+        flush_res: fn() -> Result<(), BlockError>,
+    }
+
+    impl SharedBlockDevice for CustomFlushDev {
+        fn read_only(&self) -> bool {
+            false
+        }
+        fn block_count(&self) -> u64 {
+            16
+        }
+        fn read_block(&self, _block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+            buffer.fill(0);
+            Ok(())
+        }
+        fn write_block(&self, _block: u64, _buffer: &[u8]) -> Result<(), BlockError> {
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), BlockError> {
+            (self.flush_res)()
+        }
+    }
+
+    let (vfs, root_fs) = make_ext4_vfs();
+    let dev_fs = Arc::new(DevFs::with_block_devices(
+        Arc::new(NullConsole),
+        vec![
+            (
+                "unsup".into(),
+                Arc::new(CustomFlushDev {
+                    flush_res: || Err(BlockError::Unsupported),
+                }),
+            ),
+            (
+                "iofail".into(),
+                Arc::new(CustomFlushDev {
+                    flush_res: || Err(BlockError::Io),
+                }),
+            ),
+        ],
+    ));
+    vfs.mount("/dev", dev_fs.clone()).unwrap();
+
+    let unsup_fd = vfs.open("/", "/dev/unsup", OpenFlags::RDWR, 0).unwrap();
+    assert_eq!(unsup_fd.sync(), Ok(()));
+    assert_eq!(
+        dev_fs.truncate(unsup_fd.ino(), 0),
+        Err(FsError::InvalidInput)
+    );
+    drop(unsup_fd);
+
+    let iofail_fd = vfs.open("/", "/dev/iofail", OpenFlags::RDWR, 0).unwrap();
+    assert_eq!(iofail_fd.sync(), Err(FsError::Io));
+    drop(iofail_fd);
 
     vfs.umount("/dev").unwrap();
     vfs.sync_all().unwrap();

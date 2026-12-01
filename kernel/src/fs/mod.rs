@@ -2,12 +2,14 @@
 
 pub mod error;
 pub mod ext4;
+pub mod fat32;
 pub mod vfs;
 
 pub use error::FsError;
 pub use ext4::{Ext4DirEntry, Ext4Fs, Ext4NodeKind, Ext4Stat, Ext4UnlinkOutcome, FsClock};
+pub use fat32::{Fat32DirEntry, Fat32Fs, Fat32Stat};
 pub use vfs::{
-    ConsoleIo, DevFs, DirEntry, Ext4Filesystem, FdTable, FileTime, Filesystem, FsStats, Metadata,
-    NodeKind, NullConsole, OpenFileDescription, OpenFlags, ProcFs, ProcStateProvider, SeekFrom,
-    Vfs,
+    ConsoleIo, DevFs, DirEntry, Ext4Filesystem, Fat32Filesystem, FdTable, FileTime, Filesystem,
+    FsStats, Metadata, NodeKind, NullConsole, OpenFileDescription, OpenFlags, ProcFs,
+    ProcStateProvider, SeekFrom, Vfs,
 };
