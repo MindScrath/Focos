@@ -961,6 +961,7 @@ fn check_thread_futex() {
     let tid = call(178, 0, 0, 0) as usize;
     assert_eq!(call(100, tid, headp, lenp), 0);
     assert_eq!(observed, head);
+    assert_eq!(list[0], observed);
     assert_eq!(call(100, i32::MAX as usize, headp, lenp), -3);
     assert_eq!(call(100, 0, headp, usize::MAX), -14);
     assert_eq!(call(99, previous, size, 0), 0);

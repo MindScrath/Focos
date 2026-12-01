@@ -23,7 +23,7 @@
 
 两套 libc 的线程用例通过比赛盘中的 `runtest.exe` 运行。它固定返回 1，验收按原版程序输出的 `START`、`Pass!` 和 `END` 核对，并检查中间有无错误。[冻结版测试驱动](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/libc-test/src/common/runtest.c)
 
-UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单独复测。QEMU 临时快照内补入[同版测试输入](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/scripts/unixbench/sort.src)，恢复两个脚本的执行位，核对脚本字节一致后运行原脚本。这条命令要求 27 个正数结果。
+UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单独复测。QEMU 临时快照内补入[同版测试输入](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/scripts/unixbench/sort.src)，恢复两个脚本的执行位，核对脚本字节一致后运行原脚本。该入口分别报告缺项和零计数，完整通过要求 27 个正数结果。`--groups shell-workers` 配合同一输入另外运行 8 和 16 路原始任务，每个任务结束才记一次，只验证完成个数。
 
 ## 怎样验收
 
