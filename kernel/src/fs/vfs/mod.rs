@@ -21,7 +21,7 @@ use crate::fs::ext4::FsClock;
 pub use ext4_adapter::Ext4Filesystem;
 pub use fat32_adapter::Fat32Filesystem;
 pub use fd::{FdTable, OpenFileDescription};
-pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider};
+pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider, RandomIo};
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 

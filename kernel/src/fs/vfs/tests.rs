@@ -368,3 +368,52 @@ fn devfs_block_device_sync_and_truncate_semantics() {
     vfs.sync_all().unwrap();
     root_fs.unmount().unwrap();
 }
+
+/// 计数熵源：不注册时目录里没有 `urandom`，注册后每次读给出递增字节。
+struct CountingRandom(u8);
+
+impl crate::fs::RandomIo for CountingRandom {
+    fn fill(&self, buf: &mut [u8]) -> bool {
+        buf.fill(self.0);
+        true
+    }
+}
+
+#[test]
+fn devfs_urandom_only_present_with_source() {
+    let (vfs, root_fs) = make_ext4_vfs();
+    vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
+        .unwrap();
+    assert_eq!(
+        vfs.open("/", "/dev/urandom", OpenFlags::RDONLY, 0).err(),
+        Some(FsError::NotFound)
+    );
+    assert!(
+        !vfs.read_dir("/", "/dev")
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "urandom")
+    );
+    vfs.umount("/dev").unwrap();
+
+    let dev_fs =
+        Arc::new(DevFs::new(Arc::new(NullConsole)).with_random(Arc::new(CountingRandom(0x5a))));
+    vfs.mount("/dev", dev_fs).unwrap();
+    let names: Vec<_> = vfs
+        .read_dir("/", "/dev")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(names.iter().any(|name| name == "urandom"));
+
+    let file = vfs.open("/", "/dev/urandom", OpenFlags::RDONLY, 0).unwrap();
+    let mut buf = [0u8; 4];
+    assert_eq!(file.read(&mut buf), Ok(4));
+    assert_eq!(buf, [0x5a; 4]);
+    drop(file);
+
+    vfs.umount("/dev").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}

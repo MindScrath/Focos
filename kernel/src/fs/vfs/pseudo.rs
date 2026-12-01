@@ -14,6 +14,7 @@ const DEV_ROOT_INO: u64 = 1;
 const DEV_NULL_INO: u64 = 2;
 const DEV_ZERO_INO: u64 = 3;
 const DEV_CONSOLE_INO: u64 = 4;
+const DEV_URANDOM_INO: u64 = 5;
 const DEV_BLOCK_INO_BASE: u64 = 16;
 
 /// 控制台 I/O 回调接口，用于隔离 `/dev/console` 与底层架构/驱动。
@@ -22,6 +23,11 @@ pub trait ConsoleIo: Send + Sync {
     fn read_ready(&self) -> bool;
     fn read(&self, buf: &mut [u8]) -> Result<usize, FsError>;
     fn write(&self, data: &[u8]) -> Result<usize, FsError>;
+}
+
+/// `/dev/urandom` 的随机源回调接口。返回 `false` 表示熵池不可用。
+pub trait RandomIo: Send + Sync {
+    fn fill(&self, buf: &mut [u8]) -> bool;
 }
 
 /// 默认无输入、丢弃输出的占位控制台（供 host 单测或早期启动使用）。
@@ -41,9 +47,11 @@ impl ConsoleIo for NullConsole {
     }
 }
 
-/// `/dev` 伪文件系统：提供 `null`、`zero`、`console`、`tty` 及注册的块设备节点。
+/// `/dev` 伪文件系统：提供 `null`、`zero`、`console`、`tty`、可选的 `urandom`
+/// 及注册的块设备节点。未注册随机源时不暴露 `urandom`，避免给出伪造的随机数。
 pub struct DevFs {
     console: Arc<dyn ConsoleIo>,
+    random: Option<Arc<dyn RandomIo>>,
     block_devices: Vec<(String, Arc<dyn SharedBlockDevice>)>,
 }
 
@@ -51,6 +59,7 @@ impl DevFs {
     pub fn new(console: Arc<dyn ConsoleIo>) -> Self {
         Self {
             console,
+            random: None,
             block_devices: Vec::new(),
         }
     }
@@ -61,8 +70,15 @@ impl DevFs {
     ) -> Self {
         Self {
             console,
+            random: None,
             block_devices,
         }
+    }
+
+    /// 注册 `/dev/urandom` 的随机源。未调用时该节点不存在。
+    pub fn with_random(mut self, random: Arc<dyn RandomIo>) -> Self {
+        self.random = Some(random);
+        self
     }
 
     fn block_slot(&self, ino: u64) -> Option<(&str, &Arc<dyn SharedBlockDevice>)> {
@@ -116,6 +132,9 @@ impl Filesystem for DevFs {
             DEV_NULL_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666)),
             DEV_ZERO_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666)),
             DEV_CONSOLE_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020620)),
+            DEV_URANDOM_INO if self.random.is_some() => {
+                Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666))
+            }
             _ => {
                 let (_, dev) = self.block_slot(ino).ok_or(FsError::NotFound)?;
                 let mut meta = Self::dev_meta(ino, NodeKind::BlockDevice, 0o060660);
@@ -136,6 +155,7 @@ impl Filesystem for DevFs {
             "null" => DEV_NULL_INO,
             "zero" => DEV_ZERO_INO,
             "console" | "tty" => DEV_CONSOLE_INO,
+            "urandom" if self.random.is_some() => DEV_URANDOM_INO,
             other => {
                 let Some(idx) = self.block_devices.iter().position(|(n, _)| n == other) else {
                     return Ok(None);
@@ -182,6 +202,13 @@ impl Filesystem for DevFs {
                 name: "tty".to_string(),
             },
         ];
+        if self.random.is_some() {
+            entries.push(DirEntry {
+                ino: DEV_URANDOM_INO,
+                kind: NodeKind::CharDevice,
+                name: "urandom".to_string(),
+            });
+        }
         for (idx, (name, _)) in self.block_devices.iter().enumerate() {
             entries.push(DirEntry {
                 ino: DEV_BLOCK_INO_BASE + idx as u64,
@@ -200,6 +227,15 @@ impl Filesystem for DevFs {
                 Ok(buf.len())
             }
             DEV_CONSOLE_INO => self.console.read(buf),
+            DEV_URANDOM_INO => {
+                let Some(random) = self.random.as_ref() else {
+                    return Err(FsError::NotFound);
+                };
+                if !random.fill(buf) {
+                    return Err(FsError::Io);
+                }
+                Ok(buf.len())
+            }
             DEV_ROOT_INO => Err(FsError::IsADirectory),
             _ => {
                 let (_, dev) = self.block_slot(ino).ok_or(FsError::NotFound)?;
