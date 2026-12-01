@@ -76,3 +76,12 @@
 | `elf` | `0.8.0` | [cole14/rust-elf](https://github.com/cole14/rust-elf) | MIT OR Apache-2.0 | 解析 ELF 程序头、节头与解释器 |
 | `rand_chacha` | `0.3.1` | [rust-random/rand](https://github.com/rust-random/rand) | MIT OR Apache-2.0 | 用设备树随机种子提供用户启动随机数与 getrandom |
 | `rsext4` | `0.9.2` | [Starry-OS/rsext4](https://github.com/Starry-OS/rsext4) | Apache-2.0 | 可读写 Ext4 文件系统后端（#22） |
+
+## 宿主侧 Python 工具依赖
+
+以下包只在宿主上用于只读解析镜像，不进入内核构建产物。CI 不安装它们，相关脚本属于人工取证工具。
+
+| 包 | 锁定版本 | 上游来源 | 许可证 | 用途 |
+| --- | --- | --- | --- | --- |
+| `ext4` | `1.4.1` | [Eeems/python-ext4](https://github.com/Eeems/python-ext4) | MIT | `scripts/tool_inventory.py`、`scripts/net_inventory.py` 只读解析裸 ext4 镜像；传递依赖 `cachetools`、`crcmod` |
+

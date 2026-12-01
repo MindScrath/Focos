@@ -13,10 +13,12 @@
 
 ```bash
 # 下载后先校验压缩包，再解压；-k 保留 .xz
-sha256sum sdcard-rv.img.xz                     # 2b59aee4…，与 release 元数据一致
+sha256sum sdcard-rv.img.xz
+# 2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087，与 release 元数据一致
 xz -dk sdcard-rv.img.xz
 
-sha256sum alpine-linux-riscv64-ext4fs.img.xz   # 0def50e343fa287b86c89346b53a835405c300fe45744a664833a4fbdb378a1c，本次下载后计算
+sha256sum alpine-linux-riscv64-ext4fs.img.xz
+# 0def50e343fa287b86c89346b53a835405c300fe45744a664833a4fbdb378a1c，本次下载后计算
 xz -dk alpine-linux-riscv64-ext4fs.img.xz
 ```
 
@@ -26,7 +28,7 @@ xz -dk alpine-linux-riscv64-ext4fs.img.xz
 
 ## 清点脚本怎么跑
 
-需要 Python 3.11 以上和 `ext4` 包。本次验证的环境是 **Python 3.13.14**（MSC v.1944 64 bit）加 **ext4 1.4.1**：
+需要 Python 3.11 以上和 `ext4` 包。本次验证的环境是 **Python 3.13.14**（MSC v.1944 64 bit）加 **ext4 1.4.1**（MIT，上游 [Eeems/python-ext4](https://github.com/Eeems/python-ext4)，登记在 [`docs/references.md`](../references.md)）。版本不锁死会读到不一样的目录项解析结果，复跑请用同一版：
 
 ```bash
 python -m pip install ext4==1.4.1
