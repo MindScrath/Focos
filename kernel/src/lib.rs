@@ -10,6 +10,7 @@ pub mod drivers;
 pub mod fs;
 pub mod hal;
 pub mod mm;
+pub mod net;
 pub mod platform;
 #[cfg(target_arch = "riscv64")]
 pub mod process;

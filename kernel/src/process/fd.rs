@@ -24,6 +24,8 @@ enum Kind {
     Node(Arc<OpenFileDescription>),
     ReadPipe(Rc<RefCell<Pipe>>),
     WritePipe(Rc<RefCell<Pipe>>),
+    /// 多个 FD 可以指向同一个连接（dup、fork、accept），最后一个引用关闭时才拆栈。
+    Socket(Rc<crate::net::Socket>),
 }
 
 pub struct OpenFile {
@@ -45,6 +47,15 @@ impl Drop for OpenFile {
 impl OpenFile {
     pub fn is_console_input(&self) -> bool {
         matches!(&self.kind, Kind::Node(f) if f.readable() && f.console_io().is_some())
+    }
+    pub fn is_socket(&self) -> bool {
+        matches!(&self.kind, Kind::Socket(_))
+    }
+    pub fn socket(&self) -> Result<&Rc<crate::net::Socket>> {
+        match &self.kind {
+            Kind::Socket(socket) => Ok(socket),
+            _ => Err(ENOTSOCK),
+        }
     }
     pub fn pipe_space(&self) -> Option<Result<usize>> {
         let Kind::WritePipe(pipe) = &self.kind else {
@@ -78,6 +89,16 @@ impl OpenFile {
                 (if p.bytes.len() < PIPE_BUF { write } else { 0 })
                     | (if p.reader { 0 } else { ERR })
             }
+            Kind::Socket(socket) => {
+                let mut events = 0;
+                if requested & read != 0 && socket.read_ready() {
+                    events |= read;
+                }
+                if requested & write != 0 {
+                    events |= write;
+                }
+                events
+            }
         };
         available & (requested | HUP | ERR)
     }
@@ -108,6 +129,7 @@ impl OpenFile {
                 let p = p.borrow();
                 !p.bytes.is_empty() || !p.writer
             }
+            Kind::Socket(socket) => socket.read_ready(),
             _ => true,
         }
     }
@@ -125,6 +147,7 @@ impl OpenFile {
                 }
                 Ok(n)
             }
+            Kind::Socket(socket) => socket.read(dst),
             _ => Err(EBADF),
         }
     }
@@ -145,6 +168,7 @@ impl OpenFile {
                 p.bytes.extend(&data[..n]);
                 Ok(n)
             }
+            Kind::Socket(socket) => socket.write(data, None),
             _ => Err(EBADF),
         }
     }
@@ -169,6 +193,7 @@ impl OpenFile {
         match &self.kind {
             Kind::Node(f) => f.stats().map_err(FsError::to_errno),
             Kind::ReadPipe(_) | Kind::WritePipe(_) => Ok(FsStats::pseudo(0x50495045, 4, false)),
+            Kind::Socket(_) => Ok(FsStats::pseudo(0x534f434b, 4, false)),
         }
     }
 
@@ -176,6 +201,11 @@ impl OpenFile {
         let (dev, ino, kind) = match &self.kind {
             Kind::Node(f) => return f.stat().map_err(FsError::to_errno),
             Kind::ReadPipe(p) | Kind::WritePipe(p) => (4, p.borrow().ino, NodeKind::Fifo),
+            Kind::Socket(_) => (
+                4,
+                NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
+                NodeKind::Socket,
+            ),
         };
         Ok(Metadata {
             dev,
@@ -284,6 +314,17 @@ impl Fds {
             }
         }
     }
+    /// 把新建的 socket 装进空闲 FD。
+    pub fn socket(&mut self, socket: Rc<crate::net::Socket>, cloexec: bool) -> Result<usize> {
+        let fd = self.0.free_from(0, FD_LIMIT).ok_or(EMFILE)?;
+        self.0.install(
+            fd,
+            OpenFile::new(Kind::Socket(socket), 0o0140777, 0),
+            cloexec,
+        );
+        Ok(fd)
+    }
+
     pub fn open(
         &mut self,
         fs: &BootVolume,
