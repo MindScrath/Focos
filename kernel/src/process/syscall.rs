@@ -126,7 +126,12 @@ impl Scheduler {
                 if target.is_empty() {
                     return Err(ENOENT);
                 }
-                let cwd = task.cwd.directory_path().map_err(FsError::to_errno)?;
+                let cwd = task
+                    .fs_context
+                    .borrow()
+                    .cwd
+                    .directory_path()
+                    .map_err(FsError::to_errno)?;
                 task.files
                     .vfs
                     .umount_existing(&cwd, &target, b & UMOUNT_NOFOLLOW != 0)
@@ -1172,7 +1177,12 @@ fn mount_fs(
         return Err(ENOENT);
     }
 
-    let cwd = task.cwd.directory_path().map_err(FsError::to_errno)?;
+    let cwd = task
+        .fs_context
+        .borrow()
+        .cwd
+        .directory_path()
+        .map_err(FsError::to_errno)?;
     let vfs = &task.files.vfs;
     let blk = vfs
         .open_block_device(&cwd, &source_raw)
