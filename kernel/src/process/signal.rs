@@ -29,15 +29,20 @@ impl Info {
         }
     }
     pub fn child(pid: usize, status: i32) -> Self {
+        let (code, value) = if status == 0xffff {
+            (6, 18) // CLD_CONTINUED, SIGCONT
+        } else if status & 0xff == 0x7f {
+            (5, status >> 8) // CLD_STOPPED
+        } else if status & 0x7f == 0 {
+            (1, status >> 8)
+        } else {
+            (2, status & 0x7f)
+        };
         Self {
             sig: super::SIGCHLD,
-            code: if status & 0x7f == 0 { 1 } else { 2 },
+            code,
             sender: pid,
-            value: if status & 0x7f == 0 {
-                (status >> 8) as usize
-            } else {
-                status as usize & 0x7f
-            },
+            value: value as usize,
         }
     }
     pub fn fault(sig: usize, address: usize) -> Self {
@@ -112,6 +117,26 @@ pub(super) struct GroupSignals {
     deadline: Option<u64>,
     interval: u64,
     pub stopped: bool,
+    pub wait_status: Option<i32>,
+    pub parent_notice: Option<i32>,
+}
+
+impl GroupSignals {
+    fn set_stopped(&mut self, stopped: bool, status: i32) {
+        if self.stopped != stopped {
+            self.stopped = stopped;
+            self.wait_status = Some(status);
+            self.parent_notice = Some(status);
+        }
+    }
+
+    fn resume_for(&mut self, sig: usize) {
+        if sig == 18 {
+            self.set_stopped(false, 0xffff);
+        } else if sig == 9 {
+            self.stopped = false;
+        }
+    }
 }
 
 fn duration(sec: i64, sub: i64, scale: u64, frequency: u64) -> Result<u64> {
@@ -164,7 +189,7 @@ impl Task {
     pub(super) fn queue_group_signal(&self, info: Info) -> Result<()> {
         let mut group = self.group_signals.borrow_mut();
         if matches!(info.sig, 9 | 18) {
-            group.stopped = false;
+            group.resume_for(info.sig);
             for s in 19..=22 {
                 group.pending.discard(s);
             }
@@ -188,9 +213,19 @@ impl Task {
             self.claimed = self.take_signal(sig);
         }
     }
-    pub(super) fn next_signal(&self) -> Option<usize> {
-        let mask = self.pending_mask() & !self.signal_mask;
-        (1..=64).find(|&sig| mask & bit(sig) != 0 && !self.ignores(sig))
+    pub(super) fn next_signal(&mut self) -> Option<usize> {
+        let mut mask = self.pending_mask() & !self.signal_mask;
+        let mut next = None;
+        while mask != 0 {
+            let sig = mask.trailing_zeros() as usize + 1;
+            if self.ignores(sig) {
+                self.discard_signal(sig);
+            } else if next.is_none() {
+                next = Some(sig);
+            }
+            mask &= mask - 1;
+        }
+        next
     }
     pub(super) fn take_matching(&mut self, mask: u64) -> Option<Info> {
         let found = self.pending_mask() & mask;
@@ -286,7 +321,12 @@ impl Task {
                 return;
             }
             Wait::Pending(Pending::Write(_)) if restart => return,
-            Wait::Pending(Pending::Poll(p)) => p.interrupt(self),
+            Wait::Pending(Pending::Poll(p)) => {
+                if let Err(error) = p.interrupt(self, hz) {
+                    self.finish(-error);
+                    return;
+                }
+            }
             Wait::Until(end, rem) if *rem != 0 => {
                 let b = pair(end.saturating_sub(hal::read_time()), 1_000_000_000, hz);
                 if self.memory.borrow().write(*rem, &b).is_err() {
@@ -354,7 +394,9 @@ impl Task {
         let act = self.signal_action(sig);
         if act.handler == 0 {
             if (19..=22).contains(&sig) {
-                self.group_signals.borrow_mut().stopped = true;
+                self.group_signals
+                    .borrow_mut()
+                    .set_stopped(true, (sig as i32) << 8 | 0x7f);
                 return None;
             }
             return Some(sig as i32);
@@ -508,7 +550,7 @@ impl Scheduler {
                     }
                 } else {
                     if matches!(sig, 9 | 18) {
-                        t.group_signals.borrow_mut().stopped = false;
+                        t.group_signals.borrow_mut().resume_for(sig as usize);
                     }
                     t.queue_thread_signal(info)?;
                 }
