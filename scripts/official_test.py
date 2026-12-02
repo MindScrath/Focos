@@ -22,6 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 FIRMWARE = Path("/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin")
 LOADER_VARIABLES = {"LD_LIBRARY_PATH", "NIX_LD", "NIX_LD_LIBRARY_PATH"}
 IMAGE_SHA = "95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8"
+OFFICIAL_SUITES = ("musl", "glibc")
+OFFICIAL_GROUPS = ("basic", "busybox", "lua", "libctest", "libcbench", "iozone",
+                   "unixbench", "lmbench", "iperf", "netperf", "cyclictest", "ltp")
 
 
 def digest(path):
@@ -316,7 +319,15 @@ def prepare():
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=3600)
+    parser.add_argument("--groups", nargs="+", choices=("all", *OFFICIAL_GROUPS))
+    parser.add_argument("--suites", nargs="+", choices=OFFICIAL_SUITES)
     args = parser.parse_args()
+    if args.groups is not None:
+        args.groups = list(dict.fromkeys(args.groups))
+        if "all" in args.groups and len(args.groups) > 1:
+            parser.error("不能同时指定 all 和具体测试组")
+    if args.suites is not None:
+        args.suites = list(dict.fromkeys(args.suites))
     try:
         image = args.image.resolve(strict=True)
     except (RuntimeError, OSError) as exc:
@@ -388,6 +399,10 @@ def run(args, image, out, record):
            "-drive", "file=" + str(private_image).replace(",", ",,") + ",if=none,format=raw,id=x0,snapshot=on",
            "-device", "virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
            "-device", "virtio-net-device,netdev=net", "-netdev", "user,id=net", "-rtc", "base=utc"]
+    bootargs = " ".join(f"focos.{name}={','.join(record[name])}"
+                        for name in ("suites", "groups") if name in record)
+    if bootargs:
+        cmd.extend(["-append", bootargs])
     record["command"] = cmd
     with (out / "qemu.stderr").open("xb") as err:
         version = probe_version([cmd[0], "--version"], err)
@@ -421,6 +436,9 @@ def main():
         raise
 
     record = {"image": str(image), "timeout_seconds": args.timeout, "build": ["make", "build"]}
+    for name in ("suites", "groups"):
+        if (selection := getattr(args, name)) is not None:
+            record[name] = selection
     code = 1
     cleanup_failed = False
     try:

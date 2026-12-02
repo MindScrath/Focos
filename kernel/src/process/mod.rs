@@ -1227,18 +1227,43 @@ pub unsafe fn run(
     });
     let result = sched.run();
     sched.timer.stop();
+    let reaped_bg = sched.ready.len() + sched.blocked.len();
+    for task in sched
+        .ready
+        .drain(..)
+        .chain(sched.blocked.drain(..).map(|(task, _)| task))
+    {
+        if Rc::strong_count(&task.memory) == 1 {
+            task.files.shm.detach_all(&mut task.memory.borrow_mut());
+        }
+    }
+    sched.zombies.clear();
+    if reaped_bg > 0 {
+        hal::console_write_fmt(format_args!(
+            "FocOS cleanup: reaped {reaped_bg} background tasks\n"
+        ));
+    }
     hal::console_write_fmt(format_args!(
         "FocOS tasks: preemptions={}\n",
         sched.preemptions
     ));
     drop(sched);
     runtime::clear_tgids();
-    files.mappings.reap()?;
+    let reap_result = files.mappings.reap();
     files.shm.clear_all();
-    assert_eq!(
-        before,
-        mm::available_frames(),
-        "process frames not reclaimed"
-    );
+    if let Err(errno) = reap_result {
+        hal::console_write_fmt(format_args!(
+            "FocOS cleanup: file mapping reap failed errno={errno}\n"
+        ));
+    }
+    let after = mm::available_frames();
+    if before != after {
+        hal::console_write_fmt(format_args!(
+            "FocOS cleanup: frame leak before={before} after={after}\n"
+        ));
+    }
+    if before != after || reap_result.is_err() {
+        return Err(FsError::Busy.to_errno());
+    }
     result
 }

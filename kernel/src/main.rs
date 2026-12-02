@@ -25,6 +25,22 @@ use focos_kernel::{hal, mm, platform};
 
 static BOOT_TIMEBASE_HZ: AtomicU64 = AtomicU64::new(0);
 
+const ALL_OFFICIAL_SUITES: &[&str] = &["musl", "glibc"];
+const ALL_OFFICIAL_GROUPS: &[&str] = &[
+    "basic",
+    "busybox",
+    "lua",
+    "libctest",
+    "libcbench",
+    "iozone",
+    "unixbench",
+    "lmbench",
+    "iperf",
+    "netperf",
+    "cyclictest",
+    "ltp",
+];
+
 /// 提供给文件系统层的时间戳回调：优先使用 RTC 实时时间，无 RTC 时退化为单调时钟，保证增量 `make` 语义。
 fn kernel_fs_timespec() -> (i64, u32) {
     let ns = process::runtime::realtime_ns().unwrap_or_else(|| {
@@ -266,6 +282,7 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                             .expect("mount /dev/shm");
                         run_init(
                             &BootVolume::new(vfs.clone()),
+                            &vfs,
                             &boot.bootargs,
                             boot.timebase_hz,
                         );
@@ -332,12 +349,54 @@ fn basic_nonexec_wrapper_cmd(suite: &str) -> String {
     )
 }
 
-fn run_init(root: &BootVolume, bootargs: &str, frequency: u64) {
+fn reset_group_environment(vfs: &Vfs) -> Result<(), FsError> {
+    vfs.umount_mounts_except(&["/", "/dev", "/proc", "/tmp", "/dev/shm"])?;
+    vfs.umount("/dev/shm")?;
+    vfs.umount("/tmp")?;
+    let clock = FsClock::new(kernel_fs_timespec);
+    vfs.mount("/tmp", Arc::new(TmpFs::with_clock(5, clock)))?;
+    vfs.mount("/dev/shm", Arc::new(TmpFs::with_clock(6, clock)))
+}
+
+fn select_official<'a>(csv: &'a str, allowed: &[&str], name: &str) -> Vec<&'a str> {
+    let mut selected = Vec::new();
+    for value in csv.split(',') {
+        assert!(
+            allowed.contains(&value),
+            "unknown official {name}: {value:?}"
+        );
+        if !selected.contains(&value) {
+            selected.push(value);
+        }
+    }
+    selected
+}
+
+fn run_init(root: &BootVolume, vfs: &Vfs, bootargs: &str, frequency: u64) {
     let words = boot_words(bootargs);
     let mut parts = words.splitn(2, |word| word == "--");
     let options = parts.next().unwrap_or_default();
     let user_args = parts.next().unwrap_or_default();
     let option = |name: &str| options.iter().find_map(|word| word.strip_prefix(name));
+    let init = option("init=");
+    let repeats = option("focos.repeat-init=").map_or(1, |value| {
+        assert!(init.is_some(), "focos.repeat-init requires init=");
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n >= 1)
+            .expect("focos.repeat-init must be a positive integer")
+    });
+    let suites = option("focos.suites=").map_or_else(
+        || ALL_OFFICIAL_SUITES.to_vec(),
+        |csv| select_official(csv, ALL_OFFICIAL_SUITES, "suite"),
+    );
+    let groups_option = option("focos.groups=");
+    let groups = match groups_option {
+        None => vec!["basic"],
+        Some("all") => ALL_OFFICIAL_GROUPS.to_vec(),
+        Some(csv) => select_official(csv, ALL_OFFICIAL_GROUPS, "group"),
+    };
     let trace = options.iter().any(|a| a == "focos.trace");
     if options.iter().any(|a| a == "focos.check-mm") {
         process::check_user_memory();
@@ -358,52 +417,97 @@ fn run_init(root: &BootVolume, bootargs: &str, frequency: u64) {
                 frequency,
                 trace,
             )
-        }
-        .unwrap_or_else(|e| panic!("cannot run {path}: errno {e}"));
+        }?;
         if status & 127 != 0 {
             hal::console_write_fmt(format_args!("FocOS init signal={}\n", status & 127));
         } else {
             hal::console_write_fmt(format_args!("FocOS init exit={}\n", status >> 8));
         }
-        status == 0
+        Ok(status)
     };
-    if let Some(path) = option("init=") {
+    if let Some(path) = init {
         let mut args = vec![path.to_string()];
         args.extend_from_slice(user_args);
-        assert!(
-            launch(path, args, option("cwd=").unwrap_or("/")),
-            "init failed"
-        );
+        for round in 1..=repeats {
+            let result = launch(path, args.clone(), option("cwd=").unwrap_or("/"));
+            reset_group_environment(vfs)
+                .unwrap_or_else(|err| panic!("init cleanup failed after round {round}: {err:?}"));
+            let status = result.unwrap_or_else(|e| panic!("cannot run {path}: errno {e}"));
+            assert_eq!(status, 0, "init failed");
+        }
     } else if exists("/init") {
-        assert!(launch("/init", vec!["/init".into()], "/"), "init failed");
+        let status = launch("/init", vec!["/init".into()], "/")
+            .unwrap_or_else(|e| panic!("cannot run /init: errno {e}"));
+        assert_eq!(status, 0, "init failed");
     } else {
-        // 固定比赛盘没有 /init；按原版 basic 组入口依次调用镜像自带的 shell。
-        let mut ok = true;
+        let mut ran = 0;
+        let mut ok_count = 0;
+        let mut fail_count = 0;
         let mut launched = false;
-        for (dir, suite) in [("/musl", "musl"), ("/glibc", "glibc")] {
-            let script = format!("{dir}/basic_testcode.sh");
-            if exists(&script) {
-                let shell = format!("{dir}/busybox");
-                let inner = format!("{dir}/basic/run-all.sh");
-                if exists(&inner) && !root.is_executable_file(&inner).unwrap_or(false) {
-                    // 固定比赛盘上的 basic/run-all.sh 为 0644：保持 execve 严格权限校验不变，默认入口改用 sh 读取执行。
-                    let cmd = basic_nonexec_wrapper_cmd(suite);
-                    ok &= launch(
-                        &shell,
-                        vec![shell.clone(), "sh".into(), "-c".into(), cmd],
-                        dir,
-                    );
-                } else {
-                    ok &= launch(&shell, vec![shell.clone(), "sh".into(), script], dir);
+        for suite in suites {
+            let dir = format!("/{suite}");
+            let shell = format!("{dir}/busybox");
+            for group in &groups {
+                let script = format!("{dir}/{group}_testcode.sh");
+                if !exists(&script) {
+                    hal::console_write_fmt(format_args!(
+                        "FocOS group missing {suite}/{group} script={script}\n"
+                    ));
+                    fail_count += 1;
+                    continue;
                 }
+                let mut args = vec![shell.clone(), "sh".into(), script.clone()];
+                if *group == "basic" {
+                    let inner = format!("{dir}/basic/run-all.sh");
+                    if exists(&inner) && !root.is_executable_file(&inner).unwrap_or(false) {
+                        // 固定比赛盘的 run-all.sh 为 0644，由 shell 读取执行。
+                        args[2] = "-c".into();
+                        args.push(basic_nonexec_wrapper_cmd(suite));
+                    }
+                }
+                hal::console_write_fmt(format_args!(
+                    "FocOS group start {suite}/{group} script={script}\n"
+                ));
                 launched = true;
+                ran += 1;
+                let result = launch(&shell, args, &dir);
+                match result {
+                    Ok(status) => hal::console_write_fmt(format_args!(
+                        "FocOS group done {suite}/{group} status={status}\n"
+                    )),
+                    Err(errno) => hal::console_write_fmt(format_args!(
+                        "FocOS group error {suite}/{group} script={script} errno={errno}\n"
+                    )),
+                }
+                if result == Ok(0) {
+                    ok_count += 1;
+                } else {
+                    fail_count += 1;
+                }
+                let cleanup = reset_group_environment(vfs);
+                // process::run 使用 EBUSY 报告任务资源未完成回收。
+                if let Some(err) = cleanup
+                    .err()
+                    .or_else(|| (result == Err(FsError::Busy.to_errno())).then_some(FsError::Busy))
+                {
+                    hal::console_write_fmt(format_args!(
+                        "FocOS cleanup failed after {suite}/{group}: {err:?}; stopping remaining groups\n"
+                    ));
+                    panic!("group cleanup failed after {suite}/{group}");
+                }
             }
         }
         assert!(
             launched,
-            "Ext4 boot volume has no init or basic shell script"
+            "Ext4 boot volume has no init or official test script"
         );
-        assert!(ok, "basic shell exited unsuccessfully");
+        if groups_option.is_some() {
+            hal::console_write_fmt(format_args!(
+                "FocOS groups summary: ran={ran} ok={ok_count} failed={fail_count}\n"
+            ));
+        } else {
+            assert!(fail_count == 0, "basic shell exited unsuccessfully");
+        }
     }
 }
 

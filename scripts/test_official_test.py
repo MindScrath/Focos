@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 from pathlib import Path
@@ -9,6 +10,80 @@ import unittest
 from unittest.mock import patch
 
 from official_test import child, run_serial
+
+
+class SelectionTests(unittest.TestCase):
+    def test_selections_reach_qemu_and_run_record(self):
+        probe = """
+import sys
+from pathlib import Path
+import official_test as runner
+runner.FIRMWARE = Path(sys.argv.pop(1))
+runner.IMAGE_SHA = runner.digest(Path(sys.argv[2]))
+sys.exit(runner.main())
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image, firmware = root / "image", root / "bios"
+            image.touch()
+            firmware.touch()
+            tools = {
+                "make": '#!/bin/sh\nd="$CARGO_TARGET_DIR/riscv64gc-unknown-none-elf/release"\n'
+                        'mkdir -p "$d" && touch "$d/focos-kernel"\n',
+                "qemu-system-riscv64": '#!/bin/sh\nprintf "%s\\n" "$@"\n',
+                "rustc": "#!/bin/sh\necho fixture\n",
+                "cargo": "#!/bin/sh\necho fixture\n",
+            }
+            for name, script in tools.items():
+                tool = root / name
+                tool.write_text(script)
+                tool.chmod(0o755)
+            cases = (
+                ([], {}, None),
+                (["--groups", "basic", "busybox", "--suites", "musl"],
+                 {"groups": ["basic", "busybox"], "suites": ["musl"]},
+                 "focos.suites=musl focos.groups=basic,busybox"),
+                (["--groups", "all"], {"groups": ["all"]}, "focos.groups=all"),
+                (["--groups", "busybox", "lua", "busybox", "--suites", "glibc", "musl", "glibc"],
+                 {"groups": ["busybox", "lua"], "suites": ["glibc", "musl"]},
+                 "focos.suites=glibc,musl focos.groups=busybox,lua"),
+                (["--suites", "glibc"], {"suites": ["glibc"]}, "focos.suites=glibc"),
+            )
+            for index, (options, expected, bootargs) in enumerate(cases):
+                with self.subTest(options=options):
+                    out = root / f"run-{index}"
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-c", probe, firmware,
+                         "--image", image, "--out", out, *options],
+                        cwd=Path(__file__).resolve().parent, capture_output=True,
+                        env=os.environ | {"PATH": tmp + os.pathsep + os.environ["PATH"],
+                                          "RUSTC": str(root / "rustc")})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    record = json.loads((out / "run.json").read_bytes())
+                    self.assertEqual({name: record[name] for name in ("groups", "suites")
+                                      if name in record}, expected)
+                    qemu_args = (out / "serial.log").read_text().splitlines()
+                    self.assertEqual(qemu_args, record["command"][1:])
+                    if bootargs is None:
+                        self.assertNotIn("-append", qemu_args)
+                    else:
+                        self.assertEqual(qemu_args[-2:], ["-append", bootargs])
+
+    def test_invalid_selections_leave_no_output_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image, out = root / "image", root / "run"
+            image.touch()
+            for options in (["--groups", "all", "basic"], ["--groups", "unknown"],
+                            ["--suites", "unknown"]):
+                with self.subTest(options=options):
+                    result = subprocess.run(
+                        [sys.executable, Path(__file__).with_name("official_test.py"),
+                         "--image", image, "--out", out, *options], capture_output=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertFalse(out.exists())
+                    if "all" in options:
+                        self.assertIn("不能同时指定 all 和具体测试组".encode(), result.stderr)
 
 
 class SerialTests(unittest.TestCase):

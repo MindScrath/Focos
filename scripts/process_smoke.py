@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -54,7 +55,7 @@ async def console_session(cmd, exchange):
 
 
 def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None, deadlock=False,
-             drive_mode="readonly=on", exchange=(), timeout=120):
+             drive_mode="readonly=on", exchange=(), timeout=120, expected_exits=1):
     cmd = [
         "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
         "-m", memory, "-smp", "1", "-nographic", "-no-reboot", "-append", bootargs,
@@ -82,8 +83,8 @@ def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None,
                 raise ValueError("deadlock did not take the expected failure exit")
         else:
             validate_result(result.stdout, result.returncode)
-            if lines.count("FocOS init exit=0") != 1:
-                raise ValueError("PID 1 did not exit successfully")
+            if lines.count("FocOS init exit=0") != expected_exits:
+                raise ValueError(f"expected {expected_exits} successful PID 1 exits")
         verify(lines)
     except ValueError as error:
         write_log(log, version, cmd, result.stdout, f"FAIL: {error}")
@@ -176,6 +177,7 @@ def elf_fixtures(root):
 
 def verify_deadlock(lines):
     for expected in ("user: waiting on own empty pipe", "FocOS deadlock: 1 blocked tasks, no wake source",
+                     "FocOS cleanup: reaped 1 background tasks",
                      "cannot run /init: errno 35"):
         if lines.count(expected) != 1:
             raise ValueError(f"missing deadlock evidence: {expected}")
@@ -184,6 +186,16 @@ def verify_deadlock(lines):
 def verify_seedless(lines):
     if lines.count("user: seedless auxv and getrandom PASS") != 1:
         raise ValueError("seedless libc startup data or getrandom result is incorrect")
+
+def verify_cleanup(lines):
+    markers = ("user: cleanup round 1 spawned background task",
+               "FocOS cleanup: reaped 1 background tasks",
+               "user: inter-group cleanup verified PASS")
+    for marker in markers:
+        verify_marker(lines, marker)
+    positions = [lines.index(marker) for marker in markers]
+    if positions != sorted(positions):
+        raise ValueError("unexpected inter-group cleanup event order")
 
 
 def local_fixture():
@@ -226,6 +238,12 @@ def local_fixture():
                            (b"user: tty read waiting", b"\r")))
         run_qemu(disk, "init=/init -- deadlock", "128M", "process-deadlock.log", verify_deadlock,
                  "PASS: scheduler reported deadlock and shut down", deadlock=True)
+        cleanup_disk = work / "cleanup.img"
+        shutil.copyfile(disk, cleanup_disk)
+        run_qemu(cleanup_disk, "init=/init focos.repeat-init=2 -- cleanup", "128M",
+                 "process-cleanup.log", verify_cleanup, "PASS: inter-group cleanup",
+                 drive_mode="readonly=off", expected_exits=2)
+        subprocess.run(["e2fsck", "-fn", str(cleanup_disk)], check=True, stdout=subprocess.DEVNULL)
         dtb = work / "seedless.dtb"
         subprocess.run(["qemu-system-riscv64", "-machine", f"virt,dumpdtb={dtb}", "-m", "128M",
                         "-smp", "1", "-nographic"], stdin=subprocess.DEVNULL, check=True)

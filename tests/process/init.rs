@@ -121,6 +121,53 @@ fn fork() -> isize {
     pid
 }
 
+fn check_group_cleanup() -> ! {
+    const CWD: usize = (-100isize) as usize;
+    const ROUND_ONE: &core::ffi::CStr = c"/cleanup-round1";
+    const MARKERS: [&core::ffi::CStr; 2] = [c"/tmp/group-marker", c"/dev/shm/group-marker"];
+    let round = call(56, CWD, ROUND_ONE.as_ptr() as usize, 0);
+    for path in MARKERS {
+        assert_eq!(call(56, CWD, path.as_ptr() as usize, 0), -2);
+    }
+    if round >= 0 {
+        assert_eq!(call(57, round as usize, 0, 0), 0);
+        write(1, b"user: inter-group cleanup verified PASS\n");
+        exit(0);
+    }
+    assert_eq!(round, -2);
+    for path in core::iter::once(ROUND_ONE).chain(MARKERS) {
+        let fd = syscall(56, [CWD, path.as_ptr() as usize, 0xc1, 0o600, 0, 0]);
+        assert!(fd >= 0);
+        assert_eq!(write(fd as usize, b"stale"), 5);
+        assert_eq!(call(57, fd as usize, 0, 0), 0);
+    }
+
+    let id = call(194, 0, 4096, 0o1600);
+    assert!(id > 0);
+    let addr = call(196, id as usize, 0, 0);
+    assert!(addr > 0);
+    let marker = addr as *mut u8;
+    unsafe { marker.write_volatile(b'S') };
+
+    let mut pipe = [-1i32; 2];
+    assert_eq!(call(59, pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let [rd, wr] = pipe.map(|fd| fd as usize);
+    if fork() == 0 {
+        // 先确认子进程能访问继承的映射，再保留映射等待内核回收。
+        let inherited = unsafe { marker.read_volatile() };
+        assert_eq!(write(wr, &[inherited]), 1);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    assert_eq!(call(57, wr, 0, 0), 0);
+    let mut inherited = [0];
+    assert_eq!(read(rd, &mut inherited), 1);
+    assert_eq!(inherited, *b"S");
+    write(1, b"user: cleanup round 1 spawned background task\n");
+    exit(0);
+}
+
 fn wait(pid: isize) -> i32 {
     let mut status = -1i32;
     assert_eq!(
@@ -1980,6 +2027,7 @@ extern "C" fn start(stack: *const usize) -> ! {
                 }
                 exit(40);
             }
+            b"cleanup" => check_group_cleanup(),
             b"deadlock" => {
                 let mut fds = [0i32; 2];
                 assert_eq!(call(59, fds.as_mut_ptr() as usize, 0, 0), 0);

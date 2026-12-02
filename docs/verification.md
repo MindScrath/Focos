@@ -1,6 +1,6 @@
 # 怎样证明功能可用
 
-**原 11 组与比赛 LTP 尚未全套通过。** 当前在 QEMU 上已完成 2025 原版镜像 `basic`（musl/glibc 均 32/32）、`BusyBox`（musl 53/55、glibc 52/55）、`Lua`（9/9）、`pthread`（musl/glibc 26/26）、`libcbench`（musl/glibc 27/27）、`cyclictest`（含 400 进程 `hackbench` 全通）、`iozone`（单/4 进程全通）、`libctest`（musl static 106/107、dynamic 109/110，仅缺 `#24` 网络 `socket`）、`lmbench` 进程/信号子项与 `UnixBench`（原盘 24/27）验证，并已清点 2025 现场工具镜像（[工具基线](reference/tools-baseline.md)，复跑与判分方法见[上手指南](getting-started.md)）；网络测试组（`iperf`/`netperf`）、比赛 LTP、开发工具闭环、真板文件闭环与性能实验仍待验收。
+**原 11 组与比赛 LTP 尚未全套通过。** 已完成 M1 原 11 组 + LTP 双 libc 基线扫描、12 组官方判分器（`d1bb3a3c`）核对与多组串行/组间清理入口（详表见 [M1 实测差距表](reference/m1-gap-report.md) 与 [官方测试接入记录](reference/official-test-entry.md#12-组官方判分器核对d1bb3a3c)）：当前在 QEMU 1G 上已完成 2025 原版镜像 `basic`（musl/glibc 均 32/32）、`Lua`（9/9）、`libcbench`（27/27）、`cyclictest`（4/4，含 400 进程 `hackbench` 与组间后台任务回收）、`iozone`（20/20 吞吐指标）、`BusyBox`（原脚本 53/55、judge 52/55）与 `UnixBench`（原盘 24/27），并已定位 `libctest`/`lmbench`/`ltp`（`#23`）与 `iperf`/`netperf`（`#24`）的剩余缺口；同时已清点 2025 现场工具镜像（[工具基线](reference/tools-baseline.md)，复跑与判分方法见[上手指南](getting-started.md)）。网络测试组、比赛 LTP、开发工具闭环、真板文件闭环与性能实验仍待验收。
 
 ## 本次选哪套
 
@@ -17,7 +17,7 @@
 ## 接入顺序
 
 1. **核实官方流程。** 对照比赛版本确认测试源码、镜像、脚本、运行环境及官方判分方式，BusyBox 版本差异已由 [#48](https://github.com/MindScrath/Focos/issues/48) 核实。
-2. **提供运行入口。** 在仓库根目录执行 `python3 scripts/official_test.py --image /绝对路径/sdcard-rv.img --out target/official/run-001`，选择新的输出目录。串口原文见 `serial.log`，运行条件及结束原因见 `run.json`。依赖与镜像下载见[运行说明](reference/official-test-entry.md#在仓库运行)。
+2. **提供运行入口。** 在仓库根目录执行 `python3 scripts/official_test.py --image /绝对路径/sdcard-rv.img --out target/official/run-001`（默认运行 `basic`，可加 `--groups all` 或指定组名串行执行多组并自动执行内核组间清理），选择新的输出目录。串口原文见 `serial.log`，运行条件及结束原因见 `run.json`。依赖、12 组官方判分器核对与镜像下载见[运行说明](reference/official-test-entry.md#在仓库运行)。
 3. **验证内核兼容。** 在 FocOS 上运行规定范围的原版测试，musl/glibc 分开记录。沿用对应版本的官方判分工具；没有工具时按官方标准核对，不自行生成通过率。参考 Linux 仅用于检查环境和运行方式。
 4. **接工具演示。** 2025 原版 vim/gcc，加已锁定来源的 make（镜像清点与基线见[工具基线](reference/tools-baseline.md)）；编辑、构建、执行并检查磁盘副作用。版本输出只是加载检查。
 

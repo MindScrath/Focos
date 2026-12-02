@@ -39,7 +39,7 @@ make check
 | `make process-smoke` | 在临时 Ext4 盘实测中断、进程、管道、ELF、目录改名和共享文件映射。卸载后用 `e2fsck -fn` 检查磁盘，并用 `debugfs` 读回映射写入的字节和用户指定的文件时间。串口见 `target/evidence/process-*.log` |
 | `make check` | 一次执行 `fmt`、`lint`、`test`、`smoke` 与 `process-smoke` |
 
-运行官方 2025 测试镜像入口见 [scripts/official_test.py](../scripts/official_test.py) 与 [官方入口核查记录](reference/official-test-entry.md)。
+运行官方 2025 测试镜像入口见 [scripts/official_test.py](../scripts/official_test.py)、[官方入口核查记录](reference/official-test-entry.md) 与 [M1 原 11 组差距表](reference/m1-gap-report.md)（支持 `--suites` 与 `--groups all|<组列表>` 串行运行并在组间自动回收后台进程、SHM、页帧及 `/tmp`、`/dev/shm`）。
 
 已有固定版本的 `sdcard-rv.img` 时，可在 `make build` 后运行 `python3 scripts/process_smoke.py --image /path/to/sdcard-rv.img`。脚本核对镜像 SHA-256，每次 QEMU 启动使用独立的可写快照，退出后丢弃改动。它分别让 musl/glibc 的 BusyBox 执行并核对真实 shell 管道，再显式用 `sh ./run-all.sh` 读取镜像中的 basic 脚本。完整串口见 `target/evidence/basic-process-{musl,glibc}.log`。未指定启动程序时，内核优先运行 `/init`；比赛盘上运行两个原版 `basic_testcode.sh`。
 

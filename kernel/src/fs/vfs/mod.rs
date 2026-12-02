@@ -682,6 +682,27 @@ impl Vfs {
         }
     }
 
+    /// 按逆序卸载除 `keep` 列表及根挂载点之外的全部挂载点，供测试组间清理使用。
+    pub fn umount_mounts_except(&self, keep: &[&str]) -> Result<(), FsError> {
+        let _ns = self.inner.namespace_lock.lock();
+        let ids: Vec<_> = self
+            .inner
+            .mounts
+            .lock()
+            .iter()
+            .rev()
+            .filter(|m| m.id != 1 && !keep.contains(&m.mount_point.as_str()))
+            .map(|m| m.id)
+            .collect();
+        let mut result = Ok(());
+        for id in ids {
+            if let Err(err) = self.umount_by_id(id) {
+                result = result.and(Err(err));
+            }
+        }
+        result
+    }
+
     fn umount_by_id(&self, target_id: MountId) -> Result<(), FsError> {
         if target_id == 1 {
             return Err(FsError::Busy);
@@ -1438,3 +1459,24 @@ fn join_parts(parts: &[String]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn umount_mounts_except_keeps_system_mounts() {
+    let clock = FsClock::new(|| (0, 0));
+    let tmpfs = |dev| Arc::new(TmpFs::with_clock(dev, clock));
+    let vfs = Vfs::new(tmpfs(1));
+    let keep = ["/", "/dev", "/proc", "/tmp", "/dev/shm"];
+    let user_mounts = ["/tmp/user", "/tmp/user/nested", "/extra"];
+    for (i, path) in keep[1..].iter().chain(&user_mounts).enumerate() {
+        vfs.mount(path, tmpfs(i as u64 + 2)).unwrap();
+    }
+
+    vfs.umount_mounts_except(&keep).unwrap();
+
+    for (dev, path) in keep.iter().enumerate() {
+        assert_eq!(vfs.stat("/", path, true).unwrap().dev, dev as u64 + 1);
+    }
+    for path in user_mounts {
+        assert!(matches!(vfs.stat("/", path, true), Err(FsError::NotFound)));
+    }
+}

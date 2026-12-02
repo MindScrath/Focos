@@ -92,6 +92,29 @@ python3 glibc.py < glibc.group > glibc.result.json
 python3 scripts/official_test.py --image /绝对路径/sdcard-rv.img --out target/official/run-001
 ```
 
+无附加组参数时，入口不向 QEMU 传递 `-append`，内核默认按原版入口运行 `musl`/`glibc` 的 `basic` 组；需要串行运行多组或全量 12 组（含 LTP）时，可追加 `--suites` 与 `--groups`（例如 `--groups basic busybox lua libcbench cyclictest iozone` 或 `--groups all`），入口会通过 `-append "focos.suites=... focos.groups=..."` 交给内核串行执行并在 `run.json` 中记录所选 `suites`/`groups`。每组退出后，内核自动强杀回收遗留后台任务、释放文件映射与 SysV SHM、校验物理页帧零泄漏，并卸载用户新增挂载点且重建全新 `/tmp` 与 `/dev/shm`；若任一步清理失败，内核立即打印中止位置并停止后续组。
+
+最新 M1 原 11 组与 LTP 双 libc 实测基线与差距分析见 [M1 实测差距表](m1-gap-report.md)。
+
+## 12 组官方判分器核对（d1bb3a3c）
+
+从 `oscomp/autotest-for-oskernel`（提交 `d1bb3a3c4b27274e196a2648518525c1a304e339`）核对全部 `kernel/judge/judge_<组名>-<libc>.py` 判分脚本及 `unixbench` 核对口径如下（`config.json` SHA-256：`082a086816477687be6cd175ae0eee3cbaf466892fc2ff509dfeeff3cebf3813`，对应 `smp=1`、`mem=1G`、`timeout=3600`）：
+
+| 组 | 官方 judge 脚本 | SHA-256（musl / glibc） | 核对口径与已知上游差异 |
+| --- | --- | --- | --- |
+| `basic` | `judge_basic-{musl,glibc}.py` | `2fb7f8ccb5ed40f3698fbe030a37ae745b0f72b96de8832fad4c901f904bed57`（相同） | 32 用例 / 102 断言 |
+| `busybox` | `judge_busybox-{musl,glibc}.py` | `307c6d0325abe22e35c3c3cc27566b41f26598e1e690d7e2a504aadab678d03d`（相同） | 55 键；含 `kill 10` 与镜像 `kill $!` 已知差异（#48） |
+| `lua` | `judge_lua-{musl,glibc}.py` | `b07d38ab9bb12c67d1ef5c9adfcd9012671cdcb1c44f21498c9449f8e1b1634f`（相同） | 9 用例 |
+| `libctest` | `judge_libctest-{musl,glibc}.py` | musl：`9cf17369e587eef877c154ed3f70ee6d45c5d445c407af00d72d1d2b18dbb024`<br>glibc：`f6d499c035ac30f688249d60a662d45e48dd233aff22b3329ba36cd531a8aaf2`（仅 CRLF/LF 差异） | 220 键（109 static + 111 dynamic）；镜像实际仅 107 + 110 行（缺 `static crypt`/`pleval`、`dynamic crypt`）；输入需将 `\r\n` 规范为 `\n` |
+| `libcbench` | `judge_libcbench-{musl,glibc}.py` | `c3a42c639d873d148860a045ec8694a84204ac40fdfbd75007d015b325d6318a`（相同） | 27 项耗时指标 |
+| `iozone` | `judge_iozone-{musl,glibc}.py` | `889a637f053b12a91bf4429b96442efb3d5dc25170ae1377f0443785f9f63807`（相同） | 7 组 4 进程共 20 项 `Max throughput per process` 指标（忽略单进程 `-a` 段） |
+| `cyclictest` | `judge_cyclictest-{musl,glibc}.py` | `680412a60f438fd6c60534cc103194b92ae822e1bc502fcb0796b33261e53959`（相同） | 4 项延迟指标且强制要求 `kill hackbench: success` |
+| `lmbench` | `judge_lmbench-{musl,glibc}.py` | `b98eb9098d8e7b5742f488e26334669c3354aa5041a60c8a3874698867390c53`（相同） | 36 项延迟/文件系统/带宽/上下文切换指标 |
+| `iperf` | `judge_iperf-{musl,glibc}.py` | `932f2be584010fcf61a28274c9fded5734ee2e0b02ba160a7167d453cc3ab0bd`（相同） | 6 项 `receiver` 带宽指标 |
+| `netperf` | `judge_netperf-{musl,glibc}.py` | `8a64cf057594cb80dc5d1d1a18e48c35e9ace0c3c9aa9aed80035b4fce1ae625`（相同） | 5 项吞吐/事务率指标 |
+| `ltp` | `judge_ltp-{musl,glibc}.py` | `12d06822d399c0ccd5c460a09e07b8aec00a6990864bd3ea10e1ce8ff7904347`（相同） | 按 `RUN LTP CASE` / `Summary:` / `FAIL LTP CASE <name> : <rc>` 汇总 `passed` 与 `all` |
+| `unixbench` | 无对应官方 judge | — | 按 27 项 `Unixbench <NAME> test(...): <val>` 正向指标核对；固定镜像中 `multi.sh`/`tst.sh` 无 `+x` 且缺 `sort.src`，原盘仅产出 24 项 |
+
 选择尚未存在的输出目录。每次运行使用输出目录下独立的 `cargo-target/` 构建、计算内核哈希并启动 QEMU。入口优先采用环境中的 `RUSTC`，其次采用 `CARGO_BUILD_RUSTC`，默认使用 PATH 中的 rustc。官方入口禁用 Cargo 的两层 rustc 包装器。传给 Cargo 的编译器和输出路径记录在 `run.json` 的 `build_env` 中。构建输出见 `build.log`，串口原文见 `serial.log`，QEMU 宿主诊断见 `qemu.stderr`。运行结束后查看 `run.json` 中的内核、固件和镜像哈希、QEMU 实际命令、版本和结束原因。测试超时默认为 3600 秒。
 
 [#69](https://github.com/MindScrath/Focos/pull/69) 修复了 1 GiB 内存布局；内核默认入口在检测到 `0644` 的内层 `basic/run-all.sh` 时自动用 `busybox sh ./run-all.sh` 读取执行（不放宽 `execve` 权限校验），并已提供自研 FAT32 与 `/dev/vda2` 支持 `basic` 的 `mount`/`umount` 用例。

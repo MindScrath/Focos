@@ -1,6 +1,6 @@
 # TEST-001：运行官方测试并保留原始输出
 
-关联：[Issue #8](https://github.com/MindScrath/Focos/issues/8) · 状态：草案，待人工审阅；宿主入口（[PR #64](https://github.com/MindScrath/Focos/pull/64)）与 1 GiB 启动（[PR #69](https://github.com/MindScrath/Focos/pull/69)）已实现，已进入外层脚本（[PR #72](https://github.com/MindScrath/Focos/pull/72)、[PR #77](https://github.com/MindScrath/Focos/pull/77)），全量 12 组串行运行与组间清理待联调。
+关联：[Issue #8](https://github.com/MindScrath/Focos/issues/8) · 状态：宿主入口（[PR #64](https://github.com/MindScrath/Focos/pull/64)）、1 GiB 启动（[PR #69](https://github.com/MindScrath/Focos/pull/69)）、12 组官方判分器核对与 M1 原 11 组差距表（[m1-gap-report.md](../docs/reference/m1-gap-report.md)）及内核多组串行入口与组间清理（`--groups` / `--suites`、后台进程/SHM/页帧与 `/tmp` `/dev/shm` 回收）已实现；无参默认运行 `basic`，传 `--groups all` 可串行运行两套 libc 全部 12 组。
 
 ## 要做到什么
 
@@ -8,7 +8,7 @@
 
 ## 行为约定
 
-- 宿主入口：`python3 scripts/official_test.py --image /绝对路径/sdcard-rv.img --out target/official/run-001 --timeout 3600`。先校验参数、镜像哈希和新输出目录，再调用 `make build` 构建当前 FocOS，按官方 RISC-V 启动参数挂载镜像；参数取值与版本见[依据](../docs/reference/official-test-entry.md)。不把参考 Linux 当作默认内核。
+- 宿主入口：`python3 scripts/official_test.py --image /绝对路径/sdcard-rv.img --out target/official/run-001 --timeout 3600`（支持可选 `--suites musl glibc` 与 `--groups all|<组列表>`，默认无参保持仅跑 `basic` 以稳定回归）。先校验参数、镜像哈希和新输出目录，再调用 `make build` 构建当前 FocOS，按官方 RISC-V 启动参数挂载镜像；参数取值与版本见[依据](../docs/reference/official-test-entry.md)。不把参考 Linux 当作默认内核。
 - 使用固定镜像的原始程序和脚本。宿主入口负责启动 QEMU；内核负责扫描、串行运行两套 libc 的测试脚本并关机。不得把上游 `test_all.sh` 当成全量入口，它未启用 LTP。入口始终保留官方 1G 配置（[PR #69](https://github.com/MindScrath/Focos/pull/69) 已支持）；尚未就绪的客体用户态能力必须在运行说明中明示，不自动改成较小内存或通过扫描日志推断兼容状态。
 - 在客体内以对应的 `/musl` 或 `/glibc` 为工作目录，按脚本要求提供 shell、子脚本解释器和 ELF 所需的动态加载器与库。启动出错时保留原始诊断和脚本路径。每组结束后回收该组留下的后台服务及后代，确认资源释放后再启动下一组。清理失败时停止后续组，记录中止位置。
 - 每次使用全新的输出目录，保存实际命令、内核/镜像 SHA-256、工具版本、构建日志、原始串口日志及运行结束原因；已有目录直接拒绝。运行时同步显示串口输出。串口内容不删改、不去重，不从中计算总通过结论。
