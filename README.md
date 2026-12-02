@@ -20,17 +20,18 @@ FocOS（读作 Focus）是 Rust `no_std` 操作系统。我们要在 VisionFive2
 - **内存与分页（M0）**：引入 `buddy_system_allocator`（16 MiB 内核全局堆）、`fdt`、`spin`、`bitflags`；通过 DTB 动态读取物理 RAM 与时钟基频，实现 $O(1)$ 页帧分配与简洁 Sv39 页表（2 MiB 大页加速、高地址 MMIO 映射、支持 `copy_from_user`/`copy_to_user`）。运行 `make check` 可同时验证 `128M` 与 `1G` 启动。
 - **块设备与驱动**：已有统一 512 字节 `BlockDevice` trait、内存盘（[HAL-001](specs/HAL-001.md)）及 QEMU VirtIO-MMIO 块设备驱动（[PR #71](https://github.com/MindScrath/Focos/pull/71)，`drivers/virtio_blk.rs`，基于 `virtio-drivers`，支持 DTB 发现、有界超时读写与落盘验收）；VisionFive2 SD 驱动待 M3 接入（`#3`）。
 - **官方测试入口**：宿主入口 [scripts/official_test.py](scripts/official_test.py) 已合入，保留比赛固定镜像的原始串口与运行日志（[TEST-001](specs/TEST-001.md)）。
-- **用户进程（#5，[PR #72](https://github.com/MindScrath/Focos/pull/72)、[PR #77](https://github.com/MindScrath/Focos/pull/77)）**：QEMU 单核运行磁盘中的 RISC-V ELF。用户任务可被时钟抢占，能创建子进程、按程序头分段加载 ELF、通过管道与控制台通信并等待退出。运行 `make process-smoke` 可检查真实中断、用户异常隔离、控制台轮询唤醒与页帧回收。见 [CORE-001](specs/CORE-001.md)。
+- **用户进程与运行时（#5 / #4 / #23，[PR #72](https://github.com/MindScrath/Focos/pull/72)、[PR #77](https://github.com/MindScrath/Focos/pull/77)、[PR #79](https://github.com/MindScrath/Focos/pull/79)、[PR #80](https://github.com/MindScrath/Focos/pull/80)、[PR #81](https://github.com/MindScrath/Focos/pull/81)）**：QEMU 单核运行磁盘中的 RISC-V ELF。已支持时钟抢占、子进程创建、ELF 分段加载与 `DT_TEXTREL` 重定位、私有定址映射与 `fork` 写时复制（COW）、管道与控制台通信、用户态信号与 `ITIMER_REAL` 阻塞唤醒、用户线程/TLS 与 `futex` 同步。运行 `make process-smoke` 与 `scripts/runtime_smoke.py` 可核对用户态回归及比赛盘 `pthread`（musl/glibc 26/26）、`lmbench` 进程/信号项与 `UnixBench`（原盘 24/27）。见 [CORE-001](specs/CORE-001.md) 与 [MM-004](specs/MM-004.md)。
 - **文件系统与 VFS（#22 / #7 / #6，[PR #74](https://github.com/MindScrath/Focos/pull/74)、[PR #77](https://github.com/MindScrath/Focos/pull/77)、[PR #82](https://github.com/MindScrath/Focos/pull/82)）**：已接入基于 `rsext4` 的可读写 Ext4 后端（`kernel/src/fs/ext4.rs`）、自研 FAT32 核心（`kernel/src/fs/fat32.rs`）、统一 `Vfs` / `FdTable` 与 `/dev`（含 `/dev/vda2`）、`/proc` 伪文件系统，支持用户态 `mount`/`umount2`。进程系统调用和程序加载器共用这套接口，由 `make process-smoke` 与 2025 原版 `basic`（musl/glibc 均 32/32）验证。
+- **2025 工具镜像基线（#25，[PR #84](https://github.com/MindScrath/Focos/pull/84)）**：已通过 `scripts/tool_inventory.py` 清点现场 Alpine 工具镜像并记录 `vim`/`gcc`/`make` 首个失败点（[工具基线](docs/reference/tools-baseline.md)），待基于 PR #80 复测闭环。
 
-接下来继续推进 **M1 检查点收口与 M2 兼容冲刺**（基于 `scripts/official_test.py` 输出原 11 组差距表，并推进 `mmap`/`brk`/COW、动态链接、线程、信号与回环网络），详见 [路线](docs/roadmap.md) 与 [任务导航](docs/backlog.md)。
+接下来继续推进 **M1 检查点收口（输出原 11 组差距表）与 M2 兼容/工具冲刺**（补齐剩余运行组与 LTP、`smoltcp` 回环网络 `#24`、`vim`/`gcc`/`make` 闭环 `#25`），详见 [路线](docs/roadmap.md) 与 [任务导航](docs/backlog.md)。
 
 历史镜像的逐组判分方法见[上手指南](docs/getting-started.md)。开发工具、真板文件闭环与性能实验仍待验收。
 
 ## 第一天怎么做
 
 1. 按 [上手指南](docs/getting-started.md) 运行 `make check`，看到 `128M` 与 `1G` 均输出 `PASS: BOOT-001`。
-2. 从 [任务导航](docs/backlog.md) 或 GitHub [Milestones](https://github.com/MindScrath/Focos/milestones) 认领一个当前里程碑（M1）的 Issue。
+2. 从 [任务导航](docs/backlog.md) 或 GitHub [Milestones](https://github.com/MindScrath/Focos/milestones) 认领一个当前里程碑（M1/M2）的 Issue。
 3. 按 [AGENTS.md](AGENTS.md) 与 [协作流程](docs/collaboration.md) 直接以“代码 + 简要 PR 说明 + 实测证据”提交 PR。
 
 | 想了解什么 | 去哪里 |
