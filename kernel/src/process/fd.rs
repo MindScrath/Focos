@@ -269,6 +269,25 @@ impl Fds {
     pub fn close(&mut self, n: usize) -> Result<()> {
         self.table.borrow_mut().close(n).map_err(FsError::to_errno)
     }
+    pub fn close_range(&mut self, first: usize, last: usize, flags: usize) -> Result<()> {
+        const CLOSE_RANGE_CLOEXEC: usize = 4;
+        if flags & !CLOSE_RANGE_CLOEXEC != 0 || first > last {
+            return Err(EINVAL);
+        }
+        let end = last.min(FD_LIMIT - 1);
+        if first > end {
+            return Ok(());
+        }
+        let mut table = self.table.borrow_mut();
+        for fd in first..=end {
+            if flags & CLOSE_RANGE_CLOEXEC != 0 {
+                let _ = table.set_cloexec(fd, true);
+            } else {
+                let _ = table.close(fd);
+            }
+        }
+        Ok(())
+    }
     pub fn on_exec(&mut self) {
         self.table.borrow_mut().close_cloexec();
     }

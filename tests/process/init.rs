@@ -1251,8 +1251,55 @@ fn check_m2_runtime_extras() {
     assert_eq!(call(35, CWD, c"/tmp/m2-mode".as_ptr() as usize, 0), 0);
     assert_eq!(call(35, CWD, c"/tmp/m2-mode2".as_ptr() as usize, 0), 0);
     assert!(call(156, 0, 0, 0) > 0); // getsid(0)
-    assert_eq!(call(233, 0x1000, 4096, 0), 0); // madvise(MADV_NORMAL)
-    assert_eq!(call(233, 0x1001, 4096, 0), -22); // unaligned
+    // madvise(MADV_DONTNEED) 清零匿名私有页，未映射地址返回 -ENOMEM。
+    let madv = syscall(222, [0, 4096, 3, 0x22, usize::MAX, 0]) as usize;
+    unsafe { *(madv as *mut u8) = 0x5a };
+    assert_eq!(call(233, madv, 4096, 0), 0); // MADV_NORMAL
+    assert_eq!(call(233, madv, 4096, 4), 0); // MADV_DONTNEED
+    assert_eq!(unsafe { *(madv as *const u8) }, 0);
+    assert_eq!(call(233, madv + 1, 4096, 0), -22); // unaligned
+    assert_eq!(call(215, madv, 4096, 0), 0);
+    assert_eq!(call(233, madv, 4096, 0), -12); // -ENOMEM on unmapped
+    // mremap：扩展并迁移保留原数据，再收缩并释放。
+    let mr = syscall(222, [0, 4096, 3, 0x22, usize::MAX, 0]) as usize;
+    unsafe { *(mr as *mut u32) = 0x1234_5678 };
+    let mr2 = syscall(216, [mr, 4096, 8192, 1, 0, 0]) as usize; // MREMAP_MAYMOVE
+    assert_eq!(unsafe { *(mr2 as *const u32) }, 0x1234_5678);
+    unsafe { *((mr2 + 4096) as *mut u32) = 0x8765_4321 };
+    assert_eq!(syscall(216, [mr2, 8192, 4096, 0, 0, 0]) as usize, mr2);
+    assert_eq!(call(215, mr2, 4096, 0), 0);
+    // waitid(P_PID, child, &siginfo, WEXITED)
+    let wchild = fork();
+    if wchild == 0 {
+        exit(42);
+    }
+    let mut winfo = [0i32; 32];
+    assert_eq!(
+        syscall(
+            95,
+            [1, wchild as usize, winfo.as_mut_ptr() as usize, 4, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        (winfo[0], winfo[2], winfo[4], winfo[6]),
+        (17, 1, wchild as i32, 42)
+    );
+    // close_range
+    let mut cr_fds = [0i32; 2];
+    assert_eq!(call(59, cr_fds.as_mut_ptr() as usize, 0, 0), 0);
+    let lo_fd = cr_fds[0].min(cr_fds[1]) as usize;
+    let hi_fd = cr_fds[0].max(cr_fds[1]) as usize;
+    assert_eq!(call(436, lo_fd, hi_fd, 0), 0);
+    assert_eq!(call(57, lo_fd, 0, 0), -9);
+    // sched_getattr / sched_setattr
+    let mut sattr = [0u8; 48];
+    assert_eq!(
+        syscall(275, [0, sattr.as_mut_ptr() as usize, 48, 0, 0, 0]),
+        0
+    );
+    assert_eq!(u32::from_le_bytes(sattr[0..4].try_into().unwrap()), 48);
+    assert_eq!(call(274, 0, sattr.as_ptr() as usize, 0), 0);
     assert_eq!(call(125, 3, 0, 0), 0); // SCHED_BATCH max
     assert_eq!(call(126, 6, 0, 0), 0); // SCHED_DEADLINE min
     let mut rr = [0u64; 2];

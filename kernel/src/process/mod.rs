@@ -148,20 +148,28 @@ impl Task {
         if path.split('/').any(|part| part.len() > 255) {
             return Err(ENAMETOOLONG);
         }
-        if path.starts_with('/') {
-            return Ok(path.to_string());
-        }
-        let dir = if dirfd as i32 == -100 {
-            self.fs_context.borrow().cwd.clone()
+        let full = if path.starts_with('/') {
+            path.to_string()
         } else {
-            self.fds
-                .get(dirfd as u32 as usize)?
-                .node()
-                .map_err(|_| ENOTDIR)?
-                .clone()
+            let dir = if dirfd as i32 == -100 {
+                self.fs_context.borrow().cwd.clone()
+            } else {
+                self.fds
+                    .get(dirfd as u32 as usize)?
+                    .node()
+                    .map_err(|_| ENOTDIR)?
+                    .clone()
+            };
+            let base = dir.directory_path().map_err(FsError::to_errno)?;
+            format!("{}/{}", base.trim_end_matches('/'), path)
         };
-        let base = dir.directory_path().map_err(FsError::to_errno)?;
-        Ok(format!("{}/{}", base.trim_end_matches('/'), path))
+        if full == "/proc/self" {
+            return Ok(format!("/proc/{}", self.pid));
+        }
+        if let Some(rest) = full.strip_prefix("/proc/self/") {
+            return Ok(format!("/proc/{}/{rest}", self.pid));
+        }
+        Ok(full)
     }
 
     fn finish(&mut self, value: isize) {
@@ -640,6 +648,117 @@ impl Scheduler {
             }
         }
         if flags & abi::WNOHANG != 0 {
+            Ok(Action::Return(0))
+        } else {
+            Ok(Action::Block(Wait::Child(wanted)))
+        }
+    }
+
+    fn waitid(&mut self, task: &mut Task, args: [usize; 6]) -> Result<Action> {
+        const P_ALL: usize = 0;
+        const P_PID: usize = 1;
+        const P_PGID: usize = 2;
+        const WEXITED: u32 = 4;
+        const WNOWAIT: u32 = 0x0100_0000;
+        let [idtype, id, infop, options, usage, _] = args;
+        let options = options as u32;
+        let valid_opts = abi::WNOHANG | abi::WUNTRACED | WEXITED | abi::WCONTINUED | WNOWAIT;
+        if options & !valid_opts != 0 || options & (abi::WUNTRACED | WEXITED | abi::WCONTINUED) == 0
+        {
+            return Err(EINVAL);
+        }
+        let selector = match idtype {
+            P_ALL => -1isize,
+            P_PID => {
+                if id == 0 || id > i32::MAX as usize {
+                    return Err(EINVAL);
+                }
+                id as isize
+            }
+            P_PGID => {
+                if id == 0 || id > i32::MAX as usize {
+                    return Err(EINVAL);
+                }
+                -(id as isize)
+            }
+            _ => return Err(EINVAL),
+        };
+        let wanted = ChildWait {
+            selector,
+            options: (options & (abi::WNOHANG | abi::WUNTRACED | abi::WCONTINUED)) | abi::WALL,
+        };
+        let matches = |pid, group, signal| wanted.matches(pid, group, signal, task.group);
+        let encode_siginfo = |pid: usize, status: i32| -> [u8; 128] {
+            let (code, val) = if status == 0xffff {
+                (6i32, 18i32) // CLD_CONTINUED, SIGCONT
+            } else if status & 0xff == 0x7f {
+                (5, status >> 8) // CLD_STOPPED
+            } else if status & 0x7f == 0 {
+                (1, status >> 8) // CLD_EXITED
+            } else {
+                (2, status & 0x7f) // CLD_KILLED
+            };
+            let mut buf = [0u8; 128];
+            buf[0..4].copy_from_slice(&(SIGCHLD as i32).to_le_bytes());
+            buf[8..12].copy_from_slice(&code.to_le_bytes());
+            buf[16..20].copy_from_slice(&(pid as i32).to_le_bytes());
+            buf[24..28].copy_from_slice(&val.to_le_bytes());
+            buf
+        };
+        if options & WEXITED != 0
+            && let Some(i) = self
+                .zombies
+                .iter()
+                .position(|z| z.parent == task.tgid && matches(z.pid, z.group, z.exit_signal))
+        {
+            let z = &self.zombies[i];
+            let m = task.memory.borrow();
+            if infop != 0 {
+                m.check(infop, 128, true)?;
+            }
+            if usage != 0 {
+                z.total_usage.write(&m, usage, self.timer.frequency)?;
+            }
+            if infop != 0 {
+                m.write(infop, &encode_siginfo(z.pid, z.status))?;
+            }
+            if options & WNOWAIT == 0 {
+                let child = self.zombies.swap_remove(i);
+                task.children_usage.accumulate(child.total_usage);
+            }
+            return Ok(Action::Return(0));
+        }
+        let mut children = self
+            .live()
+            .filter(|t| t.parent == task.tgid && matches(t.tgid, t.group, t.exit_signal))
+            .peekable();
+        if children.peek().is_none() {
+            return Err(ECHILD);
+        }
+        for child in children {
+            if let Some(status) = wanted.job_status(child) {
+                let m = task.memory.borrow();
+                if infop != 0 {
+                    m.check(infop, 128, true)?;
+                }
+                if usage != 0 {
+                    let mut total = self.group_usage(child, false);
+                    total.accumulate(self.group_usage(child, true));
+                    total.write(&m, usage, self.timer.frequency)?;
+                }
+                if infop != 0 {
+                    m.write(infop, &encode_siginfo(child.tgid, status))?;
+                }
+                if options & WNOWAIT == 0 {
+                    child.group_signals.borrow_mut().wait_status = None;
+                }
+                return Ok(Action::Return(0));
+            }
+        }
+        if options & abi::WNOHANG != 0 {
+            if infop != 0 {
+                task.memory.borrow().write(infop, &[0u8; 128])?;
+            }
             Ok(Action::Return(0))
         } else {
             Ok(Action::Block(Wait::Child(wanted)))

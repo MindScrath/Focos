@@ -46,6 +46,7 @@ pub mod nr {
     pub const UTIMENSAT: usize = 88;
     pub const EXIT: usize = 93;
     pub const EXIT_GROUP: usize = 94;
+    pub const WAITID: usize = 95;
     pub const SET_TID_ADDRESS: usize = 96;
     pub const FUTEX: usize = 98;
     pub const SET_ROBUST_LIST: usize = 99;
@@ -114,6 +115,7 @@ pub mod nr {
     pub const SOCKETPAIR: usize = 199;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
+    pub const MREMAP: usize = 216;
     pub const CLONE: usize = 220;
     pub const EXECVE: usize = 221;
     pub const MMAP: usize = 222;
@@ -125,10 +127,14 @@ pub mod nr {
     pub const MUNLOCKALL: usize = 231;
     pub const MADVISE: usize = 233;
     pub const WAIT4: usize = 260;
+    pub const SCHED_SETATTR: usize = 274;
+    pub const SCHED_GETATTR: usize = 275;
     pub const RENAMEAT2: usize = 276;
     pub const GETRANDOM: usize = 278;
     pub const STATX: usize = 291;
+    pub const CLOSE_RANGE: usize = 436;
     pub const FACCESSAT2: usize = 439;
+    pub const FCHMODAT2: usize = 452;
 }
 
 pub const CSIGNAL: usize = 0xff;

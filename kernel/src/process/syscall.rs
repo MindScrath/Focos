@@ -220,6 +220,18 @@ impl Scheduler {
                     .map_err(FsError::to_errno)?;
                 0
             }
+            nr::FCHMODAT2 => {
+                if d & !0x100 != 0 {
+                    return Err(EINVAL);
+                }
+                let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                let resolved = task.files.resolve(&path)?;
+                task.files
+                    .vfs
+                    .set_mode("/", &resolved, d & 0x100 == 0, c as u16)
+                    .map_err(FsError::to_errno)?;
+                0
+            }
             nr::FCHOWN => {
                 let fd = task.fds.get(a)?;
                 let _ = fd.node().map_err(|_| EINVAL)?;
@@ -296,6 +308,10 @@ impl Scheduler {
             }
             nr::CLOSE => {
                 task.fds.close(a)?;
+                0
+            }
+            nr::CLOSE_RANGE => {
+                task.fds.close_range(a, b, c)?;
                 0
             }
             nr::PIPE2 => {
@@ -473,8 +489,50 @@ impl Scheduler {
                 if pid < 0 {
                     return Err(EINVAL);
                 }
-                let _ = self.find_task(task, pid)?;
-                time_pair(task, b, 0, 10_000_000)?;
+                let target = self.find_task(task, pid)?;
+                let quantum_ns = if target.sched_policy == 1 {
+                    0
+                } else {
+                    10_000_000
+                };
+                time_pair(task, b, 0, quantum_ns)?;
+                0
+            }
+            nr::SCHED_GETATTR => {
+                let pid = a as i32;
+                let size = c as u32;
+                if pid < 0 || d != 0 || size < 48 {
+                    return Err(EINVAL);
+                }
+                let target = self.find_task(task, pid)?;
+                let mut attr = [0u8; 48];
+                attr[0..4].copy_from_slice(&48u32.to_le_bytes());
+                attr[4..8].copy_from_slice(&(target.sched_policy as u32).to_le_bytes());
+                attr[16..20].copy_from_slice(&target.sched_priority.to_le_bytes());
+                task.memory.borrow().write(b, &attr)?;
+                0
+            }
+            nr::SCHED_SETATTR => {
+                let pid = a as i32;
+                if pid < 0 || c != 0 {
+                    return Err(EINVAL);
+                }
+                let mut attr = [0u8; 48];
+                task.memory.borrow().read(b, &mut attr)?;
+                let size = u32::from_le_bytes(attr[0..4].try_into().unwrap());
+                let policy = u32::from_le_bytes(attr[4..8].try_into().unwrap()) as i32;
+                let prio = i32::from_le_bytes(attr[16..20].try_into().unwrap());
+                if size < 48 {
+                    return Err(EINVAL);
+                }
+                match policy {
+                    0 | 3 | 5 if prio == 0 => {}
+                    1 | 2 if (1..=99).contains(&prio) => {}
+                    _ => return Err(EINVAL),
+                }
+                let target = self.find_task_mut(task, pid)?;
+                target.sched_policy = policy;
+                target.sched_priority = prio;
                 0
             }
             nr::SCHED_GETSCHEDULER => {
@@ -871,6 +929,17 @@ impl Scheduler {
                 task.files.mappings.reap()?;
                 0
             }
+            nr::MREMAP => {
+                let (result, detached) = {
+                    let mut mem = task.memory.borrow_mut();
+                    let res = mem.mremap(a, b, c, d, e);
+                    let detached = mem.take_detached_shm();
+                    (res, detached)
+                };
+                task.files.shm.release_ids(&detached);
+                let _ = task.files.mappings.reap();
+                result?
+            }
             nr::FUTEX => return self.futex(task, args),
             nr::SET_ROBUST_LIST => {
                 if b != size_of::<[usize; 3]>() {
@@ -989,12 +1058,22 @@ impl Scheduler {
                 if !a.is_multiple_of(crate::mm::PAGE_SIZE) {
                     return Err(EINVAL);
                 }
+                if a.checked_add(b)
+                    .is_none_or(|end| end > crate::mm::address::USER_END)
+                {
+                    return Err(EINVAL);
+                }
                 match c {
-                    0..=4 | 8 | 9 | 12..=17 | 20..=25 => 0,
+                    4 => task.memory.borrow_mut().madvise_dontneed(a, b)?,
+                    0..=3 | 8 | 9 | 12..=17 | 20..=25 => {
+                        task.memory.borrow().check_mapped(a, b)?;
+                    }
                     _ => return Err(EINVAL),
                 }
+                0
             }
             nr::WAIT4 => return self.wait4(task, args),
+            nr::WAITID => return self.waitid(task, args),
             nr::GETRANDOM => {
                 if c & !3 != 0 {
                     return Err(EINVAL);
