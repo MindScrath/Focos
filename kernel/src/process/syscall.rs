@@ -87,13 +87,9 @@ impl Scheduler {
                     vfs.link_at("/", &from, &to, e & AT_SYMLINK_FOLLOW != 0)
                         .map_err(FsError::to_errno)?;
                 } else {
-                    if number == nr::RENAMEAT2 && e & 1 != 0 {
-                        // RENAME_NOREPLACE: 目标已存在时返回 EEXIST
-                        if task.files.symlink_info(&to).is_ok() {
-                            return Err(EEXIST);
-                        }
-                    }
-                    vfs.rename("/", &from, &to).map_err(FsError::to_errno)?;
+                    let noreplace = number == nr::RENAMEAT2 && e & 1 != 0;
+                    vfs.rename_with_flags("/", &from, &to, noreplace)
+                        .map_err(FsError::to_errno)?;
                 }
                 0
             }
@@ -234,7 +230,10 @@ impl Scheduler {
             }
             nr::FCHOWN => {
                 let fd = task.fds.get(a)?;
-                let _ = fd.node().map_err(|_| EINVAL)?;
+                let node = fd.node().map_err(|_| EINVAL)?;
+                if node.is_read_only() {
+                    return Err(EROFS);
+                }
                 0
             }
             nr::FCHOWNAT => {
@@ -243,16 +242,24 @@ impl Scheduler {
                 }
                 let raw = task.memory.borrow().string(b, 4096)?;
                 if raw.is_empty() && e & 0x1000 != 0 {
-                    let fd = task.fds.get(a)?;
-                    let _ = fd.node().map_err(|_| EINVAL)?;
+                    let ro = if a as i32 == -100 {
+                        task.fs_context.borrow().cwd.is_read_only()
+                    } else {
+                        let fd = task.fds.get(a)?;
+                        fd.node().map_err(|_| EINVAL)?.is_read_only()
+                    };
+                    if ro {
+                        return Err(EROFS);
+                    }
                 } else {
                     let path = task.path(a, &raw)?;
-                    if e & 0x100 != 0 {
-                        let _ = task.files.symlink_info(&path)?;
-                    } else {
+                    let follow = e & 0x100 == 0;
+                    if follow {
                         let _ = task.files.info(&path)?;
+                    } else {
+                        let _ = task.files.symlink_info(&path)?;
                     }
-                    if task.files.read_only(&path)? {
+                    if task.files.read_only_with_follow(&path, follow)? {
                         return Err(EROFS);
                     }
                 }
@@ -272,12 +279,16 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                let info = if number == nr::FACCESSAT2 && d & 0x100 != 0 {
-                    task.files.symlink_info(&path)?
-                } else {
+                let follow = !(number == nr::FACCESSAT2 && d & 0x100 != 0);
+                let info = if follow {
                     task.files.info(&path)?
+                } else {
+                    task.files.symlink_info(&path)?
                 };
-                if c & 2 != 0 && info.kind != NodeKind::CharDevice && task.files.read_only(&path)? {
+                if c & 2 != 0
+                    && info.kind != NodeKind::CharDevice
+                    && task.files.read_only_with_follow(&path, follow)?
+                {
                     return Err(EROFS);
                 }
                 if c & 1 != 0 && info.mode & 0o111 == 0 {
@@ -500,8 +511,8 @@ impl Scheduler {
             }
             nr::SCHED_GETATTR => {
                 let pid = a as i32;
-                let size = c as u32;
-                if pid < 0 || d != 0 || size < 48 {
+                let size = c as u32 as usize;
+                if pid < 0 || d != 0 || !(48..=crate::mm::PAGE_SIZE).contains(&size) {
                     return Err(EINVAL);
                 }
                 let target = self.find_task(task, pid)?;
@@ -509,7 +520,16 @@ impl Scheduler {
                 attr[0..4].copy_from_slice(&48u32.to_le_bytes());
                 attr[4..8].copy_from_slice(&(target.sched_policy as u32).to_le_bytes());
                 attr[16..20].copy_from_slice(&target.sched_priority.to_le_bytes());
-                task.memory.borrow().write(b, &attr)?;
+                let mem = task.memory.borrow();
+                mem.check(b, size, true)?;
+                mem.write(b, &attr)?;
+                let zeros = [0u8; 64];
+                let mut off = attr.len();
+                while off < size {
+                    let chunk = (size - off).min(zeros.len());
+                    mem.write(b + off, &zeros[..chunk])?;
+                    off += chunk;
+                }
                 0
             }
             nr::SCHED_SETATTR => {
@@ -571,7 +591,7 @@ impl Scheduler {
                 let target = self.find_task_mut(task, pid)?;
                 let pol = policy.unwrap_or(target.sched_policy);
                 let valid = match pol {
-                    0 => prio == 0,
+                    0 | 3 | 5 => prio == 0,
                     1 | 2 => (1..=99).contains(&prio),
                     _ => false,
                 };
@@ -620,10 +640,11 @@ impl Scheduler {
                 let mut info = [0u8; 128];
                 task.memory.borrow().read(c, &mut info)?;
                 let code = i32::from_le_bytes(info[8..12].try_into().unwrap());
-                if code >= 0 && pid as usize != task.tgid {
+                let value = usize::from_le_bytes(info[24..32].try_into().unwrap());
+                if (code >= 0 || code == -6) && pid as usize != task.tgid {
                     return Err(EPERM);
                 }
-                return self.send_signal(task, nr::KILL, a, b, 0);
+                return self.send_queued_signal(task, pid, b as i32, code, value);
             }
             nr::RT_SIGRETURN => return task.return_from_handler(),
             nr::SIGALTSTACK => return task.sigaltstack(a, b),
@@ -1767,8 +1788,9 @@ fn mount_fs(
         static NEXT_TMPFS_DEV: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(20);
         let dev = NEXT_TMPFS_DEV.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let ro = flags & MS_RDONLY != 0;
         return vfs.mount_existing_with(&cwd, &target_raw, None, || {
-            Ok(Arc::new(TmpFs::with_clock(dev, clock)))
+            Ok(Arc::new(TmpFs::with_clock_ro(dev, clock, ro)))
         });
     }
     let blk = vfs

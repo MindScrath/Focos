@@ -61,7 +61,7 @@ impl Info {
             buf[16..24].copy_from_slice(&self.value.to_le_bytes());
         } else {
             buf[16..20].copy_from_slice(&(self.sender as i32).to_le_bytes());
-            buf[24..28].copy_from_slice(&(self.value as i32).to_le_bytes());
+            buf[24..32].copy_from_slice(&self.value.to_le_bytes());
         }
         buf
     }
@@ -541,6 +541,36 @@ impl Scheduler {
         b: usize,
         c: usize,
     ) -> Result<Action> {
+        self.send_signal_with_info(task, nr, a, b, c, None)
+    }
+
+    pub(super) fn send_queued_signal(
+        &mut self,
+        task: &mut Task,
+        pid: i32,
+        sig: i32,
+        code: i32,
+        value: usize,
+    ) -> Result<Action> {
+        self.send_signal_with_info(
+            task,
+            nr::KILL,
+            pid as usize,
+            sig as usize,
+            0,
+            Some((code, value)),
+        )
+    }
+
+    fn send_signal_with_info(
+        &mut self,
+        task: &mut Task,
+        nr: usize,
+        a: usize,
+        b: usize,
+        c: usize,
+        queued: Option<(i32, usize)>,
+    ) -> Result<Action> {
         let sig = (if nr == nr::TGKILL { c } else { b }) as i32;
         if !(0..=64).contains(&sig) {
             return Err(EINVAL);
@@ -563,11 +593,12 @@ impl Scheduler {
                 }
             }
         };
+        let (code, value) = queued.unwrap_or((if nr == nr::KILL { 0 } else { -6 }, 0));
         let info = Info {
             sig: sig as usize,
-            code: if nr == nr::KILL { 0 } else { -6 },
+            code,
             sender,
-            value: 0,
+            value,
         };
         let mut found = false;
         let mut sent = BTreeSet::new();

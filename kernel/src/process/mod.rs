@@ -164,10 +164,10 @@ impl Task {
             format!("{}/{}", base.trim_end_matches('/'), path)
         };
         if full == "/proc/self" {
-            return Ok(format!("/proc/{}", self.pid));
+            return Ok(format!("/proc/{}", self.tgid));
         }
         if let Some(rest) = full.strip_prefix("/proc/self/") {
-            return Ok(format!("/proc/{}/{rest}", self.pid));
+            return Ok(format!("/proc/{}/{rest}", self.tgid));
         }
         Ok(full)
     }
@@ -263,6 +263,7 @@ struct Scheduler {
 struct ChildWait {
     selector: isize,
     options: u32,
+    exited: bool,
 }
 
 impl ChildWait {
@@ -405,9 +406,11 @@ impl Scheduler {
                             .chain(running)
                             .filter(|t| matches(t.parent, t.tgid, t.group, t.exit_signal))
                             .peekable();
-                        self.zombies
-                            .iter()
-                            .any(|z| matches(z.parent, z.pid, z.group, z.exit_signal))
+                        (wanted.exited
+                            && self
+                                .zombies
+                                .iter()
+                                .any(|z| matches(z.parent, z.pid, z.group, z.exit_signal)))
                             || children.peek().is_none()
                             || children.any(|t| wanted.job_status(t).is_some())
                     }
@@ -522,6 +525,9 @@ impl Scheduler {
             task.files.shm.on_fork(&memory.borrow());
         }
         self.next_pid = next;
+        if !thread {
+            runtime::register_tgid(pid);
+        }
         self.ready.push_back(Task {
             pid,
             tgid: if thread { task.tgid } else { pid },
@@ -600,6 +606,7 @@ impl Scheduler {
         let wanted = ChildWait {
             selector: wanted as i32 as isize,
             options: flags,
+            exited: true,
         };
         let matches = |pid, group, signal| wanted.matches(pid, group, signal, task.group);
         if let Some(i) = self
@@ -619,6 +626,7 @@ impl Scheduler {
                 m.write(address, &z.status.to_le_bytes())?;
             }
             let child = self.zombies.swap_remove(i);
+            runtime::unregister_tgid(child.pid);
             task.children_usage.accumulate(child.total_usage);
             return Ok(Action::Return(child.pid));
         }
@@ -676,16 +684,17 @@ impl Scheduler {
                 id as isize
             }
             P_PGID => {
-                if id == 0 || id > i32::MAX as usize {
+                if id > i32::MAX as usize {
                     return Err(EINVAL);
                 }
-                -(id as isize)
+                if id == 0 { 0 } else { -(id as isize) }
             }
             _ => return Err(EINVAL),
         };
         let wanted = ChildWait {
             selector,
             options: (options & (abi::WNOHANG | abi::WUNTRACED | abi::WCONTINUED)) | abi::WALL,
+            exited: options & WEXITED != 0,
         };
         let matches = |pid, group, signal| wanted.matches(pid, group, signal, task.group);
         let encode_siginfo = |pid: usize, status: i32| -> [u8; 128] {
@@ -724,6 +733,7 @@ impl Scheduler {
             }
             if options & WNOWAIT == 0 {
                 let child = self.zombies.swap_remove(i);
+                runtime::unregister_tgid(child.pid);
                 task.children_usage.accumulate(child.total_usage);
             }
             return Ok(Action::Return(0));
@@ -822,6 +832,7 @@ impl Scheduler {
             task.dead_threads.borrow().leader_status.unwrap_or(status)
         };
         if task.tgid == 1 {
+            runtime::unregister_tgid(1);
             return Some(status);
         }
         for child in self
@@ -839,7 +850,10 @@ impl Scheduler {
             if z.parent == task.tgid {
                 z.parent = 1;
                 z.exit_signal = SIGCHLD;
-                return !init_auto_reaps;
+                if init_auto_reaps {
+                    runtime::unregister_tgid(z.pid);
+                    return false;
+                }
             }
             true
         });
@@ -855,6 +869,7 @@ impl Scheduler {
                 .live()
                 .any(|t| t.tgid == task.parent && t.auto_reap_children())
         {
+            runtime::unregister_tgid(task.tgid);
             return None;
         }
         let dead = task.dead_threads.borrow();
@@ -1165,6 +1180,8 @@ pub unsafe fn run(
     memory.set_stack_limit(init_stack_limit.clone());
     let fds = Fds::stdio(&files)?;
     let cwd = files.open(cwd, OpenFlags::DIRECTORY, 0)?;
+    runtime::clear_tgids();
+    runtime::register_tgid(1);
     let mut sched = Scheduler {
         timer: Timer::start(frequency),
         ready: VecDeque::new(),
@@ -1215,6 +1232,7 @@ pub unsafe fn run(
         sched.preemptions
     ));
     drop(sched);
+    runtime::clear_tgids();
     files.mappings.reap()?;
     files.shm.clear_all();
     assert_eq!(

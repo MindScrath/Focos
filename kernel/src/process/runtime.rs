@@ -1,4 +1,5 @@
-//! ELF 启动随机数与时钟。平台未提供种子或 RTC 时向调用者报告缺失。
+//! ELF 启动随机数、时钟与活跃进程表。平台未提供种子或 RTC 时向调用者报告缺失。
+use alloc::collections::BTreeSet;
 use rand_chacha::{
     ChaCha20Rng,
     rand_core::{RngCore, SeedableRng},
@@ -7,6 +8,23 @@ use spin::{Mutex, Once};
 
 static ENTROPY: Mutex<Option<ChaCha20Rng>> = Mutex::new(None);
 static WALL_CLOCK: Once<(u64, u64, u64)> = Once::new();
+static ACTIVE_TGIDS: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+pub fn register_tgid(tgid: usize) {
+    ACTIVE_TGIDS.lock().insert(tgid);
+}
+
+pub fn unregister_tgid(tgid: usize) {
+    ACTIVE_TGIDS.lock().remove(&tgid);
+}
+
+pub fn clear_tgids() {
+    ACTIVE_TGIDS.lock().clear();
+}
+
+pub fn tgid_exists(tgid: usize) -> bool {
+    ACTIVE_TGIDS.lock().contains(&tgid)
+}
 
 pub fn init(seed: Option<[u8; 32]>, realtime: Option<(u64, u64)>, frequency: u64) {
     *ENTROPY.lock() = seed.map(ChaCha20Rng::from_seed);

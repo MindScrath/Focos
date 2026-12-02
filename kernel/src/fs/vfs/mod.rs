@@ -851,8 +851,12 @@ impl Vfs {
     }
 
     pub fn read_only(&self, path: &str) -> Result<bool, FsError> {
+        self.read_only_with_follow(path, true)
+    }
+
+    pub fn read_only_with_follow(&self, path: &str, follow: bool) -> Result<bool, FsError> {
         let _ns = self.inner.namespace_lock.lock();
-        Ok(self.resolve_existing("/", path, true)?.fs.is_read_only())
+        Ok(self.resolve_existing("/", path, follow)?.fs.is_read_only())
     }
 
     pub fn io_sectors(&self) -> (u64, u64) {
@@ -1004,6 +1008,16 @@ impl Vfs {
     }
 
     pub fn rename(&self, cwd: &str, oldpath: &str, newpath: &str) -> Result<(), FsError> {
+        self.rename_with_flags(cwd, oldpath, newpath, false)
+    }
+
+    pub fn rename_with_flags(
+        &self,
+        cwd: &str,
+        oldpath: &str,
+        newpath: &str,
+        noreplace: bool,
+    ) -> Result<(), FsError> {
         let _ns = self.inner.namespace_lock.lock();
         let (old_parent, old_name) = self.resolve_parent_and_name(cwd, oldpath)?;
         let (new_parent, new_name) = self.resolve_parent_and_name(cwd, newpath)?;
@@ -1012,41 +1026,37 @@ impl Vfs {
         if self.has_mount_at_or_under(&old_abs) || self.has_mount_at_or_under(&new_abs) {
             return Err(FsError::Busy);
         }
-        if let Some(old_meta) = old_parent.fs.lookup(old_parent.meta.ino, &old_name)?
-            && self.has_mount_on_node(old_parent.fs_key, old_meta.ino)
-        {
+        let old_meta = old_parent
+            .fs
+            .lookup(old_parent.meta.ino, &old_name)?
+            .ok_or(FsError::NotFound)?;
+        if self.has_mount_on_node(old_parent.fs_key, old_meta.ino) {
             return Err(FsError::Busy);
         }
-        if let Some(new_meta) = new_parent.fs.lookup(new_parent.meta.ino, &new_name)?
-            && self.has_mount_on_node(new_parent.fs_key, new_meta.ino)
+        let new_meta = new_parent.fs.lookup(new_parent.meta.ino, &new_name)?;
+        if let Some(ref meta) = new_meta
+            && self.has_mount_on_node(new_parent.fs_key, meta.ino)
         {
             return Err(FsError::Busy);
         }
         if old_parent.mount_id != new_parent.mount_id {
             return Err(FsError::CrossDevice);
         }
-        if oldpath.ends_with('/') {
-            let old_meta = old_parent
-                .fs
-                .lookup(old_parent.meta.ino, &old_name)?
-                .ok_or(FsError::NotFound)?;
-            if old_meta.kind != NodeKind::Directory {
-                return Err(FsError::NotADirectory);
-            }
+        if oldpath.ends_with('/') && old_meta.kind != NodeKind::Directory {
+            return Err(FsError::NotADirectory);
         }
         if newpath.ends_with('/') {
-            let old_meta = old_parent
-                .fs
-                .lookup(old_parent.meta.ino, &old_name)?
-                .ok_or(FsError::NotFound)?;
             if old_meta.kind != NodeKind::Directory {
                 return Err(FsError::NotADirectory);
             }
-            if let Some(new_meta) = new_parent.fs.lookup(new_parent.meta.ino, &new_name)?
-                && new_meta.kind != NodeKind::Directory
+            if let Some(ref meta) = new_meta
+                && meta.kind != NodeKind::Directory
             {
                 return Err(FsError::NotADirectory);
             }
+        }
+        if noreplace && new_meta.is_some() {
+            return Err(FsError::AlreadyExists);
         }
         let replaced = old_parent.fs.rename(
             old_parent.meta.ino,

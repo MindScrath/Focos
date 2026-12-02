@@ -196,11 +196,16 @@ impl TmpInner {
 
 /// 稀疏内存临时文件系统。
 pub struct TmpFs {
+    read_only: bool,
     inner: Mutex<TmpInner>,
 }
 
 impl TmpFs {
     pub fn with_clock(dev: u64, clock: FsClock) -> Self {
+        Self::with_clock_ro(dev, clock, false)
+    }
+
+    pub fn with_clock_ro(dev: u64, clock: FsClock, read_only: bool) -> Self {
         let now = clock.now_sec_ns().0;
         let mut nodes = BTreeMap::new();
         nodes.insert(
@@ -219,6 +224,7 @@ impl TmpFs {
             },
         );
         Self {
+            read_only,
             inner: Mutex::new(TmpInner {
                 dev,
                 clock,
@@ -245,6 +251,10 @@ impl Filesystem for TmpFs {
         "tmpfs"
     }
 
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     fn stats(&self) -> Result<FsStats, FsError> {
         let inner = self.inner.lock();
         let total_blocks = MAX_PAGES as u64;
@@ -258,11 +268,14 @@ impl Filesystem for TmpFs {
             inodes: MAX_INODES as u64,
             free_inodes: (MAX_INODES as u64).saturating_sub(inner.nodes.len() as u64),
             id: inner.dev,
-            read_only: false,
+            read_only: self.read_only,
         })
     }
 
     fn set_times(&self, ino: u64, times: [FileTime; 2]) -> Result<(), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         let mut inner = self.inner.lock();
         let now = inner.now_sec();
         let node = inner.node_mut(ino)?;
@@ -281,6 +294,9 @@ impl Filesystem for TmpFs {
     }
 
     fn set_mode(&self, ino: u64, mode: u16) -> Result<(), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         let mut inner = self.inner.lock();
         let now = inner.now_sec();
         let node = inner.node_mut(ino)?;
@@ -378,10 +394,16 @@ impl Filesystem for TmpFs {
     }
 
     fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         self.inner.lock().write_at_locked(ino, offset, data)
     }
 
     fn append_at(&self, ino: u64, data: &[u8]) -> Result<(u64, usize), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         let mut inner = self.inner.lock();
         let end = inner.node(ino)?.size();
         let n = inner.write_at_locked(ino, end, data)?;
@@ -389,6 +411,9 @@ impl Filesystem for TmpFs {
     }
 
     fn truncate(&self, ino: u64, new_size: u64) -> Result<(), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         if new_size > i64::MAX as u64 {
             return Err(FsError::FileTooLarge);
         }
@@ -422,6 +447,9 @@ impl Filesystem for TmpFs {
     }
 
     fn create_file(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         validate_name(name)?;
         let mut inner = self.inner.lock();
         if inner.nodes.len() >= MAX_INODES {
@@ -463,6 +491,9 @@ impl Filesystem for TmpFs {
     }
 
     fn create_dir(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         validate_name(name)?;
         let mut inner = self.inner.lock();
         if inner.nodes.len() >= MAX_INODES {
@@ -505,6 +536,9 @@ impl Filesystem for TmpFs {
     }
 
     fn create_symlink(&self, parent: u64, name: &str, target: &str) -> Result<Metadata, FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         validate_name(name)?;
         let mut inner = self.inner.lock();
         if inner.nodes.len() >= MAX_INODES {
@@ -551,6 +585,9 @@ impl Filesystem for TmpFs {
     }
 
     fn hard_link(&self, target: u64, parent: u64, name: &str) -> Result<Metadata, FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         validate_name(name)?;
         let mut inner = self.inner.lock();
         let now = inner.now_sec();
@@ -582,6 +619,9 @@ impl Filesystem for TmpFs {
     }
 
     fn unlink(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         validate_name(name)?;
         let mut inner = self.inner.lock();
         let now = inner.now_sec();
@@ -608,6 +648,9 @@ impl Filesystem for TmpFs {
     }
 
     fn rmdir(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         validate_name(name)?;
         let mut inner = self.inner.lock();
         let now = inner.now_sec();
@@ -654,6 +697,9 @@ impl Filesystem for TmpFs {
         new_parent: u64,
         new_name: &str,
     ) -> Result<Option<(u64, bool)>, FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
         validate_name(old_name)?;
         validate_name(new_name)?;
         let mut inner = self.inner.lock();

@@ -223,6 +223,10 @@ impl OpenFileDescription {
         self.fs.stats()
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.fs.is_read_only()
+    }
+
     pub fn set_times(&self, times: [super::FileTime; 2]) -> Result<(), FsError> {
         self.fs.set_times(self.ino, times)
     }

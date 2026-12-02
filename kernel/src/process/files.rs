@@ -82,9 +82,9 @@ impl BootVolume {
             .stat("/", &self.resolve(path)?, true)
             .map_err(FsError::to_errno)
     }
-    pub(super) fn read_only(&self, path: &str) -> Result<bool> {
+    pub(super) fn read_only_with_follow(&self, path: &str, follow: bool) -> Result<bool> {
         self.vfs
-            .read_only(&self.resolve(path)?)
+            .read_only_with_follow(&self.resolve(path)?, follow)
             .map_err(FsError::to_errno)
     }
     pub(super) fn symlink_info(&self, path: &str) -> Result<Metadata> {

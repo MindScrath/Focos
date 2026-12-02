@@ -1292,13 +1292,19 @@ fn check_m2_runtime_extras() {
     let hi_fd = cr_fds[0].max(cr_fds[1]) as usize;
     assert_eq!(call(436, lo_fd, hi_fd, 0), 0);
     assert_eq!(call(57, lo_fd, 0, 0), -9);
-    // sched_getattr / sched_setattr
-    let mut sattr = [0u8; 48];
+    // sched_getattr / sched_setattr + sched_setparam 联动及 size > 48 尾部清零
+    let mut sattr = [0xAAu8; 64];
     assert_eq!(
-        syscall(275, [0, sattr.as_mut_ptr() as usize, 48, 0, 0, 0]),
+        syscall(275, [0, sattr.as_mut_ptr() as usize, 64, 0, 0, 0]),
         0
     );
     assert_eq!(u32::from_le_bytes(sattr[0..4].try_into().unwrap()), 48);
+    assert!(sattr[48..64].iter().all(|&b| b == 0));
+    sattr[4..8].copy_from_slice(&3u32.to_le_bytes()); // SCHED_BATCH
+    assert_eq!(call(274, 0, sattr.as_ptr() as usize, 0), 0);
+    let sparam = 0i32;
+    assert_eq!(call(118, 0, (&sparam as *const i32) as usize, 0), 0); // sched_setparam
+    sattr[4..8].copy_from_slice(&0u32.to_le_bytes()); // 恢复 SCHED_OTHER
     assert_eq!(call(274, 0, sattr.as_ptr() as usize, 0), 0);
     assert_eq!(call(125, 3, 0, 0), 0); // SCHED_BATCH max
     assert_eq!(call(126, 6, 0, 0), 0); // SCHED_DEADLINE min
@@ -1317,9 +1323,100 @@ fn check_m2_runtime_extras() {
     let pn = read(pfd as usize, &mut pbuf);
     assert!(pn > 0 && &pbuf[..pn as usize] == b"32768\n");
     assert_eq!(call(57, pfd as usize, 0, 0), 0);
+    // /proc/<pid> 仅对真实存在进程生效，不存在 PID 返回 ENOENT
+    assert_eq!(call(56, CWD, c"/proc/9999/stat".as_ptr() as usize, 0), -2);
     let cfd = call(56, CWD, c"/proc/cpuinfo".as_ptr() as usize, 0);
     assert!(cfd >= 0);
+    // fchown 对只读文件系统 fd 返回 EROFS
+    assert_eq!(call(55, cfd as usize, 0, 0), -30);
     assert_eq!(call(57, cfd as usize, 0, 0), 0);
+    // 悬空符号链接上的 fchownat(AT_SYMLINK_NOFOLLOW) 不应误报 ENOENT
+    assert_eq!(
+        call(
+            36,
+            c"/tmp/no-such-target".as_ptr() as usize,
+            CWD,
+            c"/tmp/dangling-link".as_ptr() as usize
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            54,
+            [
+                CWD,
+                c"/tmp/dangling-link".as_ptr() as usize,
+                0,
+                0,
+                0x100, // AT_SYMLINK_NOFOLLOW
+                0,
+            ]
+        ),
+        0
+    );
+    // RENAME_NOREPLACE 源不存在且目标存在时返回 ENOENT
+    assert_eq!(
+        syscall(
+            276,
+            [
+                CWD,
+                c"/tmp/no-such-src".as_ptr() as usize,
+                CWD,
+                c"/tmp/dangling-link".as_ptr() as usize,
+                1, // RENAME_NOREPLACE
+                0,
+            ]
+        ),
+        -2
+    );
+    assert_eq!(call(35, CWD, c"/tmp/dangling-link".as_ptr() as usize, 0), 0);
+    // waitid(P_PGID, 0, ...) 等待自身进程组
+    let pg_child = fork();
+    if pg_child == 0 {
+        exit(7);
+    }
+    let mut pg_info = [0i32; 32];
+    assert_eq!(
+        syscall(95, [2, 0, pg_info.as_mut_ptr() as usize, 4, 0, 0]),
+        0
+    );
+    assert_eq!((pg_info[4], pg_info[6]), (pg_child as i32, 7));
+    // rt_sigqueueinfo 透传 si_code/si_value
+    let mask = 1u64 << (10 - 1); // SIGUSR1
+    assert_eq!(
+        syscall(135, [0, (&mask as *const u64) as usize, 0, 8, 0, 0]),
+        0
+    );
+    let mut qinfo = [0u8; 128];
+    qinfo[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // SI_QUEUE
+    qinfo[24..32].copy_from_slice(&0x1234_5678_9abcusize.to_le_bytes());
+    let me = call(172, 0, 0, 0) as usize;
+    assert_eq!(call(138, me, 10, qinfo.as_ptr() as usize), 0);
+    let mut got = [0u8; 128];
+    assert_eq!(
+        syscall(
+            137,
+            [
+                (&mask as *const u64) as usize,
+                got.as_mut_ptr() as usize,
+                0,
+                8,
+                0,
+                0
+            ]
+        ),
+        10
+    );
+    assert_eq!(i32::from_le_bytes(got[8..12].try_into().unwrap()), -1);
+    assert_eq!(
+        usize::from_le_bytes(got[24..32].try_into().unwrap()),
+        0x1234_5678_9abc
+    );
+    assert_eq!(
+        syscall(135, [1, (&mask as *const u64) as usize, 0, 8, 0, 0]),
+        0
+    );
+    // mount tmpfs 支持 MS_RDONLY
     assert_eq!(call(34, CWD, c"/tmp/mnt-tmpfs".as_ptr() as usize, 0o755), 0);
     assert_eq!(
         syscall(
@@ -1328,12 +1425,26 @@ fn check_m2_runtime_extras() {
                 c"none".as_ptr() as usize,
                 c"/tmp/mnt-tmpfs".as_ptr() as usize,
                 c"tmpfs".as_ptr() as usize,
-                0,
+                1, // MS_RDONLY
                 0,
                 0,
             ],
         ),
         0
+    );
+    assert_eq!(
+        syscall(
+            56,
+            [
+                CWD,
+                c"/tmp/mnt-tmpfs/ro-test".as_ptr() as usize,
+                0o102,
+                0o644,
+                0,
+                0
+            ]
+        ),
+        -30
     );
     assert_eq!(call(39, c"/tmp/mnt-tmpfs".as_ptr() as usize, 0, 0), 0);
     assert_eq!(call(35, CWD, c"/tmp/mnt-tmpfs".as_ptr() as usize, 0x200), 0);

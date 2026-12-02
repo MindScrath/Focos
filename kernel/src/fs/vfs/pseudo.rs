@@ -344,6 +344,10 @@ pub trait ProcStateProvider: Send + Sync {
     fn mounts_text(&self) -> String;
     /// 返回当前可用物理内存（KiB）与总物理内存（KiB）。
     fn memory_kib(&self) -> (u64, u64);
+    /// 查询给定 TGID 的进程是否真实存在（存活或尚未回收的僵尸）。
+    fn pid_exists(&self, _pid: u64) -> bool {
+        false
+    }
 }
 
 /// `/proc` 伪文件系统：提供 `mounts`、`meminfo`、`version`、`cpuinfo`、`sys/kernel/pid_max` 及 `self`/`<pid>` 基础视图。
@@ -387,6 +391,9 @@ impl ProcFs {
             ),
             ino if (PROC_PID_STAT_BASE + 1..=PROC_PID_STAT_BASE + PROC_PID_LIMIT).contains(&ino) => {
                 let pid = ino - PROC_PID_STAT_BASE;
+                if !self.provider.pid_exists(pid) {
+                    return Err(FsError::NotFound);
+                }
                 Ok(format!(
                     "{pid} (focos) S 1 {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
                 ))
@@ -395,6 +402,9 @@ impl ProcFs {
                 .contains(&ino) =>
             {
                 let pid = ino - PROC_PID_STATUS_BASE;
+                if !self.provider.pid_exists(pid) {
+                    return Err(FsError::NotFound);
+                }
                 Ok(format!(
                     "Name:\tfocos\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n"
                 ))
@@ -439,6 +449,11 @@ impl Filesystem for ProcFs {
     }
 
     fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
+        if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&ino)
+            && !self.provider.pid_exists(ino - PROC_PID_DIR_BASE)
+        {
+            return Err(FsError::NotFound);
+        }
         if Self::is_dir_ino(ino) {
             return Ok(Self::proc_meta(ino, NodeKind::Directory, 0o040555, 0));
         }
@@ -454,6 +469,11 @@ impl Filesystem for ProcFs {
     fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError> {
         if !Self::is_dir_ino(parent) {
             return Err(FsError::NotADirectory);
+        }
+        if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&parent)
+            && !self.provider.pid_exists(parent - PROC_PID_DIR_BASE)
+        {
+            return Err(FsError::NotFound);
         }
         let ino = match (parent, name) {
             (p, ".") => p,
@@ -474,7 +494,7 @@ impl Filesystem for ProcFs {
                 let Ok(pid) = s.parse::<u64>() else {
                     return Ok(None);
                 };
-                if pid == 0 || pid > PROC_PID_LIMIT {
+                if pid == 0 || pid > PROC_PID_LIMIT || !self.provider.pid_exists(pid) {
                     return Ok(None);
                 }
                 PROC_PID_DIR_BASE + pid
@@ -533,6 +553,9 @@ impl Filesystem for ProcFs {
             ]),
             p if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) => {
                 let pid = p - PROC_PID_DIR_BASE;
+                if !self.provider.pid_exists(pid) {
+                    return Err(FsError::NotFound);
+                }
                 Ok(vec![
                     entry(p, NodeKind::Directory, "."),
                     entry(PROC_ROOT_INO, NodeKind::Directory, ".."),

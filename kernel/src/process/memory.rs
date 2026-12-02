@@ -1362,6 +1362,7 @@ impl Memory {
             )?;
             range.start
         };
+        let keep = old_count.min(new_count);
         let extra = new_count.saturating_sub(old_count);
         if extra > mm::available_frames() {
             return Err(ENOMEM);
@@ -1377,6 +1378,14 @@ impl Memory {
             .get_mut()
             .try_reserve(new_count)
             .map_err(|_| ENOMEM)?;
+        // 参照 mmap 顺序：先完成旧尾部与固定目标区间的共享页写回，再分配目标叶表。
+        let keep_end = old_addr + keep * PAGE_SIZE;
+        if keep_end < old_end {
+            self.sync_range(keep_end, old_end - keep_end, true)?;
+        }
+        if fixed {
+            self.sync_range(dst_start, new_len, true)?;
+        }
         for i in 0..new_count {
             let vpn = VirtAddr(dst_start + i * PAGE_SIZE).floor();
             if !self.table.get_mut().prepare_user_leaf(vpn) {
@@ -1385,15 +1394,43 @@ impl Memory {
             }
         }
         if fixed {
-            self.sync_range(dst_start, new_len, true)?;
             self.release(dst_start..dst_start + new_len);
         }
-        // 同步清理旧区间可能关联的 SHM 附着记录与重定位标记。
-        self.relocation_pages
-            .retain(|vpn| !(old_addr..old_end).contains(&vpn.start_addr().0));
-        self.trim_shm_attachments(old_addr..old_end);
+        // 仅裁剪被截断的旧尾部，将保留区间内的 SHM 附着记录与待重定位页平移至 dst_start。
+        if keep_end < old_end {
+            self.relocation_pages
+                .retain(|vpn| !(keep_end..old_end).contains(&vpn.start_addr().0));
+            self.trim_shm_attachments(keep_end..old_end);
+        }
+        for vpn in &mut self.relocation_pages {
+            let va = vpn.start_addr().0;
+            if (old_addr..keep_end).contains(&va) {
+                *vpn = VirtAddr(dst_start + (va - old_addr)).floor();
+            }
+        }
+        for att in &mut self.shm_attachments {
+            if (old_addr..keep_end).contains(&att.base) {
+                att.base = dst_start + (att.base - old_addr);
+            }
+            let mut next = Vec::new();
+            for r in att.ranges.drain(..) {
+                if r.end <= old_addr || r.start >= keep_end {
+                    next.push(r);
+                } else {
+                    if r.start < old_addr {
+                        next.push(r.start..old_addr);
+                    }
+                    let lo = r.start.max(old_addr);
+                    let hi = r.end.min(keep_end);
+                    next.push(dst_start + (lo - old_addr)..dst_start + (hi - old_addr));
+                    if r.end > keep_end {
+                        next.push(keep_end..r.end);
+                    }
+                }
+            }
+            att.ranges = next;
+        }
         // 从旧区间无拷贝迁出页对象并解除旧 PTE 映射。
-        let keep = old_count.min(new_count);
         let lo = self
             .pages
             .get_mut()

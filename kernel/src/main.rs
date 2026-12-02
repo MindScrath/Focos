@@ -93,6 +93,10 @@ impl ProcStateProvider for KernelProcProvider {
         let free_kib = (mm::available_frames() as u64) * 4;
         (free_kib, self.total_kib)
     }
+
+    fn pid_exists(&self, pid: u64) -> bool {
+        usize::try_from(pid).is_ok_and(process::runtime::tgid_exists)
+    }
 }
 
 #[cfg(not(target_arch = "riscv64"))]
