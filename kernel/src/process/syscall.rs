@@ -257,19 +257,7 @@ impl Scheduler {
             }
             nr::READV | nr::WRITEV => {
                 task.fds.get(a)?;
-                if c > 1024 {
-                    return Err(EINVAL);
-                }
-                let mut vectors = Vec::new();
-                vectors.try_reserve_exact(c).map_err(|_| ENOMEM)?;
-                for idx in 0..c {
-                    let mut pair = [0u8; 16];
-                    let ptr = b.checked_add(idx * 16).ok_or(EFAULT)?;
-                    task.memory.borrow().read(ptr, &mut pair)?;
-                    let addr = usize::from_le_bytes(pair[..8].try_into().unwrap());
-                    let len = usize::from_le_bytes(pair[8..].try_into().unwrap());
-                    vectors.push((addr, len));
-                }
+                let vectors = read_iovecs(&task.memory.borrow(), b, c)?;
                 return io(
                     task,
                     a,
@@ -277,6 +265,15 @@ impl Scheduler {
                     number == nr::WRITEV,
                     self.timer.frequency,
                 );
+            }
+            nr::PREAD64 | nr::PWRITE64 => {
+                let offset = u64::try_from(d as i64).map_err(|_| EINVAL)?;
+                return pio(task, a, &[(b, c)], offset, number == nr::PWRITE64);
+            }
+            nr::PREADV | nr::PWRITEV => {
+                let offset = u64::try_from(d as i64).map_err(|_| EINVAL)?;
+                let vectors = read_iovecs(&task.memory.borrow(), b, c)?;
+                return pio(task, a, &vectors, offset, number == nr::PWRITEV);
             }
             nr::PSELECT6 | nr::PPOLL => {
                 return super::poll::start(task, number, args, self.timer.frequency);
@@ -328,6 +325,155 @@ impl Scheduler {
                     _ => return Err(EINVAL),
                 };
                 self.write_time(task, b, ticks, 1_000_000_000)?;
+                0
+            }
+            nr::CLOCK_GETRES => {
+                if !matches!(a, 0..=7) {
+                    return Err(EINVAL);
+                }
+                if b != 0 {
+                    let res_ns = (1_000_000_000 / self.timer.frequency).max(1);
+                    time_pair(task, b, 0, res_ns)?;
+                }
+                0
+            }
+            nr::CLOCK_NANOSLEEP => {
+                const TIMER_ABSTIME: usize = 1;
+                if !matches!(a, 0 | 1 | 7) || b & !TIMER_ABSTIME != 0 {
+                    return Err(EINVAL);
+                }
+                let mut time = [0u8; 16];
+                task.memory.borrow().read(c, &mut time)?;
+                let sec = i64::from_le_bytes(time[..8].try_into().unwrap());
+                let ns = i64::from_le_bytes(time[8..].try_into().unwrap());
+                if sec < 0 || !(0..1_000_000_000).contains(&ns) {
+                    return Err(EINVAL);
+                }
+                let req_ns = (sec as u128) * 1_000_000_000 + (ns as u128);
+                let freq = u128::from(self.timer.frequency);
+                if b & TIMER_ABSTIME != 0 {
+                    let until = if a == 0 {
+                        let now_ns = u128::from(super::runtime::realtime_ns().ok_or(ENOSYS)?);
+                        if req_ns <= now_ns {
+                            return Ok(Action::Return(0));
+                        }
+                        let delta = ((req_ns - now_ns) * freq).div_ceil(1_000_000_000);
+                        hal::read_time().saturating_add(u64::try_from(delta).map_err(|_| EINVAL)?)
+                    } else {
+                        let target = (req_ns * freq).div_ceil(1_000_000_000);
+                        let target = u64::try_from(target).map_err(|_| EINVAL)?;
+                        if hal::read_time() >= target {
+                            return Ok(Action::Return(0));
+                        }
+                        target
+                    };
+                    return Ok(Action::Block(Wait::Until(until, 0)));
+                }
+                let ticks = (req_ns * freq).div_ceil(1_000_000_000);
+                if ticks == 0 {
+                    return Ok(Action::Return(0));
+                }
+                let until =
+                    hal::read_time().saturating_add(u64::try_from(ticks).map_err(|_| EINVAL)?);
+                return Ok(Action::Block(Wait::Until(until, d)));
+            }
+            nr::SYSLOG => {
+                const KERNEL_LOG: &[u8] = b"[    0.000000] FocOS kernel\n";
+                match a {
+                    0 | 1 | 5 | 6 | 7 | 8 => 0,
+                    9 => KERNEL_LOG.len(),
+                    10 => 4096,
+                    2..=4 => {
+                        let len = (c as i32).max(0) as usize;
+                        let n = len.min(KERNEL_LOG.len());
+                        if n > 0 {
+                            task.memory.borrow().write(b, &KERNEL_LOG[..n])?;
+                        }
+                        n
+                    }
+                    _ => return Err(EINVAL),
+                }
+            }
+            nr::SCHED_GET_PRIORITY_MAX => match a as i32 {
+                0 => 0,
+                1 | 2 => 99,
+                _ => return Err(EINVAL),
+            },
+            nr::SCHED_GET_PRIORITY_MIN => match a as i32 {
+                0 => 0,
+                1 | 2 => 1,
+                _ => return Err(EINVAL),
+            },
+            nr::SCHED_GETSCHEDULER => {
+                let pid = a as i32;
+                if pid < 0 {
+                    return Err(EINVAL);
+                }
+                let target = self.find_task(task, pid)?;
+                target.sched_policy as usize
+            }
+            nr::SCHED_GETPARAM => {
+                let pid = a as i32;
+                if pid < 0 || b == 0 {
+                    return Err(EINVAL);
+                }
+                let prio = self.find_task(task, pid)?.sched_priority;
+                task.memory.borrow().write(b, &prio.to_le_bytes())?;
+                0
+            }
+            nr::SCHED_SETSCHEDULER | nr::SCHED_SETPARAM => {
+                let pid = a as i32;
+                if pid < 0 {
+                    return Err(EINVAL);
+                }
+                let (policy, param_ptr) = if number == nr::SCHED_SETSCHEDULER {
+                    (Some(b as i32), c)
+                } else {
+                    (None, b)
+                };
+                if param_ptr == 0 {
+                    return Err(EINVAL);
+                }
+                let mut raw = [0u8; 4];
+                task.memory.borrow().read(param_ptr, &mut raw)?;
+                let prio = i32::from_le_bytes(raw);
+                let target = self.find_task_mut(task, pid)?;
+                let pol = policy.unwrap_or(target.sched_policy);
+                let valid = match pol {
+                    0 => prio == 0,
+                    1 | 2 => (1..=99).contains(&prio),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(EINVAL);
+                }
+                target.sched_policy = pol;
+                target.sched_priority = prio;
+                0
+            }
+            nr::SCHED_GETAFFINITY => {
+                let pid = a as i32;
+                if pid < 0 || b < 8 || !b.is_multiple_of(8) {
+                    return Err(EINVAL);
+                }
+                let _ = self.find_task(task, pid)?;
+                let mut mask = [0u8; 8];
+                mask[0] = 1; // 单 hart CPU 0
+                task.memory.borrow().write(c, &mask)?;
+                8
+            }
+            nr::SCHED_SETAFFINITY => {
+                let pid = a as i32;
+                if pid < 0 || b == 0 {
+                    return Err(EINVAL);
+                }
+                let _ = self.find_task(task, pid)?;
+                let check_len = b.min(128);
+                let mut buf = [0u8; 128];
+                task.memory.borrow().read(c, &mut buf[..check_len])?;
+                if buf[0] & 1 == 0 {
+                    return Err(EINVAL);
+                }
                 0
             }
             nr::SCHED_YIELD => return Ok(Action::Yield),
@@ -410,6 +556,26 @@ impl Scheduler {
                         .ok_or(ESRCH)?
                 }
             }
+            nr::SETSID => {
+                if task.group == task.tgid
+                    || self.live().any(|t| t.group == task.tgid)
+                    || self.zombies.iter().any(|z| z.group == task.tgid)
+                {
+                    return Err(EPERM);
+                }
+                let tgid = task.tgid;
+                task.group = tgid;
+                for t in self
+                    .ready
+                    .iter_mut()
+                    .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                {
+                    if t.tgid == tgid {
+                        t.group = tgid;
+                    }
+                }
+                tgid
+            }
             nr::UNAME => {
                 let mut data = [0u8; 65 * 6];
                 // release 表示 RISC-V Linux 用户 ABI 目标，version 保留 FocOS 自身版本。
@@ -435,10 +601,11 @@ impl Scheduler {
                     nr::SETRLIMIT => (0, a, b, 0),
                     _ => (a as i32, b, c, d),
                 };
-                if resource as u32 >= 16 {
+                let res = resource as u32;
+                if res >= 16 {
                     return Err(EINVAL);
                 }
-                if resource as u32 != 3 {
+                if !matches!(res, 3 | 7) {
                     return Err(EOPNOTSUPP);
                 }
                 let target = if pid == 0 || pid == task.pid as i32 || pid == task.tgid as i32 {
@@ -448,7 +615,12 @@ impl Scheduler {
                         .find(|t| t.pid as i32 == pid || t.tgid as i32 == pid)
                         .ok_or(ESRCH)?
                 };
-                let limits = target.stack_limit.get();
+                let (cell, cap) = if res == 3 {
+                    (&*target.stack_limit, super::memory::STACK_CAPACITY)
+                } else {
+                    (target.fds.nofile_limit(), super::fd::FD_LIMIT)
+                };
+                let limits = cell.get();
                 let mem = task.memory.borrow();
                 let update = if new != 0 || number == nr::SETRLIMIT {
                     let mut bytes = [0; 16];
@@ -458,7 +630,7 @@ impl Scheduler {
                     if soft > hard {
                         return Err(EINVAL);
                     }
-                    if hard > super::memory::STACK_CAPACITY {
+                    if hard > cap {
                         return Err(EPERM);
                     }
                     Some([soft, hard])
@@ -469,7 +641,7 @@ impl Scheduler {
                     mem.write(old, limits.map(usize::to_le_bytes).as_flattened())?;
                 }
                 if let Some(update) = update {
-                    target.stack_limit.set(update);
+                    cell.set(update);
                 }
                 0
             }
@@ -497,6 +669,38 @@ impl Scheduler {
             nr::GETTID => task.pid,
             nr::GETPPID => task.parent,
             nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0, // 启动进程与子进程使用同一组 root UID/GID。
+            nr::SHMGET => task.files.shm.shmget(a as i32, b, c, task.tgid)?,
+            nr::SHMAT => {
+                task.files
+                    .shm
+                    .shmat(&mut task.memory.borrow_mut(), a as i32, b, c, task.tgid)?
+            }
+            nr::SHMDT => {
+                task.files
+                    .shm
+                    .shmdt(&mut task.memory.borrow_mut(), a, task.tgid)?;
+                0
+            }
+            nr::SHMCTL => task
+                .files
+                .shm
+                .shmctl(&task.memory.borrow(), a as i32, b, c)?,
+            nr::SOCKETPAIR => {
+                if a != 1 {
+                    return Err(EAFNOSUPPORT);
+                }
+                let sock_type = b & 0xf;
+                let flags = b & !0xf;
+                if !matches!(sock_type, 1 | 2 | 5) || c != 0 {
+                    return Err(EINVAL);
+                }
+                task.memory.borrow().check(d, 8, true)?;
+                let pair = task.fds.socketpair(flags)?;
+                task.memory
+                    .borrow()
+                    .write(d, pair.map(i32::to_le_bytes).as_flattened())?;
+                0
+            }
             nr::BRK => task.memory.borrow_mut().brk(a),
             nr::MUNMAP => {
                 task.memory.borrow_mut().munmap(a, b)?;
@@ -551,6 +755,9 @@ impl Scheduler {
                 task.pid = task.tgid;
                 task.dead_threads.borrow_mut().leader_status = None;
                 task.robust_list = 0;
+                if Rc::strong_count(&task.memory) == 1 {
+                    task.files.shm.detach_all(&mut task.memory.borrow_mut());
+                }
                 task.memory = Rc::new(RefCell::new(program.memory));
                 let _ = task.files.mappings.reap();
                 task.context = program.context;
@@ -599,6 +806,19 @@ impl Scheduler {
                 task.memory.borrow_mut().protect(a, b, c)?;
                 0
             }
+            nr::MLOCK | nr::MUNLOCK => {
+                if b != 0 {
+                    task.memory.borrow().check(a, b, false)?;
+                }
+                0
+            }
+            nr::MLOCKALL => {
+                if a == 0 || a & !7 != 0 {
+                    return Err(EINVAL);
+                }
+                0
+            }
+            nr::MUNLOCKALL => 0,
             nr::WAIT4 => return self.wait4(task, args),
             nr::GETRANDOM => {
                 if c & !3 != 0 {
@@ -708,6 +928,24 @@ impl Scheduler {
         Ok(())
     }
 
+    fn find_task<'a>(&'a self, current: &'a Task, pid: i32) -> Result<&'a Task> {
+        if pid == 0 || pid == current.pid as i32 {
+            return Ok(current);
+        }
+        self.live().find(|t| t.pid as i32 == pid).ok_or(ESRCH)
+    }
+
+    fn find_task_mut<'a>(&'a mut self, current: &'a mut Task, pid: i32) -> Result<&'a mut Task> {
+        if pid == 0 || pid == current.pid as i32 {
+            return Ok(current);
+        }
+        self.ready
+            .iter_mut()
+            .chain(self.blocked.iter_mut().map(|(t, _)| t))
+            .find(|t| t.pid as i32 == pid)
+            .ok_or(ESRCH)
+    }
+
     fn write_time(&self, task: &Task, address: usize, ticks: u64, unit: u64) -> Result<()> {
         let freq = self.timer.frequency;
         let mut data = [0u8; 16];
@@ -716,6 +954,87 @@ impl Scheduler {
         data[8..].copy_from_slice(&frac.to_le_bytes());
         task.memory.borrow().write(address, &data)
     }
+}
+
+fn read_iovecs(mem: &super::Memory, ptr: usize, count: usize) -> Result<Vec<(usize, usize)>> {
+    if count > 1024 {
+        return Err(EINVAL);
+    }
+    let mut vectors = Vec::new();
+    vectors.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+    for idx in 0..count {
+        let mut pair = [0u8; 16];
+        let at = ptr.checked_add(idx * 16).ok_or(EFAULT)?;
+        mem.read(at, &mut pair)?;
+        let addr = usize::from_le_bytes(pair[..8].try_into().unwrap());
+        let len = usize::from_le_bytes(pair[8..].try_into().unwrap());
+        vectors.push((addr, len));
+    }
+    Ok(vectors)
+}
+
+fn pio(
+    task: &mut Task,
+    fd: usize,
+    vectors: &[(usize, usize)],
+    mut offset: u64,
+    write: bool,
+) -> Result<Action> {
+    let file = task.fds.get(fd)?;
+    let node = file.node().map_err(|_| ESPIPE)?;
+    if node.kind() != NodeKind::RegularFile {
+        return Err(ESPIPE);
+    }
+    if write && !node.writable() || !write && !node.readable() {
+        return Err(EBADF);
+    }
+    let len = vectors.iter().try_fold(0usize, |n, &(_, size)| {
+        n.checked_add(size)
+            .filter(|v| *v <= isize::MAX as usize)
+            .ok_or(EINVAL)
+    })?;
+    let mut buf = io_buffer(len.min(PIPE_BUF))?;
+    let mut done = 0usize;
+    let mem = task.memory.borrow();
+    for &(base, size) in vectors {
+        let mut pos = 0usize;
+        while pos < size {
+            let n = (size - pos).min(buf.len());
+            let op = (|| {
+                let at = base.checked_add(pos).ok_or(EFAULT)?;
+                if write {
+                    mem.read(at, &mut buf[..n])?;
+                    let got = node
+                        .write_at(offset, &buf[..n])
+                        .map_err(FsError::to_errno)?;
+                    task.files.mappings.wrote(node, offset, &buf[..got]);
+                    Ok(got)
+                } else {
+                    mem.check(at, n, true)?;
+                    let got = node
+                        .read_at(offset, &mut buf[..n])
+                        .map_err(FsError::to_errno)?;
+                    task.files
+                        .mappings
+                        .overlay_read(node, offset, &mut buf[..got]);
+                    mem.write(at, &buf[..got])?;
+                    Ok(got)
+                }
+            })();
+            let got = match op {
+                Ok(n) => n,
+                Err(_) if done > 0 => return Ok(Action::Return(done)),
+                Err(e) => return Err(e),
+            };
+            done += got;
+            offset = offset.saturating_add(got as u64);
+            if got < n {
+                return Ok(Action::Return(done));
+            }
+            pos += got;
+        }
+    }
+    Ok(Action::Return(done))
 }
 
 fn io(
@@ -953,7 +1272,7 @@ fn set_file_times(
             *t = match i64::from_le_bytes(pair[8..].try_into().unwrap()) {
                 0x3fffffff => FileTime::Now,
                 0x3ffffffe => FileTime::Omit,
-                0..=999_999_999 => FileTime::Set(u32::try_from(sec).map_err(|_| EOVERFLOW)?),
+                0..=999_999_999 => FileTime::Set(sec),
                 _ => return Err(EINVAL),
             };
         }
@@ -1016,7 +1335,7 @@ fn stat(task: &Task, address: usize, m: &Metadata) -> Result<()> {
     data[56..60].copy_from_slice(&4096u32.to_le_bytes());
     data[64..72].copy_from_slice(&m.blocks.to_le_bytes());
     for (i, t) in [(72, m.atime), (88, m.mtime), (104, m.ctime)] {
-        data[i..i + 8].copy_from_slice(&u64::from(t).to_le_bytes());
+        data[i..i + 8].copy_from_slice(&t.to_le_bytes());
     }
     task.memory.borrow().write(address, &data)
 }
@@ -1033,7 +1352,7 @@ fn statx(task: &Task, address: usize, m: Metadata) -> Result<()> {
     data[40..48].copy_from_slice(&m.size.to_le_bytes());
     data[48..56].copy_from_slice(&m.blocks.to_le_bytes());
     for (i, t) in [(64, m.atime), (96, m.ctime), (112, m.mtime)] {
-        data[i..i + 8].copy_from_slice(&u64::from(t).to_le_bytes());
+        data[i..i + 8].copy_from_slice(&t.to_le_bytes());
     }
     data[136..140].copy_from_slice(&((m.dev >> 8) as u32).to_le_bytes());
     data[140..144].copy_from_slice(&((m.dev & 0xff) as u32).to_le_bytes());

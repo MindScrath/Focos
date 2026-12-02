@@ -355,14 +355,22 @@ impl<D: BlockDevice> Ext4Fs<D> {
         } else {
             None
         };
-        let [atime, mtime] = times.map(|t| {
-            match t {
-                FileTime::Omit => None,
-                FileTime::Now => now,
-                FileTime::Set(s) => Some(s),
+        let atime = match times[0] {
+            FileTime::Omit => None,
+            FileTime::Now => now.map(|s| Ext4Timestamp::new(i64::from(s), 0)),
+            FileTime::Set(s) => {
+                let s = u32::try_from(s).map_err(|_| FsError::Overflow)?;
+                Some(Ext4Timestamp::new(i64::from(s), 0))
             }
-            .map(|s| Ext4Timestamp::new(i64::from(s), 0))
-        });
+        };
+        let mtime = match times[1] {
+            FileTime::Omit => None,
+            FileTime::Now => now.map(|s| Ext4Timestamp::new(i64::from(s), 0)),
+            FileTime::Set(s) => {
+                let s = u32::try_from(s).map_err(|_| FsError::Overflow)?;
+                Some(Ext4Timestamp::new(i64::from(s), 0))
+            }
+        };
         self.inner.update_inode_metadata(
             inode_num(ino)?,
             InodeMetadataUpdate {

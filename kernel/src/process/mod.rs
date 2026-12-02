@@ -9,6 +9,7 @@ mod futex;
 mod memory;
 mod poll;
 pub mod runtime;
+mod shm;
 mod signal;
 mod syscall;
 
@@ -119,6 +120,8 @@ struct Task {
     claimed: Option<signal::Info>,
     restore_mask: Option<u64>,
     altstack: [usize; 3],
+    sched_policy: i32,
+    sched_priority: i32,
     usage: Usage,
     children_usage: Usage,
 }
@@ -468,7 +471,9 @@ impl Scheduler {
         let memory = if vm {
             task.memory.clone()
         } else {
-            Rc::new(RefCell::new(task.memory.borrow().fork()?))
+            let forked = task.memory.borrow().fork()?;
+            task.files.shm.on_fork(&forked);
+            Rc::new(RefCell::new(forked))
         };
         let pid = self.next_pid;
         let next = pid
@@ -550,6 +555,8 @@ impl Scheduler {
             claimed: None,
             restore_mask: None,
             altstack: if vm && !vf { [0, 2, 0] } else { task.altstack },
+            sched_policy: task.sched_policy,
+            sched_priority: task.sched_priority,
             usage: Usage::default(),
             children_usage: Usage::default(),
         });
@@ -666,6 +673,9 @@ impl Scheduler {
         self.end_thread(&task);
         if task.pid == task.tgid {
             task.dead_threads.borrow_mut().leader_status = Some(status);
+        }
+        if Rc::strong_count(&task.memory) == 1 {
+            task.files.shm.detach_all(&mut task.memory.borrow_mut());
         }
         drop(task.memory);
         let _ = task.files.mappings.reap();
@@ -829,6 +839,15 @@ impl Scheduler {
 
                         if instruction_page_fault
                             && task.memory.borrow_mut().finish_relocation(address)
+                        {
+                            task.usage.minor_faults += 1;
+                            continue;
+                        }
+                        if !instruction_page_fault
+                            && task
+                                .memory
+                                .borrow_mut()
+                                .grow_stack(address, task.stack_limit.get()[0])
                         {
                             task.usage.minor_faults += 1;
                             continue;
@@ -1042,6 +1061,8 @@ pub unsafe fn run(
         claimed: None,
         restore_mask: None,
         altstack: [0, 2, 0],
+        sched_policy: 0,
+        sched_priority: 0,
         usage: Usage::default(),
         children_usage: Usage::default(),
     });
@@ -1053,6 +1074,7 @@ pub unsafe fn run(
     ));
     drop(sched);
     files.mappings.reap()?;
+    files.shm.clear_all();
     assert_eq!(
         before,
         mm::available_frames(),

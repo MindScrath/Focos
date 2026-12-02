@@ -31,6 +31,7 @@ pub enum FsError {
     CrossDevice,
     NotBlockDevice,
     NoDevice,
+    Overflow,
 }
 
 impl FsError {
@@ -61,6 +62,7 @@ impl FsError {
             Self::Unsupported => 38,      // ENOSYS
             Self::NotEmpty => 39,         // ENOTEMPTY
             Self::TooManySymlinks => 40,  // ELOOP
+            Self::Overflow => 75,         // EOVERFLOW
             Self::Corrupted => 117,       // EUCLEAN
         }
     }

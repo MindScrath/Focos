@@ -19,9 +19,10 @@ use elf::abi;
 
 pub(super) const SIGNAL_RETURN: usize = USER_END - PAGE_SIZE;
 const STACK_TOP: usize = SIGNAL_RETURN;
-pub(super) const STACK_CAPACITY: usize = 256 * 1024;
-const STACK_BASE: usize = STACK_TOP - STACK_CAPACITY;
-const MMAP_END: usize = STACK_BASE - PAGE_SIZE;
+const INITIAL_STACK: usize = 32 * 1024;
+pub(super) const STACK_CAPACITY: usize = 8 * 1024 * 1024;
+const STACK_LIMIT_BASE: usize = STACK_TOP - STACK_CAPACITY;
+const MMAP_END: usize = STACK_LIMIT_BASE - PAGE_SIZE;
 const ARG_MAX: usize = 128 * 1024;
 const USER_MIN: usize = 64 * 1024;
 const PIE_BASE: usize = 0x40_0000;
@@ -153,8 +154,10 @@ pub struct Memory {
     file_revision: u64,
     heap_base: usize,
     brk: usize,
+    stack_bottom: usize,
     /// 每个混合页独立完成 RW -> RX；其余尚未执行的页仍可重定位。
     relocation_pages: Vec<VirtPageNum>,
+    shm_attachments: Vec<(usize, usize, i32)>,
 }
 
 impl Memory {
@@ -165,7 +168,9 @@ impl Memory {
             file_revision: 0,
             heap_base: 0,
             brk: 0,
+            stack_bottom: STACK_TOP,
             relocation_pages: Vec::new(),
+            shm_attachments: Vec::new(),
         })
     }
 
@@ -223,7 +228,9 @@ impl Memory {
         let mut new = Self::empty()?;
         new.heap_base = self.heap_base;
         new.brk = self.brk;
+        new.stack_bottom = self.stack_bottom;
         new.relocation_pages = self.relocation_pages.clone();
+        new.shm_attachments = self.shm_attachments.clone();
         new.pages
             .try_reserve_exact(self.pages.len())
             .map_err(|_| ENOMEM)?;
@@ -451,8 +458,10 @@ impl Memory {
         if stack_limit == 0 || stack_limit > STACK_CAPACITY {
             return Err(E2BIG);
         }
-        let stack_base = STACK_TOP - stack_limit;
+        let init_stack = stack_limit.min(INITIAL_STACK).next_multiple_of(PAGE_SIZE);
+        let stack_base = STACK_TOP - init_stack;
         let mut space = Self::empty()?;
+        space.stack_bottom = stack_base;
         let image = space.map_elf(file, false)?;
         space.heap_base = image.end;
         space.brk = image.end;
@@ -650,6 +659,77 @@ impl Memory {
             && self
                 .resolve_write(VirtAddr(address).floor())
                 .unwrap_or(false)
+    }
+
+    pub fn grow_stack(&mut self, address: usize, limit: usize) -> bool {
+        let max_bytes = limit.min(STACK_CAPACITY).next_multiple_of(PAGE_SIZE);
+        let floor = STACK_TOP.saturating_sub(max_bytes);
+        if address < floor || address >= STACK_TOP {
+            return false;
+        }
+        let vpn = VirtAddr(address).floor();
+        if self.index(vpn).is_ok() {
+            return false;
+        }
+        if self.insert(vpn, Flags::R | Flags::W).is_err() {
+            return false;
+        }
+        self.stack_bottom = self.stack_bottom.min(vpn.start_addr().0);
+        true
+    }
+
+    pub fn map_shared_frames(
+        &mut self,
+        hint: usize,
+        fixed: bool,
+        writable: bool,
+        frames: &[Rc<FrameTracker>],
+    ) -> Result<usize> {
+        let len = frames.len().checked_mul(PAGE_SIZE).ok_or(ENOMEM)?;
+        let prot = if writable { 3 } else { 1 };
+        let options = if fixed {
+            super::abi::MAP_SHARED | super::abi::MAP_FIXED_NOREPLACE
+        } else {
+            super::abi::MAP_SHARED
+        };
+        let (range, flags) = self.mapping_range(hint, len, prot, options)?;
+        let start = range.start;
+        self.pages.try_reserve(frames.len()).map_err(|_| ENOMEM)?;
+        for (i, frame) in frames.iter().enumerate() {
+            let vpn = VirtAddr(start + i * PAGE_SIZE).floor();
+            if let Err(e) = self.insert_frame(vpn, flags, PageFrame::SharedAnon(frame.clone())) {
+                self.release(start..start + i * PAGE_SIZE);
+                self.prune_range(start..start + (i + 1) * PAGE_SIZE);
+                return Err(e);
+            }
+        }
+        Ok(start)
+    }
+
+    pub fn record_shm_attach(&mut self, start: usize, len: usize, shmid: i32) {
+        self.shm_attachments.push((start, len, shmid));
+    }
+
+    pub fn take_shm_attach(&mut self, start: usize) -> Option<(usize, i32)> {
+        let pos = self
+            .shm_attachments
+            .iter()
+            .position(|(addr, _, _)| *addr == start)?;
+        let (_, len, shmid) = self.shm_attachments.swap_remove(pos);
+        Some((len, shmid))
+    }
+
+    pub fn unmap_shm_range(&mut self, start: usize, len: usize) {
+        self.release(start..start + len);
+        self.prune_range(start..start + len);
+    }
+
+    pub fn shm_attachments(&self) -> &[(usize, usize, i32)] {
+        &self.shm_attachments
+    }
+
+    pub fn drain_shm_attachments(&mut self) -> Vec<(usize, usize, i32)> {
+        core::mem::take(&mut self.shm_attachments)
     }
 
     pub fn string(&self, addr: usize, limit: usize) -> Result<String> {

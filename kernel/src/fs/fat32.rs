@@ -1266,18 +1266,24 @@ impl<D: BlockDevice> Fat32Fs<D> {
             return Err(FsError::ReadOnly);
         }
         let now = self.now_sec();
+        let new_atime = match times[0] {
+            FileTime::Set(t) => Some(u32::try_from(t).map_err(|_| FsError::Overflow)?),
+            FileTime::Now => Some(now),
+            FileTime::Omit => None,
+        };
+        let new_mtime = match times[1] {
+            FileTime::Set(t) => Some(u32::try_from(t).map_err(|_| FsError::Overflow)?),
+            FileTime::Now => Some(now),
+            FileTime::Omit => None,
+        };
         let (old_atime, old_mtime) = {
             let node = self.nodes.get_mut(&ino).ok_or(FsError::NotFound)?;
             let prev = (node.atime, node.mtime);
-            match times[0] {
-                FileTime::Set(t) => node.atime = t,
-                FileTime::Now => node.atime = now,
-                FileTime::Omit => {}
+            if let Some(t) = new_atime {
+                node.atime = t;
             }
-            match times[1] {
-                FileTime::Set(t) => node.mtime = t,
-                FileTime::Now => node.mtime = now,
-                FileTime::Omit => {}
+            if let Some(t) = new_mtime {
+                node.mtime = t;
             }
             prev
         };

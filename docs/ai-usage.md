@@ -65,6 +65,7 @@
 | 12/1 自研 FAT32 与 `basic` 32/32 收口 | Antigravity（Gemini）辅助实现架构无关的自研 FAT32 核心（`kernel/src/fs/fat32.rs` + `Fat32Filesystem`）、稀疏/共享块设备与 MBR 分区探测（`kernel/src/block/sparse.rs`）、多盘 VirtIO 探测、`/dev/vda2` 块节点、VFS `mount`/`umount2`（系统调用 40/39）及默认比赛盘 `0644` `basic/run-all.sh` 启动适配，补充 host 边界单测与 QEMU 用户态回归 | `make check`（23 项 Rust 单测、36 项 Python 单测、`smoke`、`process-smoke`）全过；`process_smoke.py --image` 在 2025 原版镜像上跑通 `basic` musl/glibc 各 **32/32（102/102 断言）**、`BusyBox` 各 50/55、`Lua` 各 9/9；无参数 `official_test.py` 默认入口已复验。VisionFive2 真板重启校验留 M3（#6）继续 |
 | 12/1 进程信号与定时器 | Codex 辅助实现 RISC-V 用户信号帧、进程信号、实时定时器和阻塞唤醒，补充用户态回归。见 [CORE-001](../specs/CORE-001.md) | 单核 QEMU 运行信号、备用栈、休眠中断和原版 musl 进程基准。 |
 | 12/1 线程与比赛盘联调 | Codex 与 Antigravity 辅助实现线程创建、TLS、futex、退出唤醒及进程组审阅修复，编写两套 libc 实测入口。见 [CORE-001](../specs/CORE-001.md) | 单核 QEMU 验证静态及动态条件变量、健壮锁与线程退出。UnixBench 和 lmbench 的原始串口与逐项结果见 PR。VisionFive2 未运行。 |
+| 12/2 M2 运行时与内存扩展 | Antigravity（Gemini）辅助实现架构无关稀疏内存 `TmpFs`（`/tmp` 与 `/dev/shm`）、用户栈按需扩展（至 8 MiB）、System V 共享内存、`RLIMIT_NOFILE`、`pread64`/`pwrite64`/`preadv`/`pwritev`、调度与亲和性、`clock_nanosleep`/`clock_getres`、`mlock*`、`syslog`、`setsid` 及本地 `socketpair(AF_UNIX)`，补充用户态回归并同步 [CORE-001](../specs/CORE-001.md) | 单核 QEMU 8.2.2 通过完整 `make check`；2025 冻结比赛盘上 `libcbench`（musl/glibc 均 27/27，0 fault）、`cyclictest`（musl/glibc 含 400 进程 `hackbench` 全通）、`iozone`（musl/glibc 单进程与 4 进程全通）、`libctest`（musl static 106/107、dynamic 109/110，仅缺归属 #24 的 `socket`）、`busybox`（musl 53/55、glibc 52/55）。VisionFive2 真板未运行。 |
 
 ## 后续怎样记
 

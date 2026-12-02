@@ -974,6 +974,148 @@ fn check_vfat_mount() {
     assert_eq!(call(57, sfd as usize, 0, 0), 0);
 
     assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
+    check_m2_runtime_extras();
+}
+
+#[inline(never)]
+fn touch_deep_stack() -> u8 {
+    // 跨越初始 32 KiB 栈底并跳过中间页，验证按需扩栈与栈洞缺页均可正常分配。
+    let mut buf = [0u8; 64 * 1024];
+    let p_low = core::ptr::addr_of_mut!(buf[0]);
+    let p_mid = core::ptr::addr_of_mut!(buf[32 * 1024]);
+    let p_high = core::ptr::addr_of_mut!(buf[64 * 1024 - 1]);
+    unsafe {
+        p_low.write_volatile(0x11);
+        p_mid.write_volatile(0x22);
+        p_high.write_volatile(0x33);
+        p_low.read_volatile() ^ p_mid.read_volatile() ^ p_high.read_volatile()
+    }
+}
+
+fn check_m2_runtime_extras() {
+    const CWD: usize = (-100isize) as usize;
+    // 1. /tmp 与 /dev/shm 稀疏文件、64 位 utimensat 及 pread64/pwrite64/preadv/pwritev。
+    let tfd = syscall(
+        56,
+        [
+            CWD,
+            c"/tmp/sparse_check".as_ptr() as usize,
+            0x42,
+            0o644,
+            0,
+            0,
+        ],
+    );
+    assert!(tfd >= 0);
+    let tfd = tfd as usize;
+    let big_off = 1usize << 32;
+    assert_eq!(
+        syscall(68, [tfd, b"Hi64".as_ptr() as usize, 4, big_off, 0, 0]),
+        4
+    );
+    let mut rbuf = [0u8; 4];
+    assert_eq!(
+        syscall(67, [tfd, rbuf.as_mut_ptr() as usize, 4, big_off, 0, 0]),
+        4
+    );
+    assert_eq!(&rbuf, b"Hi64");
+    let iov_w = [[b"AB".as_ptr() as usize, 2], [b"CD".as_ptr() as usize, 2]];
+    assert_eq!(syscall(70, [tfd, iov_w.as_ptr() as usize, 2, 16, 0, 0]), 4);
+    let mut v1 = [0u8; 2];
+    let mut v2 = [0u8; 2];
+    let iov_r = [[v1.as_mut_ptr() as usize, 2], [v2.as_mut_ptr() as usize, 2]];
+    assert_eq!(syscall(69, [tfd, iov_r.as_ptr() as usize, 2, 16, 0, 0]), 4);
+    assert_eq!((&v1, &v2), (b"AB", b"CD"));
+    let future_ts = [[1i64 << 32, 0], [1i64 << 32, 0]];
+    assert_eq!(
+        syscall(88, [tfd, 0, future_ts.as_ptr() as usize, 0, 0, 0]),
+        0
+    );
+    assert_eq!(call(57, tfd, 0, 0), 0);
+    assert_eq!(call(35, CWD, c"/tmp/sparse_check".as_ptr() as usize, 0), 0);
+    let shm_fd = syscall(
+        56,
+        [CWD, c"/dev/shm/probe".as_ptr() as usize, 0x42, 0o600, 0, 0],
+    );
+    assert!(shm_fd >= 0);
+    assert_eq!(call(57, shm_fd as usize, 0, 0), 0);
+    assert_eq!(call(35, CWD, c"/dev/shm/probe".as_ptr() as usize, 0), 0);
+
+    // 2. 用户栈按需自动扩展（含跳跃访问中间栈洞）。
+    assert_eq!(touch_deep_stack(), 0x11 ^ 0x22 ^ 0x33);
+
+    // 3. RLIMIT_NOFILE 软限制生效与恢复。
+    let mut old_lim = [0usize; 2];
+    assert_eq!(
+        syscall(261, [0, 7, 0, old_lim.as_mut_ptr() as usize, 0, 0]),
+        0
+    );
+    let tight = [5usize, old_lim[1]];
+    assert_eq!(syscall(261, [0, 7, tight.as_ptr() as usize, 0, 0, 0]), 0);
+    let d1 = call(23, 1, 0, 0);
+    let d2 = call(23, 1, 0, 0);
+    assert!(d1 >= 0 && d2 >= 0);
+    assert_eq!(call(23, 1, 0, 0), -24);
+    assert_eq!(call(57, d1 as usize, 0, 0), 0);
+    assert_eq!(call(57, d2 as usize, 0, 0), 0);
+    assert_eq!(syscall(261, [0, 7, old_lim.as_ptr() as usize, 0, 0, 0]), 0);
+
+    // 4. System V 共享内存（父子共享并随 IPC_RMID + shmdt 完整回收）。
+    let shmid = call(194, 0, 4096, 0o600);
+    assert!(shmid > 0);
+    let shmptr = call(196, shmid as usize, 0, 0);
+    assert!(shmptr > 0);
+    let child = fork();
+    if child == 0 {
+        unsafe {
+            (shmptr as *mut u8).write_volatile(0x6d);
+        }
+        assert_eq!(call(197, shmptr as usize, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(unsafe { (shmptr as *const u8).read_volatile() }, 0x6d);
+    assert_eq!(call(195, shmid as usize, 0, 0), 0);
+    assert_eq!(call(197, shmptr as usize, 0, 0), 0);
+
+    // 5. 调度/亲和性、clock_getres/clock_nanosleep、mlockall、syslog 与 AF_UNIX socketpair。
+    let mut mask = [0u8; 8];
+    assert_eq!(call(123, 0, 8, mask.as_mut_ptr() as usize), 8);
+    assert_eq!(mask[0], 1);
+    assert_eq!(call(122, 0, 8, mask.as_ptr() as usize), 0);
+    let prio = 10i32;
+    assert_eq!(call(119, 0, 1, (&raw const prio) as usize), 0);
+    assert_eq!(call(120, 0, 0, 0), 1);
+    let mut got_prio = 0i32;
+    assert_eq!(call(121, 0, (&raw mut got_prio) as usize, 0), 0);
+    assert_eq!(got_prio, 10);
+    let zero_prio = 0i32;
+    assert_eq!(call(119, 0, 0, (&raw const zero_prio) as usize), 0);
+    assert_eq!(call(125, 1, 0, 0), 99);
+    assert_eq!(call(126, 1, 0, 0), 1);
+    let mut res = [0u64; 2];
+    assert_eq!(call(114, 1, res.as_mut_ptr() as usize, 0), 0);
+    assert!(res[1] > 0);
+    let short_sleep = [0u64, 1_000_000];
+    assert_eq!(
+        syscall(115, [1, 0, short_sleep.as_ptr() as usize, 0, 0, 0]),
+        0
+    );
+    assert_eq!(call(230, 1, 0, 0), 0);
+    assert_eq!(call(231, 0, 0, 0), 0);
+    let mut logbuf = [0u8; 32];
+    assert!(call(116, 3, logbuf.as_mut_ptr() as usize, logbuf.len()) > 0);
+    let mut sv = [0i32; 2];
+    assert_eq!(syscall(199, [1, 1, 0, sv.as_mut_ptr() as usize, 0, 0]), 0);
+    assert_eq!(write(sv[0] as usize, b"ping"), 4);
+    let mut spbuf = [0u8; 4];
+    assert_eq!(read(sv[1] as usize, &mut spbuf), 4);
+    assert_eq!(&spbuf, b"ping");
+    assert_eq!(write(sv[1] as usize, b"pong"), 4);
+    assert_eq!(read(sv[0] as usize, &mut spbuf), 4);
+    assert_eq!(&spbuf, b"pong");
+    assert_eq!(call(57, sv[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, sv[1] as usize, 0, 0), 0);
 }
 
 use core::sync::atomic::{AtomicU32, Ordering};

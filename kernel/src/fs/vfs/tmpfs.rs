@@ -1,0 +1,689 @@
+//! 架构无关、无 unsafe 的稀疏内存临时文件系统（用于 `/tmp` 与 `/dev/shm`）。
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use spin::Mutex;
+
+use crate::fs::error::FsError;
+use crate::fs::ext4::FsClock;
+use crate::fs::vfs::{DirEntry, FileTime, Filesystem, FsStats, Metadata, NodeKind};
+
+const PAGE_BYTES: usize = 4096;
+const ROOT_INO: u64 = 1;
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+
+enum TmpData {
+    File {
+        size: u64,
+        pages: BTreeMap<u64, Box<[u8; PAGE_BYTES]>>,
+    },
+    Dir {
+        parent: u64,
+        entries: BTreeMap<String, u64>,
+    },
+    Symlink(String),
+}
+
+struct TmpNode {
+    ino: u64,
+    mode: u16,
+    nlink: u16,
+    atime: i64,
+    mtime: i64,
+    ctime: i64,
+    data: TmpData,
+}
+
+impl TmpNode {
+    fn kind(&self) -> NodeKind {
+        match self.data {
+            TmpData::File { .. } => NodeKind::RegularFile,
+            TmpData::Dir { .. } => NodeKind::Directory,
+            TmpData::Symlink(_) => NodeKind::Symlink,
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match &self.data {
+            TmpData::File { size, .. } => *size,
+            TmpData::Dir { .. } => 0,
+            TmpData::Symlink(target) => target.len() as u64,
+        }
+    }
+
+    fn blocks(&self) -> u64 {
+        match &self.data {
+            TmpData::File { pages, .. } => (pages.len() as u64) * ((PAGE_BYTES / 512) as u64),
+            _ => 0,
+        }
+    }
+
+    fn metadata(&self, dev: u64) -> Metadata {
+        Metadata {
+            dev,
+            ino: self.ino,
+            kind: self.kind(),
+            mode: self.mode,
+            uid: 0,
+            gid: 0,
+            nlink: self.nlink,
+            size: self.size(),
+            blocks: self.blocks(),
+            atime: self.atime,
+            mtime: self.mtime,
+            ctime: self.ctime,
+        }
+    }
+}
+
+struct TmpInner {
+    dev: u64,
+    clock: FsClock,
+    next_ino: u64,
+    nodes: BTreeMap<u64, TmpNode>,
+}
+
+impl TmpInner {
+    fn now_sec(&self) -> i64 {
+        self.clock.now_sec_ns().0
+    }
+
+    fn node(&self, ino: u64) -> Result<&TmpNode, FsError> {
+        self.nodes.get(&ino).ok_or(FsError::NotFound)
+    }
+
+    fn node_mut(&mut self, ino: u64) -> Result<&mut TmpNode, FsError> {
+        self.nodes.get_mut(&ino).ok_or(FsError::NotFound)
+    }
+
+    fn write_at_locked(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if data.is_empty() {
+            let n = self.node(ino)?;
+            if n.kind() == NodeKind::Directory {
+                return Err(FsError::IsADirectory);
+            }
+            return Ok(0);
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(FsError::FileTooLarge)?;
+        if end > i64::MAX as u64 {
+            return Err(FsError::FileTooLarge);
+        }
+        let now = self.now_sec();
+        let node = self.node_mut(ino)?;
+        let TmpData::File { size, pages } = &mut node.data else {
+            return Err(match node.kind() {
+                NodeKind::Directory => FsError::IsADirectory,
+                _ => FsError::InvalidInput,
+            });
+        };
+        let mut done = 0usize;
+        while done < data.len() {
+            let pos = offset + done as u64;
+            let page_idx = pos / PAGE_BYTES as u64;
+            let page_off = (pos % PAGE_BYTES as u64) as usize;
+            let take = (PAGE_BYTES - page_off).min(data.len() - done);
+            let chunk = &data[done..done + take];
+            if let Some(page) = pages.get_mut(&page_idx) {
+                page[page_off..page_off + take].copy_from_slice(chunk);
+            } else if chunk.iter().any(|&b| b != 0) {
+                let mut raw = Vec::new();
+                raw.try_reserve_exact(PAGE_BYTES)
+                    .map_err(|_| FsError::NoSpace)?;
+                raw.resize(PAGE_BYTES, 0);
+                raw[page_off..page_off + take].copy_from_slice(chunk);
+                let boxed: Box<[u8; PAGE_BYTES]> = raw
+                    .into_boxed_slice()
+                    .try_into()
+                    .map_err(|_| FsError::NoSpace)?;
+                pages.insert(page_idx, boxed);
+            }
+            done += take;
+        }
+        if end > *size {
+            *size = end;
+        }
+        node.mtime = now;
+        node.ctime = now;
+        Ok(done)
+    }
+}
+
+/// 稀疏内存临时文件系统。
+pub struct TmpFs {
+    inner: Mutex<TmpInner>,
+}
+
+impl TmpFs {
+    pub fn with_clock(dev: u64, clock: FsClock) -> Self {
+        let now = clock.now_sec_ns().0;
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            ROOT_INO,
+            TmpNode {
+                ino: ROOT_INO,
+                mode: 0o041777,
+                nlink: 2,
+                atime: now,
+                mtime: now,
+                ctime: now,
+                data: TmpData::Dir {
+                    parent: ROOT_INO,
+                    entries: BTreeMap::new(),
+                },
+            },
+        );
+        Self {
+            inner: Mutex::new(TmpInner {
+                dev,
+                clock,
+                next_ino: ROOT_INO + 1,
+                nodes,
+            }),
+        }
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), FsError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(FsError::InvalidInput);
+    }
+    if name.len() > 255 {
+        return Err(FsError::NameTooLong);
+    }
+    Ok(())
+}
+
+impl Filesystem for TmpFs {
+    fn name(&self) -> &'static str {
+        "tmpfs"
+    }
+
+    fn stats(&self) -> Result<FsStats, FsError> {
+        let inner = self.inner.lock();
+        let used_pages: u64 = inner
+            .nodes
+            .values()
+            .map(|n| match &n.data {
+                TmpData::File { pages, .. } => pages.len() as u64,
+                _ => 0,
+            })
+            .sum();
+        let total_blocks: u64 = 16_384;
+        let free = total_blocks.saturating_sub(used_pages);
+        Ok(FsStats {
+            magic: TMPFS_MAGIC,
+            block_size: PAGE_BYTES as u64,
+            blocks: total_blocks,
+            free,
+            available: free,
+            inodes: 4096,
+            free_inodes: 4096u64.saturating_sub(inner.nodes.len() as u64),
+            id: inner.dev,
+            read_only: false,
+        })
+    }
+
+    fn set_times(&self, ino: u64, times: [FileTime; 2]) -> Result<(), FsError> {
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        let node = inner.node_mut(ino)?;
+        match times[0] {
+            FileTime::Omit => {}
+            FileTime::Now => node.atime = now,
+            FileTime::Set(s) => node.atime = s,
+        }
+        match times[1] {
+            FileTime::Omit => {}
+            FileTime::Now => node.mtime = now,
+            FileTime::Set(s) => node.mtime = s,
+        }
+        node.ctime = now;
+        Ok(())
+    }
+
+    fn root_inode(&self) -> u64 {
+        ROOT_INO
+    }
+
+    fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
+        let inner = self.inner.lock();
+        Ok(inner.node(ino)?.metadata(inner.dev))
+    }
+
+    fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError> {
+        let inner = self.inner.lock();
+        let dir = inner.node(parent)?;
+        let TmpData::Dir {
+            parent: up,
+            entries,
+        } = &dir.data
+        else {
+            return Err(FsError::NotADirectory);
+        };
+        let target_ino = match name {
+            "." => Some(parent),
+            ".." => Some(*up),
+            _ => entries.get(name).copied(),
+        };
+        match target_ino {
+            Some(ino) => Ok(Some(inner.node(ino)?.metadata(inner.dev))),
+            None => Ok(None),
+        }
+    }
+
+    fn read_dir(&self, dir_ino: u64) -> Result<Vec<DirEntry>, FsError> {
+        let inner = self.inner.lock();
+        let dir = inner.node(dir_ino)?;
+        let TmpData::Dir { parent, entries } = &dir.data else {
+            return Err(FsError::NotADirectory);
+        };
+        let mut out = Vec::with_capacity(entries.len() + 2);
+        out.push(DirEntry {
+            ino: dir_ino,
+            kind: NodeKind::Directory,
+            name: ".".to_string(),
+        });
+        out.push(DirEntry {
+            ino: *parent,
+            kind: NodeKind::Directory,
+            name: "..".to_string(),
+        });
+        for (name, &ino) in entries {
+            if let Some(node) = inner.nodes.get(&ino) {
+                out.push(DirEntry {
+                    ino,
+                    kind: node.kind(),
+                    name: name.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let inner = self.inner.lock();
+        let node = inner.node(ino)?;
+        let TmpData::File { size, pages } = &node.data else {
+            return Err(match node.kind() {
+                NodeKind::Directory => FsError::IsADirectory,
+                _ => FsError::InvalidInput,
+            });
+        };
+        if buf.is_empty() || offset >= *size {
+            return Ok(0);
+        }
+        let to_read = (*size - offset).min(buf.len() as u64) as usize;
+        let mut done = 0usize;
+        while done < to_read {
+            let pos = offset + done as u64;
+            let page_idx = pos / PAGE_BYTES as u64;
+            let page_off = (pos % PAGE_BYTES as u64) as usize;
+            let take = (PAGE_BYTES - page_off).min(to_read - done);
+            if let Some(page) = pages.get(&page_idx) {
+                buf[done..done + take].copy_from_slice(&page[page_off..page_off + take]);
+            } else {
+                buf[done..done + take].fill(0);
+            }
+            done += take;
+        }
+        Ok(to_read)
+    }
+
+    fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.inner.lock().write_at_locked(ino, offset, data)
+    }
+
+    fn append_at(&self, ino: u64, data: &[u8]) -> Result<(u64, usize), FsError> {
+        let mut inner = self.inner.lock();
+        let end = inner.node(ino)?.size();
+        let n = inner.write_at_locked(ino, end, data)?;
+        Ok((end.saturating_add(n as u64), n))
+    }
+
+    fn truncate(&self, ino: u64, new_size: u64) -> Result<(), FsError> {
+        if new_size > i64::MAX as u64 {
+            return Err(FsError::FileTooLarge);
+        }
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        let node = inner.node_mut(ino)?;
+        let TmpData::File { size, pages } = &mut node.data else {
+            return Err(match node.kind() {
+                NodeKind::Directory => FsError::IsADirectory,
+                _ => FsError::InvalidInput,
+            });
+        };
+        if new_size < *size {
+            let keep_pages = new_size.div_ceil(PAGE_BYTES as u64);
+            pages.retain(|&idx, _| idx < keep_pages);
+            let rem = (new_size % PAGE_BYTES as u64) as usize;
+            if rem != 0
+                && let Some(tail) = pages.get_mut(&(new_size / PAGE_BYTES as u64))
+            {
+                tail[rem..].fill(0);
+            }
+        }
+        *size = new_size;
+        node.mtime = now;
+        node.ctime = now;
+        Ok(())
+    }
+
+    fn create_file(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
+        validate_name(name)?;
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        let ino = inner.next_ino;
+        {
+            let dir = inner.node(parent)?;
+            let TmpData::Dir { entries, .. } = &dir.data else {
+                return Err(FsError::NotADirectory);
+            };
+            if entries.contains_key(name) {
+                return Err(FsError::AlreadyExists);
+            }
+        }
+        inner.next_ino += 1;
+        let node = TmpNode {
+            ino,
+            mode: 0o100000 | (mode & 0o7777),
+            nlink: 1,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            data: TmpData::File {
+                size: 0,
+                pages: BTreeMap::new(),
+            },
+        };
+        let meta = node.metadata(inner.dev);
+        inner.nodes.insert(ino, node);
+        if let TmpData::Dir { entries, .. } = &mut inner.node_mut(parent)?.data {
+            entries.insert(name.to_string(), ino);
+        }
+        let dir = inner.node_mut(parent)?;
+        dir.mtime = now;
+        dir.ctime = now;
+        Ok(meta)
+    }
+
+    fn create_dir(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
+        validate_name(name)?;
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        let ino = inner.next_ino;
+        {
+            let dir = inner.node(parent)?;
+            let TmpData::Dir { entries, .. } = &dir.data else {
+                return Err(FsError::NotADirectory);
+            };
+            if entries.contains_key(name) {
+                return Err(FsError::AlreadyExists);
+            }
+        }
+        inner.next_ino += 1;
+        let node = TmpNode {
+            ino,
+            mode: 0o040000 | (mode & 0o7777),
+            nlink: 2,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            data: TmpData::Dir {
+                parent,
+                entries: BTreeMap::new(),
+            },
+        };
+        let meta = node.metadata(inner.dev);
+        inner.nodes.insert(ino, node);
+        let dir = inner.node_mut(parent)?;
+        if let TmpData::Dir { entries, .. } = &mut dir.data {
+            entries.insert(name.to_string(), ino);
+        }
+        dir.nlink = dir.nlink.saturating_add(1);
+        dir.mtime = now;
+        dir.ctime = now;
+        Ok(meta)
+    }
+
+    fn create_symlink(&self, parent: u64, name: &str, target: &str) -> Result<Metadata, FsError> {
+        validate_name(name)?;
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        let ino = inner.next_ino;
+        {
+            let dir = inner.node(parent)?;
+            let TmpData::Dir { entries, .. } = &dir.data else {
+                return Err(FsError::NotADirectory);
+            };
+            if entries.contains_key(name) {
+                return Err(FsError::AlreadyExists);
+            }
+        }
+        inner.next_ino += 1;
+        let node = TmpNode {
+            ino,
+            mode: 0o120777,
+            nlink: 1,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            data: TmpData::Symlink(target.to_string()),
+        };
+        let meta = node.metadata(inner.dev);
+        inner.nodes.insert(ino, node);
+        let dir = inner.node_mut(parent)?;
+        if let TmpData::Dir { entries, .. } = &mut dir.data {
+            entries.insert(name.to_string(), ino);
+        }
+        dir.mtime = now;
+        dir.ctime = now;
+        Ok(meta)
+    }
+
+    fn read_symlink(&self, ino: u64) -> Result<String, FsError> {
+        let inner = self.inner.lock();
+        match &inner.node(ino)?.data {
+            TmpData::Symlink(target) => Ok(target.clone()),
+            _ => Err(FsError::InvalidInput),
+        }
+    }
+
+    fn hard_link(&self, target: u64, parent: u64, name: &str) -> Result<Metadata, FsError> {
+        validate_name(name)?;
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        if inner.node(target)?.kind() == NodeKind::Directory {
+            return Err(FsError::PermissionDenied);
+        }
+        {
+            let dir = inner.node(parent)?;
+            let TmpData::Dir { entries, .. } = &dir.data else {
+                return Err(FsError::NotADirectory);
+            };
+            if entries.contains_key(name) {
+                return Err(FsError::AlreadyExists);
+            }
+        }
+        {
+            let dir = inner.node_mut(parent)?;
+            if let TmpData::Dir { entries, .. } = &mut dir.data {
+                entries.insert(name.to_string(), target);
+            }
+            dir.mtime = now;
+            dir.ctime = now;
+        }
+        let dev = inner.dev;
+        let node = inner.node_mut(target)?;
+        node.nlink = node.nlink.saturating_add(1);
+        node.ctime = now;
+        Ok(node.metadata(dev))
+    }
+
+    fn unlink(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+        validate_name(name)?;
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        let ino = {
+            let dir = inner.node(parent)?;
+            let TmpData::Dir { entries, .. } = &dir.data else {
+                return Err(FsError::NotADirectory);
+            };
+            *entries.get(name).ok_or(FsError::NotFound)?
+        };
+        if inner.node(ino)?.kind() == NodeKind::Directory {
+            return Err(FsError::IsADirectory);
+        }
+        let dir = inner.node_mut(parent)?;
+        if let TmpData::Dir { entries, .. } = &mut dir.data {
+            entries.remove(name);
+        }
+        dir.mtime = now;
+        dir.ctime = now;
+        let node = inner.node_mut(ino)?;
+        node.nlink = node.nlink.saturating_sub(1);
+        node.ctime = now;
+        Ok((ino, node.nlink == 0))
+    }
+
+    fn rmdir(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+        validate_name(name)?;
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        let ino = {
+            let dir = inner.node(parent)?;
+            let TmpData::Dir { entries, .. } = &dir.data else {
+                return Err(FsError::NotADirectory);
+            };
+            *entries.get(name).ok_or(FsError::NotFound)?
+        };
+        match &inner.node(ino)?.data {
+            TmpData::Dir { entries, .. } if !entries.is_empty() => return Err(FsError::NotEmpty),
+            TmpData::Dir { .. } => {}
+            _ => return Err(FsError::NotADirectory),
+        }
+        let dir = inner.node_mut(parent)?;
+        if let TmpData::Dir { entries, .. } = &mut dir.data {
+            entries.remove(name);
+        }
+        dir.nlink = dir.nlink.saturating_sub(1);
+        dir.mtime = now;
+        dir.ctime = now;
+        let node = inner.node_mut(ino)?;
+        node.nlink = 0;
+        node.ctime = now;
+        Ok((ino, true))
+    }
+
+    fn reap_unlinked(&self, ino: u64) -> Result<(), FsError> {
+        let mut inner = self.inner.lock();
+        if inner.nodes.get(&ino).is_some_and(|n| n.nlink == 0) {
+            inner.nodes.remove(&ino);
+        }
+        Ok(())
+    }
+
+    fn rename(
+        &self,
+        old_parent: u64,
+        old_name: &str,
+        new_parent: u64,
+        new_name: &str,
+    ) -> Result<Option<(u64, bool)>, FsError> {
+        validate_name(old_name)?;
+        validate_name(new_name)?;
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        let src_ino = {
+            let dir = inner.node(old_parent)?;
+            let TmpData::Dir { entries, .. } = &dir.data else {
+                return Err(FsError::NotADirectory);
+            };
+            *entries.get(old_name).ok_or(FsError::NotFound)?
+        };
+        let dst_ino = {
+            let dir = inner.node(new_parent)?;
+            let TmpData::Dir { entries, .. } = &dir.data else {
+                return Err(FsError::NotADirectory);
+            };
+            entries.get(new_name).copied()
+        };
+        if dst_ino == Some(src_ino) {
+            return Ok(None);
+        }
+        let src_is_dir = inner.node(src_ino)?.kind() == NodeKind::Directory;
+        if src_is_dir {
+            let mut cur = new_parent;
+            loop {
+                if cur == src_ino {
+                    return Err(FsError::InvalidInput);
+                }
+                if cur == ROOT_INO {
+                    break;
+                }
+                match &inner.node(cur)?.data {
+                    TmpData::Dir { parent, .. } => cur = *parent,
+                    _ => break,
+                }
+            }
+        }
+        let mut replaced = None;
+        if let Some(di) = dst_ino {
+            let dst_node = inner.node(di)?;
+            let dst_is_dir = dst_node.kind() == NodeKind::Directory;
+            if src_is_dir && !dst_is_dir {
+                return Err(FsError::NotADirectory);
+            }
+            if !src_is_dir && dst_is_dir {
+                return Err(FsError::IsADirectory);
+            }
+            if let TmpData::Dir { entries, .. } = &dst_node.data
+                && !entries.is_empty()
+            {
+                return Err(FsError::NotEmpty);
+            }
+            let dn = inner.node_mut(di)?;
+            dn.nlink = if dst_is_dir {
+                0
+            } else {
+                dn.nlink.saturating_sub(1)
+            };
+            dn.ctime = now;
+            replaced = Some((di, dn.nlink == 0));
+        }
+        {
+            let old_dir = inner.node_mut(old_parent)?;
+            if let TmpData::Dir { entries, .. } = &mut old_dir.data {
+                entries.remove(old_name);
+            }
+            if src_is_dir && old_parent != new_parent {
+                old_dir.nlink = old_dir.nlink.saturating_sub(1);
+            }
+            old_dir.mtime = now;
+            old_dir.ctime = now;
+        }
+        {
+            let new_dir = inner.node_mut(new_parent)?;
+            if let TmpData::Dir { entries, .. } = &mut new_dir.data {
+                entries.insert(new_name.to_string(), src_ino);
+            }
+            if src_is_dir && old_parent != new_parent && dst_ino.is_none() {
+                new_dir.nlink = new_dir.nlink.saturating_add(1);
+            }
+            new_dir.mtime = now;
+            new_dir.ctime = now;
+        }
+        if src_is_dir && let TmpData::Dir { parent, .. } = &mut inner.node_mut(src_ino)?.data {
+            *parent = new_parent;
+        }
+        Ok(replaced)
+    }
+
+    fn sync(&self) -> Result<(), FsError> {
+        Ok(())
+    }
+}

@@ -24,6 +24,10 @@ enum Kind {
     Node(Arc<OpenFileDescription>),
     ReadPipe(Rc<RefCell<Pipe>>),
     WritePipe(Rc<RefCell<Pipe>>),
+    SocketPair {
+        rx: Rc<RefCell<Pipe>>,
+        tx: Rc<RefCell<Pipe>>,
+    },
 }
 
 pub struct OpenFile {
@@ -37,6 +41,10 @@ impl Drop for OpenFile {
         match &self.kind {
             Kind::ReadPipe(p) => p.borrow_mut().reader = false,
             Kind::WritePipe(p) => p.borrow_mut().writer = false,
+            Kind::SocketPair { rx, tx } => {
+                rx.borrow_mut().reader = false;
+                tx.borrow_mut().writer = false;
+            }
             _ => {}
         }
     }
@@ -47,8 +55,9 @@ impl OpenFile {
         matches!(&self.kind, Kind::Node(f) if f.readable() && f.console_io().is_some())
     }
     pub fn pipe_space(&self) -> Option<Result<usize>> {
-        let Kind::WritePipe(pipe) = &self.kind else {
-            return None;
+        let pipe = match &self.kind {
+            Kind::WritePipe(p) | Kind::SocketPair { tx: p, .. } => p,
+            _ => return None,
         };
         let p = pipe.borrow();
         Some(if p.reader {
@@ -78,6 +87,14 @@ impl OpenFile {
                 (if p.bytes.len() < PIPE_BUF { write } else { 0 })
                     | (if p.reader { 0 } else { ERR })
             }
+            Kind::SocketPair { rx, tx } => {
+                let r = rx.borrow();
+                let t = tx.borrow();
+                (if r.bytes.is_empty() { 0 } else { read })
+                    | (if r.writer { 0 } else { HUP })
+                    | (if t.bytes.len() < PIPE_BUF { write } else { 0 })
+                    | (if t.reader { 0 } else { ERR })
+            }
         };
         available & (requested | HUP | ERR)
     }
@@ -96,15 +113,16 @@ impl OpenFile {
             .set((self.flags.get() & !(NONBLOCK | APPEND)) | (flags & (NONBLOCK | APPEND)));
     }
     pub fn pipe_read_len(&self) -> Option<usize> {
-        let Kind::ReadPipe(pipe) = &self.kind else {
-            return None;
+        let pipe = match &self.kind {
+            Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => p,
+            _ => return None,
         };
         Some(pipe.borrow().bytes.len())
     }
     pub fn read_ready(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => !f.readable() || f.console_io().is_none_or(|c| c.read_ready()),
-            Kind::ReadPipe(p) => {
+            Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => {
                 let p = p.borrow();
                 !p.bytes.is_empty() || !p.writer
             }
@@ -114,7 +132,7 @@ impl OpenFile {
     pub fn read(&self, dst: &mut [u8]) -> Result<usize> {
         match &self.kind {
             Kind::Node(f) => f.read(dst).map_err(FsError::to_errno),
-            Kind::ReadPipe(p) => {
+            Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => {
                 let mut p = p.borrow_mut();
                 if p.bytes.is_empty() && p.writer && !dst.is_empty() {
                     return Err(EAGAIN);
@@ -133,7 +151,7 @@ impl OpenFile {
             Kind::Node(f) => f
                 .write_with_append(data, self.flags() & APPEND != 0)
                 .map_err(FsError::to_errno),
-            Kind::WritePipe(p) => {
+            Kind::WritePipe(p) | Kind::SocketPair { tx: p, .. } => {
                 let mut p = p.borrow_mut();
                 if !p.reader && !data.is_empty() {
                     return Err(EPIPE);
@@ -169,6 +187,7 @@ impl OpenFile {
         match &self.kind {
             Kind::Node(f) => f.stats().map_err(FsError::to_errno),
             Kind::ReadPipe(_) | Kind::WritePipe(_) => Ok(FsStats::pseudo(0x50495045, 4, false)),
+            Kind::SocketPair { .. } => Ok(FsStats::pseudo(0x534f434b, 7, false)),
         }
     }
 
@@ -176,6 +195,7 @@ impl OpenFile {
         let (dev, ino, kind) = match &self.kind {
             Kind::Node(f) => return f.stat().map_err(FsError::to_errno),
             Kind::ReadPipe(p) | Kind::WritePipe(p) => (4, p.borrow().ino, NodeKind::Fifo),
+            Kind::SocketPair { rx, .. } => (7, rx.borrow().ino, NodeKind::Fifo),
         };
         Ok(Metadata {
             dev,
@@ -195,35 +215,51 @@ impl OpenFile {
 }
 
 #[derive(Clone)]
-pub struct Fds(Rc<RefCell<FdTable<Rc<OpenFile>>>>);
+pub struct Fds {
+    table: Rc<RefCell<FdTable<Rc<OpenFile>>>>,
+    nofile: Rc<Cell<[usize; 2]>>,
+}
 
 impl Fds {
     pub fn fork_copy(&self) -> Self {
-        Self(Rc::new(RefCell::new(self.0.borrow().clone())))
+        Self {
+            table: Rc::new(RefCell::new(self.table.borrow().clone())),
+            nofile: Rc::new(Cell::new(self.nofile.get())),
+        }
+    }
+    pub fn nofile_limit(&self) -> &Cell<[usize; 2]> {
+        &self.nofile
+    }
+    fn soft_limit(&self) -> usize {
+        self.nofile.get()[0].min(FD_LIMIT)
     }
     pub fn stdio(fs: &BootVolume) -> Result<Self> {
-        let mut fds = Self(Rc::new(RefCell::new(FdTable::new())));
+        let mut fds = Self {
+            table: Rc::new(RefCell::new(FdTable::new())),
+            nofile: Rc::new(Cell::new([FD_LIMIT, FD_LIMIT])),
+        };
         fds.open(fs, "/dev/console", 0, 0)?;
         let out = fds.open(fs, "/dev/console", 1, 0)?;
         fds.dup(out, 2, false)?;
         Ok(fds)
     }
     fn add(&mut self, file: Rc<OpenFile>, from: usize, cloexec: bool) -> Result<usize> {
-        let fd = self.0.borrow().free_from(from, FD_LIMIT).ok_or(EMFILE)?;
-        self.0.borrow_mut().install(fd, file, cloexec);
+        let limit = self.soft_limit();
+        let fd = self.table.borrow().free_from(from, limit).ok_or(EMFILE)?;
+        self.table.borrow_mut().install(fd, file, cloexec);
         Ok(fd)
     }
     pub fn get(&self, n: usize) -> Result<Rc<OpenFile>> {
-        self.0.borrow().get(n).map_err(FsError::to_errno)
+        self.table.borrow().get(n).map_err(FsError::to_errno)
     }
     pub fn close(&mut self, n: usize) -> Result<()> {
-        self.0.borrow_mut().close(n).map_err(FsError::to_errno)
+        self.table.borrow_mut().close(n).map_err(FsError::to_errno)
     }
     pub fn on_exec(&mut self) {
-        self.0.borrow_mut().close_cloexec();
+        self.table.borrow_mut().close_cloexec();
     }
     pub fn dup(&mut self, old: usize, from: usize, cloexec: bool) -> Result<usize> {
-        if from >= FD_LIMIT {
+        if from >= self.soft_limit() {
             return Err(EINVAL);
         }
         self.add(self.get(old)?, from, cloexec)
@@ -232,10 +268,10 @@ impl Fds {
         if flags & !CLOEXEC != 0 {
             return Err(EINVAL);
         }
-        if new >= FD_LIMIT {
+        if new >= self.soft_limit() {
             return Err(EBADF);
         }
-        self.0
+        self.table
             .borrow_mut()
             .dup3(old, new, flags != 0)
             .map_err(FsError::to_errno)
@@ -245,10 +281,13 @@ impl Fds {
         match cmd {
             0 | 1030 => self.dup(fd, arg, cmd == 1030),
             1 => Ok(usize::from(
-                self.0.borrow().is_cloexec(fd).map_err(FsError::to_errno)?,
+                self.table
+                    .borrow()
+                    .is_cloexec(fd)
+                    .map_err(FsError::to_errno)?,
             )),
             2 => {
-                self.0
+                self.table
                     .borrow_mut()
                     .set_cloexec(fd, arg & 1 != 0)
                     .map_err(FsError::to_errno)?;
@@ -291,6 +330,55 @@ impl Fds {
             }
         }
     }
+    pub fn socketpair(&mut self, flags: usize) -> Result<[i32; 2]> {
+        if flags & !(CLOEXEC | NONBLOCK) != 0 {
+            return Err(EINVAL);
+        }
+        let make_pipe = || -> Result<Rc<RefCell<Pipe>>> {
+            let mut bytes = VecDeque::new();
+            bytes.try_reserve_exact(PIPE_BUF).map_err(|_| ENOMEM)?;
+            Ok(Rc::new(RefCell::new(Pipe {
+                ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
+                bytes,
+                reader: true,
+                writer: true,
+            })))
+        };
+        let a_to_b = make_pipe()?;
+        let b_to_a = make_pipe()?;
+        let mode = 0o140600;
+        let open_flags = 2 | (flags & NONBLOCK);
+        let fd0 = self.add(
+            OpenFile::new(
+                Kind::SocketPair {
+                    rx: b_to_a.clone(),
+                    tx: a_to_b.clone(),
+                },
+                mode,
+                open_flags,
+            ),
+            0,
+            flags & CLOEXEC != 0,
+        )?;
+        match self.add(
+            OpenFile::new(
+                Kind::SocketPair {
+                    rx: a_to_b,
+                    tx: b_to_a,
+                },
+                mode,
+                open_flags,
+            ),
+            0,
+            flags & CLOEXEC != 0,
+        ) {
+            Ok(fd1) => Ok([fd0 as i32, fd1 as i32]),
+            Err(e) => {
+                self.close(fd0)?;
+                Err(e)
+            }
+        }
+    }
     pub fn open(
         &mut self,
         fs: &BootVolume,
@@ -298,7 +386,11 @@ impl Fds {
         flags: usize,
         mode: usize,
     ) -> Result<usize> {
-        let fd = self.0.borrow().free_from(0, FD_LIMIT).ok_or(EMFILE)?;
+        let fd = self
+            .table
+            .borrow()
+            .free_from(0, self.soft_limit())
+            .ok_or(EMFILE)?;
         let mut options = match flags & 3 {
             0 => OpenFlags::RDONLY,
             1 => OpenFlags::WRONLY,
@@ -342,7 +434,7 @@ impl Fds {
         }
         let node = fs.open(path, options, mode as u16 & 0o7777)?;
         let keep = flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY);
-        self.0.borrow_mut().install(
+        self.table.borrow_mut().install(
             fd,
             OpenFile::new(Kind::Node(node), 0, keep),
             flags & CLOEXEC != 0,

@@ -1,5 +1,5 @@
 //! 进程和 ELF 加载器共用同一 VFS。比赛盘的库目录别名只属于当前进程。
-use super::{error::*, filemap::FileMappings};
+use super::{error::*, filemap::FileMappings, shm::ShmTable};
 use crate::fs::{FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, Vfs};
 use alloc::{borrow::Cow, format, rc::Rc, string::String, sync::Arc, vec::Vec};
 
@@ -7,6 +7,7 @@ use alloc::{borrow::Cow, format, rc::Rc, string::String, sync::Arc, vec::Vec};
 pub struct BootVolume {
     pub(super) vfs: Vfs,
     pub(super) mappings: Rc<FileMappings>,
+    pub(super) shm: Rc<ShmTable>,
     suite: Option<&'static str>,
 }
 
@@ -15,6 +16,7 @@ impl BootVolume {
         Self {
             vfs,
             mappings: Rc::default(),
+            shm: Rc::default(),
             suite: None,
         }
     }

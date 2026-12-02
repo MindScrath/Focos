@@ -18,7 +18,7 @@ use focos_kernel::block::{
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
 use focos_kernel::fs::{
     DevFs, Ext4Filesystem, Ext4Fs, Fat32Fs, FsClock, FsError, NullConsole, OpenFlags, ProcFs,
-    ProcStateProvider, Vfs,
+    ProcStateProvider, TmpFs, Vfs,
 };
 use focos_kernel::process::{self, BootVolume};
 use focos_kernel::{hal, mm, platform};
@@ -255,6 +255,11 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                             }))),
                         )
                         .expect("mount /proc");
+                        let fs_clock = FsClock::new(kernel_fs_timespec);
+                        vfs.mount("/tmp", Arc::new(TmpFs::with_clock(5, fs_clock)))
+                            .expect("mount /tmp");
+                        vfs.mount("/dev/shm", Arc::new(TmpFs::with_clock(6, fs_clock)))
+                            .expect("mount /dev/shm");
                         run_init(
                             &BootVolume::new(vfs.clone()),
                             &boot.bootargs,

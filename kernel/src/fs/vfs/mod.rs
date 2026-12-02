@@ -6,6 +6,7 @@ pub mod ext4_adapter;
 pub mod fat32_adapter;
 pub mod fd;
 pub mod pseudo;
+pub mod tmpfs;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -22,6 +23,7 @@ pub use ext4_adapter::Ext4Filesystem;
 pub use fat32_adapter::Fat32Filesystem;
 pub use fd::{FdTable, OpenFileDescription};
 pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider};
+pub use tmpfs::TmpFs;
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 
@@ -56,9 +58,9 @@ pub struct Metadata {
     pub nlink: u16,
     pub size: u64,
     pub blocks: u64,
-    pub atime: u32,
-    pub mtime: u32,
-    pub ctime: u32,
+    pub atime: i64,
+    pub mtime: i64,
+    pub ctime: i64,
 }
 
 /// 挂载实例的容量和 inode 计数。无块设备的伪文件系统没有可分配的磁盘块。
@@ -94,7 +96,7 @@ impl FsStats {
 /// 当前 VFS 以整秒表示文件时间；Now 由挂载时注入的时钟提供。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FileTime {
-    Set(u32),
+    Set(i64),
     Now,
     Omit,
 }

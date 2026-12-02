@@ -38,9 +38,9 @@ fn map_stat(dev_id: u64, st: Fat32Stat) -> Metadata {
         nlink: st.nlink,
         size: st.size,
         blocks: st.blocks,
-        atime: st.atime,
-        mtime: st.mtime,
-        ctime: st.ctime,
+        atime: i64::from(st.atime),
+        mtime: i64::from(st.mtime),
+        ctime: i64::from(st.ctime),
     }
 }
 
