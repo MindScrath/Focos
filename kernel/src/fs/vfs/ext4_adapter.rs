@@ -80,6 +80,10 @@ impl<D: BlockDevice + Send + 'static> Filesystem for Ext4Filesystem<D> {
         self.inner.lock().set_times(ino_u32(ino)?, times)
     }
 
+    fn set_mode(&self, ino: u64, mode: u16) -> Result<(), FsError> {
+        self.inner.lock().set_mode(ino_u32(ino)?, mode)
+    }
+
     fn name(&self) -> &'static str {
         "ext4"
     }

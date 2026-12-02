@@ -9,7 +9,7 @@ use super::{
 use crate::block::ArcBlockDevice;
 use crate::fs::{
     Ext4Filesystem, Ext4Fs, Fat32Filesystem, Fat32Fs, FsError, Metadata, NodeKind, OpenFlags,
-    SeekFrom,
+    SeekFrom, TmpFs,
 };
 use crate::hal;
 use alloc::{borrow::Cow, rc::Rc, sync::Arc, vec::Vec};
@@ -76,8 +76,8 @@ impl Scheduler {
                 if number == nr::LINKAT && e & !AT_SYMLINK_FOLLOW != 0 {
                     return Err(if e == 0x1000 { EOPNOTSUPP } else { EINVAL });
                 }
-                if number == nr::RENAMEAT2 && e != 0 {
-                    return Err(EOPNOTSUPP);
+                if number == nr::RENAMEAT2 && e & !1 != 0 {
+                    return Err(if e & !7 != 0 { EINVAL } else { EOPNOTSUPP });
                 }
                 let mem = task.memory.borrow();
                 let from = task.path(a, &mem.string(b, 4096)?)?;
@@ -87,6 +87,12 @@ impl Scheduler {
                     vfs.link_at("/", &from, &to, e & AT_SYMLINK_FOLLOW != 0)
                         .map_err(FsError::to_errno)?;
                 } else {
+                    if number == nr::RENAMEAT2 && e & 1 != 0 {
+                        // RENAME_NOREPLACE: 目标已存在时返回 EEXIST
+                        if task.files.symlink_info(&to).is_ok() {
+                            return Err(EEXIST);
+                        }
+                    }
                     vfs.rename("/", &from, &to).map_err(FsError::to_errno)?;
                 }
                 0
@@ -178,6 +184,16 @@ impl Scheduler {
                 set_file_times(task, a, b, c, d)?;
                 0
             }
+            nr::TRUNCATE => {
+                if (b as isize) < 0 {
+                    return Err(EINVAL);
+                }
+                let path = task.path(-100isize as usize, &task.memory.borrow().string(a, 4096)?)?;
+                let node = task.files.open(&path, OpenFlags::WRONLY, 0)?;
+                node.truncate(b as u64).map_err(FsError::to_errno)?;
+                task.files.mappings.truncated(&node, b as u64);
+                0
+            }
             nr::FTRUNCATE => {
                 if (b as isize) < 0 {
                     return Err(EINVAL);
@@ -186,6 +202,48 @@ impl Scheduler {
                 let node = fd.node().map_err(|_| EINVAL)?;
                 node.truncate(b as u64).map_err(FsError::to_errno)?;
                 task.files.mappings.truncated(node, b as u64);
+                0
+            }
+            nr::FCHMOD => {
+                let fd = task.fds.get(a)?;
+                let node = fd.node().map_err(|_| EINVAL)?;
+                node.set_mode(b as u16).map_err(FsError::to_errno)?;
+                0
+            }
+            nr::FCHMODAT => {
+                // Linux fchmodat(dirfd, pathname, mode) 仅取 3 个参数，不含 flags。
+                let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                let resolved = task.files.resolve(&path)?;
+                task.files
+                    .vfs
+                    .set_mode("/", &resolved, true, c as u16)
+                    .map_err(FsError::to_errno)?;
+                0
+            }
+            nr::FCHOWN => {
+                let fd = task.fds.get(a)?;
+                let _ = fd.node().map_err(|_| EINVAL)?;
+                0
+            }
+            nr::FCHOWNAT => {
+                if e & !0x1100 != 0 {
+                    return Err(EINVAL);
+                }
+                let raw = task.memory.borrow().string(b, 4096)?;
+                if raw.is_empty() && e & 0x1000 != 0 {
+                    let fd = task.fds.get(a)?;
+                    let _ = fd.node().map_err(|_| EINVAL)?;
+                } else {
+                    let path = task.path(a, &raw)?;
+                    if e & 0x100 != 0 {
+                        let _ = task.files.symlink_info(&path)?;
+                    } else {
+                        let _ = task.files.info(&path)?;
+                    }
+                    if task.files.read_only(&path)? {
+                        return Err(EROFS);
+                    }
+                }
                 0
             }
             nr::FSYNC | nr::FDATASYNC => {
@@ -198,11 +256,15 @@ impl Scheduler {
             nr::UMASK => core::mem::replace(&mut task.fs_context.borrow_mut().umask, a & 0o777),
             nr::FACCESSAT | nr::FACCESSAT2 => {
                 // faccessat / faccessat2
-                if c & !7 != 0 || (number == nr::FACCESSAT2 && d != 0) {
+                if c & !7 != 0 || (number == nr::FACCESSAT2 && d & !0x300 != 0) {
                     return Err(EINVAL);
                 }
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                let info = task.files.info(&path)?;
+                let info = if number == nr::FACCESSAT2 && d & 0x100 != 0 {
+                    task.files.symlink_info(&path)?
+                } else {
+                    task.files.info(&path)?
+                };
                 if c & 2 != 0 && info.kind != NodeKind::CharDevice && task.files.read_only(&path)? {
                     return Err(EROFS);
                 }
@@ -397,15 +459,24 @@ impl Scheduler {
                 }
             }
             nr::SCHED_GET_PRIORITY_MAX => match a as i32 {
-                0 => 0,
+                0 | 3 | 5 | 6 => 0,
                 1 | 2 => 99,
                 _ => return Err(EINVAL),
             },
             nr::SCHED_GET_PRIORITY_MIN => match a as i32 {
-                0 => 0,
+                0 | 3 | 5 | 6 => 0,
                 1 | 2 => 1,
                 _ => return Err(EINVAL),
             },
+            nr::SCHED_RR_GET_INTERVAL => {
+                let pid = a as i32;
+                if pid < 0 {
+                    return Err(EINVAL);
+                }
+                let _ = self.find_task(task, pid)?;
+                time_pair(task, b, 0, 10_000_000)?;
+                0
+            }
             nr::SCHED_GETSCHEDULER => {
                 let pid = a as i32;
                 if pid < 0 {
@@ -483,6 +554,19 @@ impl Scheduler {
                 return task.itimer(number, a, b, c, self.timer.frequency);
             }
             nr::KILL | nr::TKILL | nr::TGKILL => return self.send_signal(task, number, a, b, c),
+            nr::RT_SIGQUEUEINFO => {
+                let pid = a as i32;
+                if pid <= 0 {
+                    return Err(EINVAL);
+                }
+                let mut info = [0u8; 128];
+                task.memory.borrow().read(c, &mut info)?;
+                let code = i32::from_le_bytes(info[8..12].try_into().unwrap());
+                if code >= 0 && pid as usize != task.tgid {
+                    return Err(EPERM);
+                }
+                return self.send_signal(task, nr::KILL, a, b, 0);
+            }
             nr::RT_SIGRETURN => return task.return_from_handler(),
             nr::SIGALTSTACK => return task.sigaltstack(a, b),
             nr::RT_SIGPENDING | nr::RT_SIGSUSPEND | nr::RT_SIGTIMEDWAIT => {
@@ -558,6 +642,20 @@ impl Scheduler {
                         .ok_or(ESRCH)?
                 }
             }
+            nr::GETSID => {
+                if a == 0 || a == task.tgid {
+                    task.group
+                } else if let Some(target) = self
+                    .live()
+                    .find(|t| t.tgid == a)
+                    .map(|t| t.group)
+                    .or_else(|| self.zombies.iter().find(|z| z.pid == a).map(|z| z.group))
+                {
+                    target
+                } else {
+                    return Err(ESRCH);
+                }
+            }
             nr::SETSID => {
                 if task.group == task.tgid
                     || self.live().any(|t| t.group == task.tgid)
@@ -607,9 +705,6 @@ impl Scheduler {
                 if res >= 16 {
                     return Err(EINVAL);
                 }
-                if !matches!(res, 3 | 7) {
-                    return Err(EOPNOTSUPP);
-                }
                 let target = if pid == 0 || pid == task.pid as i32 || pid == task.tgid as i32 {
                     &*task
                 } else {
@@ -617,12 +712,16 @@ impl Scheduler {
                         .find(|t| t.pid as i32 == pid || t.tgid as i32 == pid)
                         .ok_or(ESRCH)?
                 };
-                let (cell, cap) = if res == 3 {
-                    (&*target.stack_limit, super::memory::STACK_CAPACITY)
-                } else {
-                    (target.fds.nofile_limit(), super::fd::FD_LIMIT)
+                let cap = match res {
+                    3 => super::memory::STACK_CAPACITY,
+                    7 => super::fd::FD_LIMIT,
+                    _ => usize::MAX,
                 };
-                let limits = cell.get();
+                let limits = match res {
+                    3 => target.stack_limit.get(),
+                    7 => target.fds.nofile_limit().get(),
+                    i => target.rlimits.borrow()[i as usize],
+                };
                 let mem = task.memory.borrow();
                 let update = if new != 0 || number == nr::SETRLIMIT {
                     let mut bytes = [0; 16];
@@ -643,7 +742,12 @@ impl Scheduler {
                     mem.write(old, limits.map(usize::to_le_bytes).as_flattened())?;
                 }
                 if let Some(update) = update {
-                    cell.set(update);
+                    target.rlimits.borrow_mut()[res as usize] = update;
+                    if res == 3 {
+                        target.stack_limit.set(update);
+                    } else if res == 7 {
+                        target.fds.nofile_limit().set(update);
+                    }
                 }
                 0
             }
@@ -670,7 +774,51 @@ impl Scheduler {
             nr::GETPID => task.tgid,
             nr::GETTID => task.pid,
             nr::GETPPID => task.parent,
-            nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0, // 启动进程与子进程使用同一组 root UID/GID。
+            nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
+            nr::SETUID | nr::SETGID => {
+                if a as u32 != 0 && a as u32 != u32::MAX {
+                    return Err(EPERM);
+                }
+                0
+            }
+            nr::SETREUID | nr::SETREGID => {
+                for id in [a as u32, b as u32] {
+                    if id != 0 && id != u32::MAX {
+                        return Err(EPERM);
+                    }
+                }
+                0
+            }
+            nr::SETRESUID | nr::SETRESGID => {
+                for id in [a as u32, b as u32, c as u32] {
+                    if id != 0 && id != u32::MAX {
+                        return Err(EPERM);
+                    }
+                }
+                0
+            }
+            nr::GETRESUID | nr::GETRESGID => {
+                let mem = task.memory.borrow();
+                for ptr in [a, b, c] {
+                    mem.write(ptr, &0u32.to_le_bytes())?;
+                }
+                0
+            }
+            nr::GETGROUPS => {
+                if (a as i32) < 0 {
+                    return Err(EINVAL);
+                }
+                0
+            }
+            nr::SETGROUPS => {
+                if a > 65536 {
+                    return Err(EINVAL);
+                }
+                if a != 0 {
+                    task.memory.borrow().check(b, a * 4, false)?;
+                }
+                0
+            } // 启动进程与子进程使用同一组 root UID/GID。
             nr::SHMGET => task.files.shm.shmget(a as i32, b, c, task.tgid)?,
             nr::SHMAT => {
                 task.files
@@ -837,6 +985,15 @@ impl Scheduler {
                 0
             }
             nr::MUNLOCKALL => 0,
+            nr::MADVISE => {
+                if !a.is_multiple_of(crate::mm::PAGE_SIZE) {
+                    return Err(EINVAL);
+                }
+                match c {
+                    0..=4 | 8 | 9 | 12..=17 | 20..=25 => 0,
+                    _ => return Err(EINVAL),
+                }
+            }
             nr::WAIT4 => return self.wait4(task, args),
             nr::GETRANDOM => {
                 if c & !3 != 0 {
@@ -1509,10 +1666,13 @@ fn mount_fs(
         }
         (source, target, fstype)
     };
-    if !matches!(fstype.as_str(), "vfat" | "fat32" | "msdos" | "ext4") {
+    if !matches!(
+        fstype.as_str(),
+        "vfat" | "fat32" | "msdos" | "ext4" | "tmpfs"
+    ) {
         return Err(ENODEV);
     }
-    if target_raw.is_empty() || source_raw.is_empty() {
+    if target_raw.is_empty() || (fstype != "tmpfs" && source_raw.is_empty()) {
         return Err(ENOENT);
     }
 
@@ -1523,6 +1683,15 @@ fn mount_fs(
         .directory_path()
         .map_err(FsError::to_errno)?;
     let vfs = &task.files.vfs;
+    let clock = vfs.clock();
+    if fstype == "tmpfs" {
+        static NEXT_TMPFS_DEV: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(20);
+        let dev = NEXT_TMPFS_DEV.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return vfs.mount_existing_with(&cwd, &target_raw, None, || {
+            Ok(Arc::new(TmpFs::with_clock(dev, clock)))
+        });
+    }
     let blk = vfs
         .open_block_device(&cwd, &source_raw)
         .map_err(FsError::to_errno)?;
@@ -1533,7 +1702,6 @@ fn mount_fs(
     let ro = want_ro || blk.read_only();
     let dev_key = Arc::as_ptr(&blk) as *const () as usize;
 
-    let clock = vfs.clock();
     let mount_err = |err: FsError| match err {
         FsError::Corrupted | FsError::InvalidInput | FsError::Unsupported => EINVAL,
         other => other.to_errno(),

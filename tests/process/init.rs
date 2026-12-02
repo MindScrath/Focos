@@ -1207,6 +1207,92 @@ fn check_m2_runtime_extras() {
         0
     );
     assert_eq!(call(35, CWD, c"/tmp/rn-parent".as_ptr() as usize, 0x200), 0);
+
+    // 7. LTP 高频基础能力：fchmod/fchmodat、truncate、getsid、madvise、sched_rr_get_interval、
+    //    全 rlimit、ITIMER_VIRTUAL、renameat2(RENAME_NOREPLACE)、mount tmpfs 与 /proc 扩展节点。
+    let mfd = syscall(
+        56,
+        [CWD, c"/tmp/m2-mode".as_ptr() as usize, 0x42, 0o644, 0, 0],
+    );
+    assert!(mfd >= 0);
+    assert_eq!(write(mfd as usize, b"abcdef"), 6);
+    assert_eq!(call(52, mfd as usize, 0o600, 0), 0); // fchmod
+    assert_eq!(call(53, CWD, c"/tmp/m2-mode".as_ptr() as usize, 0o755), 0); // fchmodat (3 args)
+    let mut st = [0u8; 128];
+    assert_eq!(call(80, mfd as usize, st.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(
+        u32::from_le_bytes(st[16..20].try_into().unwrap()) & 0o777,
+        0o755
+    );
+    assert_eq!(call(45, c"/tmp/m2-mode".as_ptr() as usize, 3, 0), 0); // truncate
+    assert_eq!(call(80, mfd as usize, st.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), 3);
+    assert_eq!(call(57, mfd as usize, 0, 0), 0);
+    let mfd2 = syscall(
+        56,
+        [CWD, c"/tmp/m2-mode2".as_ptr() as usize, 0x42, 0o644, 0, 0],
+    );
+    assert!(mfd2 >= 0);
+    assert_eq!(call(57, mfd2 as usize, 0, 0), 0);
+    assert_eq!(
+        syscall(
+            276,
+            [
+                CWD,
+                c"/tmp/m2-mode".as_ptr() as usize,
+                CWD,
+                c"/tmp/m2-mode2".as_ptr() as usize,
+                1, // RENAME_NOREPLACE
+                0,
+            ],
+        ),
+        -17
+    );
+    assert_eq!(call(35, CWD, c"/tmp/m2-mode".as_ptr() as usize, 0), 0);
+    assert_eq!(call(35, CWD, c"/tmp/m2-mode2".as_ptr() as usize, 0), 0);
+    assert!(call(156, 0, 0, 0) > 0); // getsid(0)
+    assert_eq!(call(233, 0x1000, 4096, 0), 0); // madvise(MADV_NORMAL)
+    assert_eq!(call(233, 0x1001, 4096, 0), -22); // unaligned
+    assert_eq!(call(125, 3, 0, 0), 0); // SCHED_BATCH max
+    assert_eq!(call(126, 6, 0, 0), 0); // SCHED_DEADLINE min
+    let mut rr = [0u64; 2];
+    assert_eq!(call(127, 0, rr.as_mut_ptr() as usize, 0), 0); // sched_rr_get_interval
+    assert!(rr[1] > 0);
+    let mut rl = [0usize; 2];
+    assert_eq!(call(163, 0, rl.as_mut_ptr() as usize, 0), 0); // RLIMIT_CPU
+    assert_eq!(rl, [usize::MAX; 2]);
+    let mut itv = [1u64; 4];
+    assert_eq!(call(102, 1, itv.as_mut_ptr() as usize, 0), 0); // getitimer(ITIMER_VIRTUAL)
+    assert_eq!(itv, [0; 4]);
+    let pfd = call(56, CWD, c"/proc/sys/kernel/pid_max".as_ptr() as usize, 0);
+    assert!(pfd >= 0);
+    let mut pbuf = [0u8; 16];
+    let pn = read(pfd as usize, &mut pbuf);
+    assert!(pn > 0 && &pbuf[..pn as usize] == b"32768\n");
+    assert_eq!(call(57, pfd as usize, 0, 0), 0);
+    let cfd = call(56, CWD, c"/proc/cpuinfo".as_ptr() as usize, 0);
+    assert!(cfd >= 0);
+    assert_eq!(call(57, cfd as usize, 0, 0), 0);
+    assert_eq!(call(34, CWD, c"/tmp/mnt-tmpfs".as_ptr() as usize, 0o755), 0);
+    assert_eq!(
+        syscall(
+            40,
+            [
+                c"none".as_ptr() as usize,
+                c"/tmp/mnt-tmpfs".as_ptr() as usize,
+                c"tmpfs".as_ptr() as usize,
+                0,
+                0,
+                0,
+            ],
+        ),
+        0
+    );
+    assert_eq!(call(39, c"/tmp/mnt-tmpfs".as_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(35, CWD, c"/tmp/mnt-tmpfs".as_ptr() as usize, 0x200), 0);
+    let mut long_name = [b'a'; 260];
+    long_name[259] = 0;
+    assert_eq!(call(49, long_name.as_ptr() as usize, 0, 0), -36); // ENAMETOOLONG
 }
 
 use core::sync::atomic::{AtomicU32, Ordering};

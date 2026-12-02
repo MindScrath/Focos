@@ -111,6 +111,7 @@ struct Task {
     fs_context: Rc<RefCell<FsContext>>,
     dead_threads: Rc<RefCell<DeadThreads>>,
     stack_limit: Rc<Cell<[usize; 2]>>,
+    rlimits: Rc<RefCell<[[usize; 2]; 16]>>,
     clear_tid: usize,
     robust_list: usize,
     signal_mask: u64,
@@ -143,6 +144,9 @@ impl Task {
     fn path(&self, dirfd: usize, path: &str) -> Result<String> {
         if path.is_empty() {
             return Err(ENOENT);
+        }
+        if path.split('/').any(|part| part.len() > 255) {
+            return Err(ENAMETOOLONG);
         }
         if path.starts_with('/') {
             return Ok(path.to_string());
@@ -535,6 +539,11 @@ impl Scheduler {
                 Rc::new(RefCell::new(task.fs_context.borrow().clone()))
             },
             stack_limit: child_stack_limit,
+            rlimits: if thread {
+                task.rlimits.clone()
+            } else {
+                Rc::new(RefCell::new(*task.rlimits.borrow()))
+            },
             dead_threads: if thread {
                 task.dead_threads.clone()
             } else {
@@ -1060,6 +1069,12 @@ pub unsafe fn run(
         fs_context: Rc::new(RefCell::new(FsContext { cwd, umask: 0o022 })),
         dead_threads: Rc::default(),
         stack_limit: init_stack_limit,
+        rlimits: {
+            let mut limits = [[usize::MAX; 2]; 16];
+            limits[3] = [memory::STACK_CAPACITY; 2];
+            limits[7] = [fd::FD_LIMIT; 2];
+            Rc::new(RefCell::new(limits))
+        },
         robust_list: 0,
         clear_tid: 0,
         signal_mask: 0,

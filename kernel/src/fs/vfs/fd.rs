@@ -227,6 +227,10 @@ impl OpenFileDescription {
         self.fs.set_times(self.ino, times)
     }
 
+    pub fn set_mode(&self, mode: u16) -> Result<(), FsError> {
+        self.fs.set_mode(self.ino, mode & 0o7777)
+    }
+
     pub fn stat(&self) -> Result<Metadata, FsError> {
         self.fs.stat(self.ino)
     }

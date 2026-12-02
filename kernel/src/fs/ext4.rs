@@ -382,6 +382,18 @@ impl<D: BlockDevice> Ext4Fs<D> {
         Ok(())
     }
 
+    pub fn set_mode(&mut self, ino: u32, mode: u16) -> Result<(), FsError> {
+        let perms = FilePermissions::new(mode & 0o7777)?;
+        self.inner.update_inode_metadata(
+            inode_num(ino)?,
+            InodeMetadataUpdate {
+                permissions: Some(perms),
+                ..Default::default()
+            },
+        )?;
+        Ok(())
+    }
+
     pub fn sectors_read(&self) -> u64 {
         self.counters.sectors_read.load(Ordering::Relaxed)
     }

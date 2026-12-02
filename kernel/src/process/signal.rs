@@ -111,11 +111,16 @@ impl Signals {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct IntervalTimer {
+    deadline: Option<u64>,
+    interval: u64,
+}
+
 #[derive(Default)]
 pub(super) struct GroupSignals {
     pending: Signals,
-    deadline: Option<u64>,
-    interval: u64,
+    timers: [IntervalTimer; 3],
     pub stopped: bool,
     pub wait_status: Option<i32>,
     pub parent_notice: Option<i32>,
@@ -260,23 +265,37 @@ impl Task {
             .or_else(|| self.group_signals.borrow_mut().pending.pop(sig))
     }
     pub(super) fn timer_deadline(&self) -> Option<u64> {
-        self.group_signals.borrow().deadline
+        self.group_signals
+            .borrow()
+            .timers
+            .iter()
+            .filter_map(|t| t.deadline)
+            .min()
     }
     pub(super) fn update_timer(&mut self) {
+        const TIMER_SIGS: [usize; 3] = [14, 26, 27]; // SIGALRM, SIGVTALRM, SIGPROF
         let now = hal::read_time();
-        let mut g = self.group_signals.borrow_mut();
-        let Some(end) = g.deadline else { return };
-        if now < end {
-            return;
+        let mut fired = [false; 3];
+        {
+            let mut g = self.group_signals.borrow_mut();
+            for (slot, hit) in g.timers.iter_mut().zip(fired.iter_mut()) {
+                let Some(end) = slot.deadline else { continue };
+                if now < end {
+                    continue;
+                }
+                slot.deadline = if slot.interval == 0 {
+                    None
+                } else {
+                    now.checked_add(slot.interval - (now - end) % slot.interval)
+                };
+                *hit = true;
+            }
         }
-        g.deadline = if g.interval == 0 {
-            None
-        } else {
-            now.checked_add(g.interval - (now - end) % g.interval)
-        };
-        drop(g);
-        self.queue_group_signal(Info::kernel(14))
-            .expect("standard SIGALRM");
+        for (hit, sig) in fired.into_iter().zip(TIMER_SIGS) {
+            if hit {
+                let _ = self.queue_group_signal(Info::kernel(sig));
+            }
+        }
     }
     pub(super) fn itimer(
         &mut self,
@@ -286,13 +305,12 @@ impl Task {
         old: usize,
         hz: u64,
     ) -> Result<Action> {
-        if which as i32 != 0 {
-            return Err(if matches!(which as i32, 1 | 2) {
-                EOPNOTSUPP
-            } else {
-                EINVAL
-            });
-        }
+        let idx = match which as i32 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => return Err(EINVAL),
+        };
         let mem = self.memory.borrow();
         let values = if nr == nr::SETITIMER {
             let mut b = [0u8; 32];
@@ -309,21 +327,26 @@ impl Task {
         };
         let now = hal::read_time();
         let mut g = self.group_signals.borrow_mut();
+        let slot = &mut g.timers[idx];
         let out = if nr == nr::GETITIMER { new } else { old };
         if nr == nr::GETITIMER || out != 0 {
             let buf = [
-                pair(g.interval, 1_000_000, hz),
-                pair(g.deadline.unwrap_or(now).saturating_sub(now), 1_000_000, hz),
+                pair(slot.interval, 1_000_000, hz),
+                pair(
+                    slot.deadline.unwrap_or(now).saturating_sub(now),
+                    1_000_000,
+                    hz,
+                ),
             ];
             mem.write(out, buf.as_flattened())?;
         }
         if let Some((interval, value)) = values {
-            g.deadline = if value == 0 {
+            slot.deadline = if value == 0 {
                 None
             } else {
                 Some(now.checked_add(value).ok_or(EOVERFLOW)?)
             };
-            g.interval = interval;
+            slot.interval = interval;
         }
         Ok(Action::Return(0))
     }

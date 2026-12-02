@@ -280,6 +280,15 @@ impl Filesystem for TmpFs {
         Ok(())
     }
 
+    fn set_mode(&self, ino: u64, mode: u16) -> Result<(), FsError> {
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        let node = inner.node_mut(ino)?;
+        node.mode = (node.mode & !0o7777) | (mode & 0o7777);
+        node.ctime = now;
+        Ok(())
+    }
+
     fn root_inode(&self) -> u64 {
         ROOT_INO
     }

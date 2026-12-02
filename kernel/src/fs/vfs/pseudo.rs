@@ -326,6 +326,17 @@ const PROC_ROOT_INO: u64 = 1;
 const PROC_MOUNTS_INO: u64 = 2;
 const PROC_MEMINFO_INO: u64 = 3;
 const PROC_VERSION_INO: u64 = 4;
+const PROC_CPUINFO_INO: u64 = 5;
+const PROC_SYS_INO: u64 = 6;
+const PROC_SYS_KERNEL_INO: u64 = 7;
+const PROC_PID_MAX_INO: u64 = 8;
+const PROC_SELF_INO: u64 = 9;
+const PROC_SELF_STAT_INO: u64 = 10;
+const PROC_SELF_STATUS_INO: u64 = 11;
+const PROC_PID_DIR_BASE: u64 = 0x10000;
+const PROC_PID_STAT_BASE: u64 = 0x20000;
+const PROC_PID_STATUS_BASE: u64 = 0x30000;
+const PROC_PID_LIMIT: u64 = 32768;
 
 /// `/proc` 动态状态提供方，返回真实的内核运行时状态。
 pub trait ProcStateProvider: Send + Sync {
@@ -335,7 +346,7 @@ pub trait ProcStateProvider: Send + Sync {
     fn memory_kib(&self) -> (u64, u64);
 }
 
-/// `/proc` 伪文件系统：提供 `mounts`、`meminfo`、`version`。
+/// `/proc` 伪文件系统：提供 `mounts`、`meminfo`、`version`、`cpuinfo`、`sys/kernel/pid_max` 及 `self`/`<pid>` 基础视图。
 pub struct ProcFs {
     provider: Arc<dyn ProcStateProvider>,
 }
@@ -343,6 +354,13 @@ pub struct ProcFs {
 impl ProcFs {
     pub fn new(provider: Arc<dyn ProcStateProvider>) -> Self {
         Self { provider }
+    }
+
+    fn is_dir_ino(ino: u64) -> bool {
+        matches!(
+            ino,
+            PROC_ROOT_INO | PROC_SYS_INO | PROC_SYS_KERNEL_INO | PROC_SELF_INO
+        ) || (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&ino)
     }
 
     fn render_file(&self, ino: u64) -> Result<String, FsError> {
@@ -355,6 +373,32 @@ impl ProcFs {
                 ))
             }
             PROC_VERSION_INO => Ok("FocOS version 0.1.0 (Rust no_std)\n".to_string()),
+            PROC_CPUINFO_INO => {
+                Ok("processor\t: 0\nhart\t\t: 0\nisa\t\t: rv64imafdc\nmmu\t\t: sv39\n\n".to_string())
+            }
+            PROC_PID_MAX_INO => Ok(format!("{PROC_PID_LIMIT}\n")),
+            PROC_SELF_STAT_INO => Ok(
+                "1 (focos) R 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
+                    .to_string(),
+            ),
+            PROC_SELF_STATUS_INO => Ok(
+                "Name:\tfocos\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n"
+                    .to_string(),
+            ),
+            ino if (PROC_PID_STAT_BASE + 1..=PROC_PID_STAT_BASE + PROC_PID_LIMIT).contains(&ino) => {
+                let pid = ino - PROC_PID_STAT_BASE;
+                Ok(format!(
+                    "{pid} (focos) S 1 {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
+                ))
+            }
+            ino if (PROC_PID_STATUS_BASE + 1..=PROC_PID_STATUS_BASE + PROC_PID_LIMIT)
+                .contains(&ino) =>
+            {
+                let pid = ino - PROC_PID_STATUS_BASE;
+                Ok(format!(
+                    "Name:\tfocos\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n"
+                ))
+            }
             _ => Err(FsError::NotFound),
         }
     }
@@ -395,70 +439,113 @@ impl Filesystem for ProcFs {
     }
 
     fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
-        match ino {
-            PROC_ROOT_INO => Ok(Self::proc_meta(ino, NodeKind::Directory, 0o040555, 0)),
-            PROC_MOUNTS_INO | PROC_MEMINFO_INO | PROC_VERSION_INO => {
-                let content = self.render_file(ino)?;
-                Ok(Self::proc_meta(
-                    ino,
-                    NodeKind::RegularFile,
-                    0o100444,
-                    content.len() as u64,
-                ))
-            }
-            _ => Err(FsError::NotFound),
+        if Self::is_dir_ino(ino) {
+            return Ok(Self::proc_meta(ino, NodeKind::Directory, 0o040555, 0));
         }
+        let content = self.render_file(ino)?;
+        Ok(Self::proc_meta(
+            ino,
+            NodeKind::RegularFile,
+            0o100444,
+            content.len() as u64,
+        ))
     }
 
     fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError> {
-        if parent != PROC_ROOT_INO {
+        if !Self::is_dir_ino(parent) {
             return Err(FsError::NotADirectory);
         }
-        let ino = match name {
-            "." | ".." => PROC_ROOT_INO,
-            "mounts" => PROC_MOUNTS_INO,
-            "meminfo" => PROC_MEMINFO_INO,
-            "version" => PROC_VERSION_INO,
+        let ino = match (parent, name) {
+            (p, ".") => p,
+            (PROC_ROOT_INO | PROC_SYS_INO | PROC_SELF_INO, "..") => PROC_ROOT_INO,
+            (PROC_SYS_KERNEL_INO, "..") => PROC_SYS_INO,
+            (p, "..")
+                if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                PROC_ROOT_INO
+            }
+            (PROC_ROOT_INO, "mounts") => PROC_MOUNTS_INO,
+            (PROC_ROOT_INO, "meminfo") => PROC_MEMINFO_INO,
+            (PROC_ROOT_INO, "version") => PROC_VERSION_INO,
+            (PROC_ROOT_INO, "cpuinfo") => PROC_CPUINFO_INO,
+            (PROC_ROOT_INO, "sys") => PROC_SYS_INO,
+            (PROC_ROOT_INO, "self") => PROC_SELF_INO,
+            (PROC_ROOT_INO, s) => {
+                let Ok(pid) = s.parse::<u64>() else {
+                    return Ok(None);
+                };
+                if pid == 0 || pid > PROC_PID_LIMIT {
+                    return Ok(None);
+                }
+                PROC_PID_DIR_BASE + pid
+            }
+            (PROC_SYS_INO, "kernel") => PROC_SYS_KERNEL_INO,
+            (PROC_SYS_KERNEL_INO, "pid_max") => PROC_PID_MAX_INO,
+            (PROC_SELF_INO, "stat") => PROC_SELF_STAT_INO,
+            (PROC_SELF_INO, "status") => PROC_SELF_STATUS_INO,
+            (p, "stat")
+                if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                PROC_PID_STAT_BASE + (p - PROC_PID_DIR_BASE)
+            }
+            (p, "status")
+                if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                PROC_PID_STATUS_BASE + (p - PROC_PID_DIR_BASE)
+            }
             _ => return Ok(None),
         };
         self.stat(ino).map(Some)
     }
 
     fn read_dir(&self, dir_ino: u64) -> Result<Vec<DirEntry>, FsError> {
-        if dir_ino != PROC_ROOT_INO {
-            return Err(FsError::NotADirectory);
+        let entry = |ino: u64, kind: NodeKind, name: &str| DirEntry {
+            ino,
+            kind,
+            name: name.to_string(),
+        };
+        match dir_ino {
+            PROC_ROOT_INO => Ok(vec![
+                entry(PROC_ROOT_INO, NodeKind::Directory, "."),
+                entry(PROC_ROOT_INO, NodeKind::Directory, ".."),
+                entry(PROC_MOUNTS_INO, NodeKind::RegularFile, "mounts"),
+                entry(PROC_MEMINFO_INO, NodeKind::RegularFile, "meminfo"),
+                entry(PROC_VERSION_INO, NodeKind::RegularFile, "version"),
+                entry(PROC_CPUINFO_INO, NodeKind::RegularFile, "cpuinfo"),
+                entry(PROC_SYS_INO, NodeKind::Directory, "sys"),
+                entry(PROC_SELF_INO, NodeKind::Directory, "self"),
+            ]),
+            PROC_SYS_INO => Ok(vec![
+                entry(PROC_SYS_INO, NodeKind::Directory, "."),
+                entry(PROC_ROOT_INO, NodeKind::Directory, ".."),
+                entry(PROC_SYS_KERNEL_INO, NodeKind::Directory, "kernel"),
+            ]),
+            PROC_SYS_KERNEL_INO => Ok(vec![
+                entry(PROC_SYS_KERNEL_INO, NodeKind::Directory, "."),
+                entry(PROC_SYS_INO, NodeKind::Directory, ".."),
+                entry(PROC_PID_MAX_INO, NodeKind::RegularFile, "pid_max"),
+            ]),
+            PROC_SELF_INO => Ok(vec![
+                entry(PROC_SELF_INO, NodeKind::Directory, "."),
+                entry(PROC_ROOT_INO, NodeKind::Directory, ".."),
+                entry(PROC_SELF_STAT_INO, NodeKind::RegularFile, "stat"),
+                entry(PROC_SELF_STATUS_INO, NodeKind::RegularFile, "status"),
+            ]),
+            p if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) => {
+                let pid = p - PROC_PID_DIR_BASE;
+                Ok(vec![
+                    entry(p, NodeKind::Directory, "."),
+                    entry(PROC_ROOT_INO, NodeKind::Directory, ".."),
+                    entry(PROC_PID_STAT_BASE + pid, NodeKind::RegularFile, "stat"),
+                    entry(PROC_PID_STATUS_BASE + pid, NodeKind::RegularFile, "status"),
+                ])
+            }
+            _ => Err(FsError::NotADirectory),
         }
-        Ok(vec![
-            DirEntry {
-                ino: PROC_ROOT_INO,
-                kind: NodeKind::Directory,
-                name: ".".to_string(),
-            },
-            DirEntry {
-                ino: PROC_ROOT_INO,
-                kind: NodeKind::Directory,
-                name: "..".to_string(),
-            },
-            DirEntry {
-                ino: PROC_MOUNTS_INO,
-                kind: NodeKind::RegularFile,
-                name: "mounts".to_string(),
-            },
-            DirEntry {
-                ino: PROC_MEMINFO_INO,
-                kind: NodeKind::RegularFile,
-                name: "meminfo".to_string(),
-            },
-            DirEntry {
-                ino: PROC_VERSION_INO,
-                kind: NodeKind::RegularFile,
-                name: "version".to_string(),
-            },
-        ])
     }
 
     fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        if ino == PROC_ROOT_INO {
+        if Self::is_dir_ino(ino) {
             return Err(FsError::IsADirectory);
         }
         let content = self.render_file(ino)?;
