@@ -151,17 +151,23 @@ struct LoadedElf {
     interpreter: Option<String>,
 }
 
+#[derive(Clone)]
+struct ShmAttachment {
+    base: usize,
+    ranges: Vec<Range<usize>>,
+    shmid: i32,
+}
+
 pub struct Memory {
     table: RefCell<PageTable>,
     pages: RefCell<Vec<Page>>,
     file_revision: u64,
     heap_base: usize,
     brk: usize,
-    stack_bottom: Cell<usize>,
     stack_limit: Rc<Cell<[usize; 2]>>,
     /// 每个混合页独立完成 RW -> RX；其余尚未执行的页仍可重定位。
     relocation_pages: Vec<VirtPageNum>,
-    shm_attachments: Vec<(usize, usize, i32)>,
+    shm_attachments: Vec<ShmAttachment>,
     detached_shm: Vec<i32>,
 }
 
@@ -173,7 +179,6 @@ impl Memory {
             file_revision: 0,
             heap_base: 0,
             brk: 0,
-            stack_bottom: Cell::new(STACK_TOP),
             stack_limit: Rc::new(Cell::new([STACK_CAPACITY; 2])),
             relocation_pages: Vec::new(),
             shm_attachments: Vec::new(),
@@ -239,7 +244,6 @@ impl Memory {
         let mut new = Self::empty()?;
         new.heap_base = self.heap_base;
         new.brk = self.brk;
-        new.stack_bottom.set(self.stack_bottom.get());
         new.stack_limit = Rc::new(Cell::new(self.stack_limit.get()));
         new.relocation_pages = self.relocation_pages.clone();
         new.shm_attachments = self.shm_attachments.clone();
@@ -499,7 +503,6 @@ impl Memory {
         let init_stack = required.max(INITIAL_STACK).min(max_stack);
         let stack_base = STACK_TOP - init_stack;
         let mut space = Self::empty()?;
-        space.stack_bottom.set(stack_base);
         let image = space.map_elf(file, false)?;
         space.heap_base = image.end;
         space.brk = image.end;
@@ -589,13 +592,15 @@ impl Memory {
         Ok((space, UserContext::new(entry, sp)))
     }
 
-    fn ensure_stack_page(&self, vpn: VirtPageNum) -> bool {
+    fn is_growable_stack_page(&self, vpn: VirtPageNum, limit: usize) -> bool {
         let address = vpn.start_addr().0;
-        let max_bytes = self.stack_limit.get()[0]
-            .min(STACK_CAPACITY)
-            .next_multiple_of(PAGE_SIZE);
+        let max_bytes = limit.min(STACK_CAPACITY).next_multiple_of(PAGE_SIZE);
         let floor = STACK_TOP.saturating_sub(max_bytes);
-        if address < floor || address >= STACK_TOP {
+        address >= floor && address < STACK_TOP && self.index(vpn).is_err()
+    }
+
+    fn ensure_stack_page_with_limit(&self, vpn: VirtPageNum, limit: usize) -> bool {
+        if !self.is_growable_stack_page(vpn, limit) {
             return false;
         }
         let Err(at) = self.index(vpn) else {
@@ -625,26 +630,7 @@ impl Memory {
                 text_reloc: false,
             },
         );
-        self.stack_bottom.set(self.stack_bottom.get().min(address));
         true
-    }
-
-    fn ensure_stack_range(&self, addr: usize, len: usize) {
-        if len == 0 {
-            return;
-        }
-        let Some(end) = addr.checked_add(len).filter(|v| *v <= USER_END) else {
-            return;
-        };
-        if end <= STACK_LIMIT_BASE || addr >= STACK_TOP {
-            return;
-        }
-        for n in addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
-            let vpn = VirtPageNum(n);
-            if self.index(vpn).is_err() {
-                let _ = self.ensure_stack_page(vpn);
-            }
-        }
     }
 
     pub fn check(&self, addr: usize, len: usize, writable: bool) -> Result<()> {
@@ -656,17 +642,31 @@ impl Memory {
             .filter(|v| *v <= USER_END)
             .ok_or(EFAULT)?;
         let flags = if writable { Flags::W } else { Flags::R };
+        let limit = self.stack_limit.get()[0];
         let pages = addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
+        // 第一阶段：只读预检整段区间，确认非栈页均合法后才按需补栈页，避免跨界非法区间产生副作用。
+        let mut need_stack_growth = false;
         for n in pages.clone() {
             let vpn = VirtPageNum(n);
-            let i = match self.index(vpn) {
-                Ok(i) => i,
-                Err(_) if self.ensure_stack_page(vpn) => self.index(vpn).map_err(|_| EFAULT)?,
+            match self.index(vpn) {
+                Ok(i) => {
+                    let list = self.pages.borrow();
+                    if !list[i].flags.contains(flags) || !list[i].frame.present() {
+                        return Err(EFAULT);
+                    }
+                }
+                Err(_) if self.is_growable_stack_page(vpn, limit) => {
+                    need_stack_growth = true;
+                }
                 Err(_) => return Err(EFAULT),
-            };
-            let list = self.pages.borrow();
-            if !list[i].flags.contains(flags) || !list[i].frame.present() {
-                return Err(EFAULT);
+            }
+        }
+        if need_stack_growth {
+            for n in pages.clone() {
+                let vpn = VirtPageNum(n);
+                if self.index(vpn).is_err() && !self.ensure_stack_page_with_limit(vpn, limit) {
+                    return Err(EFAULT);
+                }
             }
         }
         // 文件偏移、管道数据和新描述符在用户缓冲区可写后才能交付。
@@ -678,7 +678,7 @@ impl Memory {
         Ok(())
     }
 
-    /// 校验 `[addr, addr + len)` 内所有页均已映射（含 `PROT_NONE`），用于 `mlock`/`munlock`。
+    /// 校验 `[addr, addr + len)` 内所有页均已映射（含 `PROT_NONE`），不触发扩栈，用于 `mlock`/`munlock`。
     pub fn check_mapped(&self, addr: usize, len: usize) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -689,8 +689,7 @@ impl Memory {
             .ok_or(ENOMEM)?;
         let start = addr & !(PAGE_SIZE - 1);
         for n in start / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
-            let vpn = VirtPageNum(n);
-            if self.index(vpn).is_err() && !self.ensure_stack_page(vpn) {
+            if self.index(VirtPageNum(n)).is_err() {
                 return Err(ENOMEM);
             }
         }
@@ -717,7 +716,7 @@ impl Memory {
     }
 
     pub fn read(&self, addr: usize, dst: &mut [u8]) -> Result<()> {
-        self.ensure_stack_range(addr, dst.len());
+        self.check(addr, dst.len(), false)?;
         self.table
             .borrow()
             .copy_from_user(addr, dst)
@@ -786,21 +785,7 @@ impl Memory {
     }
 
     pub fn grow_stack(&mut self, address: usize, limit: usize) -> bool {
-        let max_bytes = limit.min(STACK_CAPACITY).next_multiple_of(PAGE_SIZE);
-        let floor = STACK_TOP.saturating_sub(max_bytes);
-        if address < floor || address >= STACK_TOP {
-            return false;
-        }
-        let vpn = VirtAddr(address).floor();
-        if self.index(vpn).is_ok() {
-            return false;
-        }
-        if self.insert(vpn, Flags::R | Flags::W).is_err() {
-            return false;
-        }
-        self.stack_bottom
-            .set(self.stack_bottom.get().min(vpn.start_addr().0));
-        true
+        self.ensure_stack_page_with_limit(VirtAddr(address).floor(), limit)
     }
 
     pub fn map_shared_frames(
@@ -839,29 +824,38 @@ impl Memory {
     }
 
     pub fn record_shm_attach(&mut self, start: usize, len: usize, shmid: i32) {
-        self.shm_attachments.push((start, len, shmid));
+        self.shm_attachments.push(ShmAttachment {
+            base: start,
+            ranges: alloc::vec![start..start + len],
+            shmid,
+        });
     }
 
-    pub fn take_shm_attach(&mut self, start: usize) -> Option<(usize, i32)> {
+    pub fn take_shm_attach(&mut self, start: usize) -> Option<(Vec<Range<usize>>, i32)> {
         let pos = self
             .shm_attachments
             .iter()
-            .position(|(addr, _, _)| *addr == start)?;
-        let (_, len, shmid) = self.shm_attachments.swap_remove(pos);
-        Some((len, shmid))
+            .position(|att| att.base == start)?;
+        let att = self.shm_attachments.swap_remove(pos);
+        Some((att.ranges, att.shmid))
     }
 
-    pub fn unmap_shm_range(&mut self, start: usize, len: usize) {
-        self.release(start..start + len);
-        self.prune_range(start..start + len);
+    pub fn unmap_shm_ranges(&mut self, ranges: &[Range<usize>]) {
+        for r in ranges {
+            self.release(r.clone());
+            self.prune_range(r.clone());
+        }
     }
 
-    pub fn shm_attachments(&self) -> &[(usize, usize, i32)] {
-        &self.shm_attachments
+    pub fn shm_attached_ids(&self) -> Vec<i32> {
+        self.shm_attachments.iter().map(|att| att.shmid).collect()
     }
 
-    pub fn drain_shm_attachments(&mut self) -> Vec<(usize, usize, i32)> {
+    pub fn drain_shm_attachments(&mut self) -> Vec<i32> {
         core::mem::take(&mut self.shm_attachments)
+            .into_iter()
+            .map(|att| att.shmid)
+            .collect()
     }
 
     pub fn string(&self, addr: usize, limit: usize) -> Result<String> {
@@ -953,11 +947,25 @@ impl Memory {
             .retain(|vpn| !range.contains(&vpn.start_addr().0));
         let mut idx = 0;
         while idx < self.shm_attachments.len() {
-            let (addr, len, shmid) = self.shm_attachments[idx];
-            if addr < range.end && addr.saturating_add(len) > range.start {
-                self.shm_attachments.swap_remove(idx);
-                self.detached_shm.push(shmid);
+            let att = &mut self.shm_attachments[idx];
+            let mut next = Vec::new();
+            for r in att.ranges.drain(..) {
+                if r.end <= range.start || r.start >= range.end {
+                    next.push(r);
+                } else {
+                    if r.start < range.start {
+                        next.push(r.start..range.start);
+                    }
+                    if range.end < r.end {
+                        next.push(range.end..r.end);
+                    }
+                }
+            }
+            if next.is_empty() {
+                let removed = self.shm_attachments.swap_remove(idx);
+                self.detached_shm.push(removed.shmid);
             } else {
+                att.ranges = next;
                 idx += 1;
             }
         }

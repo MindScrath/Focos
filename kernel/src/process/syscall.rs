@@ -267,13 +267,15 @@ impl Scheduler {
                 );
             }
             nr::PREAD64 | nr::PWRITE64 => {
+                let file = task.fds.get(a)?;
                 let offset = u64::try_from(d as i64).map_err(|_| EINVAL)?;
-                return pio(task, a, &[(b, c)], offset, number == nr::PWRITE64);
+                return pio(task, &file, &[(b, c)], offset, number == nr::PWRITE64);
             }
             nr::PREADV | nr::PWRITEV => {
+                let file = task.fds.get(a)?;
                 let offset = u64::try_from(d as i64).map_err(|_| EINVAL)?;
                 let vectors = read_iovecs(&task.memory.borrow(), b, c)?;
-                return pio(task, a, &vectors, offset, number == nr::PWRITEV);
+                return pio(task, &file, &vectors, offset, number == nr::PWRITEV);
             }
             nr::PSELECT6 | nr::PPOLL => {
                 return super::poll::start(task, number, args, self.timer.frequency);
@@ -701,7 +703,16 @@ impl Scheduler {
                     .write(d, pair.map(i32::to_le_bytes).as_flattened())?;
                 0
             }
-            nr::BRK => task.memory.borrow_mut().brk(a),
+            nr::BRK => {
+                let (result, detached) = {
+                    let mut mem = task.memory.borrow_mut();
+                    let res = mem.brk(a);
+                    let detached = mem.take_detached_shm();
+                    (res, detached)
+                };
+                task.files.shm.release_ids(&detached);
+                result
+            }
             nr::MUNMAP => {
                 let detached = {
                     let mut mem = task.memory.borrow_mut();
@@ -982,18 +993,20 @@ fn read_iovecs(mem: &super::Memory, ptr: usize, count: usize) -> Result<Vec<(usi
 
 fn pio(
     task: &mut Task,
-    fd: usize,
+    file: &Rc<OpenFile>,
     vectors: &[(usize, usize)],
     mut offset: u64,
     write: bool,
 ) -> Result<Action> {
-    let file = task.fds.get(fd)?;
+    if write && !file.can_write() || !write && !file.can_read() {
+        return Err(EBADF);
+    }
     let node = file.node().map_err(|_| ESPIPE)?;
+    if node.kind() == NodeKind::Directory {
+        return Err(EISDIR);
+    }
     if node.kind() != NodeKind::RegularFile {
         return Err(ESPIPE);
-    }
-    if write && !node.writable() || !write && !node.readable() {
-        return Err(EBADF);
     }
     let len = vectors.iter().try_fold(0usize, |n, &(_, size)| {
         n.checked_add(size)

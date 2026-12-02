@@ -122,10 +122,12 @@ impl ShmTable {
     }
 
     pub fn shmdt(&self, memory: &mut Memory, shmaddr: usize, pid: usize) -> Result<()> {
-        let Some((len, shmid)) = memory.take_shm_attach(shmaddr) else {
+        let Some((ranges, shmid)) = memory.take_shm_attach(shmaddr) else {
             return Err(EINVAL);
         };
-        memory.unmap_shm_range(shmaddr, len);
+        memory.unmap_shm_ranges(&ranges);
+        let extra = memory.take_detached_shm();
+        self.release_ids(&extra);
         let mut inner = self.inner.borrow_mut();
         let remove = if let Some(seg) = inner.segments.get_mut(&shmid) {
             seg.nattach = seg.nattach.saturating_sub(1);
@@ -179,7 +181,7 @@ impl ShmTable {
 
     pub fn on_fork(&self, memory: &Memory) {
         let mut inner = self.inner.borrow_mut();
-        for &(_, _, shmid) in memory.shm_attachments() {
+        for shmid in memory.shm_attached_ids() {
             if let Some(seg) = inner.segments.get_mut(&shmid) {
                 seg.nattach = seg.nattach.saturating_add(1);
             }
@@ -205,11 +207,8 @@ impl ShmTable {
     }
 
     pub fn detach_all(&self, memory: &mut Memory) {
-        let shmids: Vec<i32> = memory
-            .drain_shm_attachments()
-            .into_iter()
-            .map(|(_, _, shmid)| shmid)
-            .collect();
+        let mut shmids = memory.take_detached_shm();
+        shmids.extend(memory.drain_shm_attachments());
         self.release_ids(&shmids);
     }
 

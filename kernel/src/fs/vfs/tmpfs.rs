@@ -15,6 +15,8 @@ const ROOT_INO: u64 = 1;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 /// 每个 TmpFs 实例受控的页数上限（8 MiB），避免大临时文件耗尽 24 MiB 内核全局堆。
 const MAX_PAGES: usize = 2048;
+/// 每个 TmpFs 实例受控的 inode 数量上限，与 `stats()` 一致。
+const MAX_INODES: usize = 4096;
 
 enum TmpData {
     File {
@@ -253,8 +255,8 @@ impl Filesystem for TmpFs {
             blocks: total_blocks,
             free,
             available: free,
-            inodes: 4096,
-            free_inodes: 4096u64.saturating_sub(inner.nodes.len() as u64),
+            inodes: MAX_INODES as u64,
+            free_inodes: (MAX_INODES as u64).saturating_sub(inner.nodes.len() as u64),
             id: inner.dev,
             read_only: false,
         })
@@ -413,6 +415,9 @@ impl Filesystem for TmpFs {
     fn create_file(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
         validate_name(name)?;
         let mut inner = self.inner.lock();
+        if inner.nodes.len() >= MAX_INODES {
+            return Err(FsError::NoSpace);
+        }
         let now = inner.now_sec();
         let ino = inner.next_ino;
         {
@@ -451,6 +456,9 @@ impl Filesystem for TmpFs {
     fn create_dir(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
         validate_name(name)?;
         let mut inner = self.inner.lock();
+        if inner.nodes.len() >= MAX_INODES {
+            return Err(FsError::NoSpace);
+        }
         let now = inner.now_sec();
         let ino = inner.next_ino;
         {
@@ -490,6 +498,9 @@ impl Filesystem for TmpFs {
     fn create_symlink(&self, parent: u64, name: &str, target: &str) -> Result<Metadata, FsError> {
         validate_name(name)?;
         let mut inner = self.inner.lock();
+        if inner.nodes.len() >= MAX_INODES {
+            return Err(FsError::NoSpace);
+        }
         let now = inner.now_sec();
         let ino = inner.next_ino;
         {

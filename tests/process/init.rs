@@ -1131,6 +1131,37 @@ fn check_m2_runtime_extras() {
     assert_eq!(call(215, shm2, 4096, 0), 0); // munmap 同步清理 SHM 附着
     assert_eq!(call(197, shm2, 0, 0), -22); // shmdt 应返回 -EINVAL
     assert_eq!(call(195, shmid2 as usize, 0, 0), 0); // IPC_RMID
+    // 部分 munmap 多页 SHM 应保持 nattach == 1，直到剩余页 shmdt 才归零。
+    let shmid3 = call(194, 0, 8192, 0o600);
+    assert!(shmid3 > 0);
+    let shm3 = call(196, shmid3 as usize, 0, 0) as usize;
+    assert_eq!(call(215, shm3 + 4096, 4096, 0), 0);
+    let mut ds3 = [0u8; 112];
+    assert_eq!(call(195, shmid3 as usize, 2, ds3.as_mut_ptr() as usize), 0);
+    assert_eq!(u64::from_le_bytes(ds3[88..96].try_into().unwrap()), 1);
+    assert_eq!(call(197, shm3, 0, 0), 0);
+    assert_eq!(call(195, shmid3 as usize, 0, 0), 0);
+    // pread/pwrite 错误码顺序：无效 fd -> -EBADF、只读管道 pwrite -> -EBADF、目录 pread -> -EISDIR。
+    let mut b1 = [0u8; 4];
+    assert_eq!(
+        syscall(67, [999, b1.as_mut_ptr() as usize, 4, usize::MAX, 0, 0]),
+        -9
+    );
+    let mut pfds = [0i32; 2];
+    assert_eq!(call(59, pfds.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(
+        syscall(68, [pfds[0] as usize, b1.as_ptr() as usize, 4, 0, 0, 0]),
+        -9
+    );
+    assert_eq!(call(57, pfds[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, pfds[1] as usize, 0, 0), 0);
+    let dfd = call(56, CWD, c"/tmp".as_ptr() as usize, 0x10000);
+    assert!(dfd >= 0);
+    assert_eq!(
+        syscall(67, [dfd as usize, b1.as_mut_ptr() as usize, 4, 0, 0, 0]),
+        -21
+    );
+    assert_eq!(call(57, dfd as usize, 0, 0), 0);
     assert_eq!(call(23, 999, 0, 0), -9); // dup(invalid) -> -EBADF
     assert_eq!(call(34, CWD, c"/tmp/rn-parent".as_ptr() as usize, 0o755), 0);
     assert_eq!(

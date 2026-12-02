@@ -17,6 +17,7 @@ pub const EEXIST: isize = 17;
 pub const EFAULT: isize = 14;
 pub const ENODEV: isize = 19;
 pub const ENOTDIR: isize = 20;
+pub const EISDIR: isize = 21;
 pub const EINVAL: isize = 22;
 pub const EMFILE: isize = 24;
 pub const ENOTTY: isize = 25;

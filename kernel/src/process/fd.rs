@@ -51,6 +51,20 @@ impl Drop for OpenFile {
 }
 
 impl OpenFile {
+    pub fn can_read(&self) -> bool {
+        match &self.kind {
+            Kind::Node(f) => f.readable(),
+            Kind::ReadPipe(_) | Kind::SocketPair { .. } => true,
+            Kind::WritePipe(_) => false,
+        }
+    }
+    pub fn can_write(&self) -> bool {
+        match &self.kind {
+            Kind::Node(f) => f.writable(),
+            Kind::WritePipe(_) | Kind::SocketPair { .. } => true,
+            Kind::ReadPipe(_) => false,
+        }
+    }
     pub fn is_console_input(&self) -> bool {
         matches!(&self.kind, Kind::Node(f) if f.readable() && f.console_io().is_some())
     }
