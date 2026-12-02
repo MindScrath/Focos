@@ -471,9 +471,7 @@ impl Scheduler {
         let memory = if vm {
             task.memory.clone()
         } else {
-            let forked = task.memory.borrow().fork()?;
-            task.files.shm.on_fork(&forked);
-            Rc::new(RefCell::new(forked))
+            Rc::new(RefCell::new(task.memory.borrow().fork()?))
         };
         let pid = self.next_pid;
         let next = pid
@@ -498,6 +496,18 @@ impl Scheduler {
             task.memory
                 .borrow()
                 .write(parent_tid, &(pid as i32).to_le_bytes())?;
+        }
+        let child_stack_limit = if thread {
+            task.stack_limit.clone()
+        } else {
+            let limit = Rc::new(Cell::new(task.stack_limit.get()));
+            if !vm {
+                memory.borrow_mut().set_stack_limit(limit.clone());
+            }
+            limit
+        };
+        if !vm {
+            task.files.shm.on_fork(&memory.borrow());
         }
         self.next_pid = next;
         self.ready.push_back(Task {
@@ -524,11 +534,7 @@ impl Scheduler {
             } else {
                 Rc::new(RefCell::new(task.fs_context.borrow().clone()))
             },
-            stack_limit: if thread {
-                task.stack_limit.clone()
-            } else {
-                Rc::new(Cell::new(task.stack_limit.get()))
-            },
+            stack_limit: child_stack_limit,
             dead_threads: if thread {
                 task.dead_threads.clone()
             } else {
@@ -1017,7 +1023,7 @@ pub unsafe fn run(
         b"HOME=/".to_vec(),
     ];
     let Program {
-        memory,
+        mut memory,
         context,
         files,
     } = load_program(
@@ -1027,6 +1033,8 @@ pub unsafe fn run(
         &env,
         memory::STACK_CAPACITY,
     )?;
+    let init_stack_limit = Rc::new(Cell::new([memory::STACK_CAPACITY; 2]));
+    memory.set_stack_limit(init_stack_limit.clone());
     let fds = Fds::stdio(&files)?;
     let cwd = files.open(cwd, OpenFlags::DIRECTORY, 0)?;
     let mut sched = Scheduler {
@@ -1051,7 +1059,7 @@ pub unsafe fn run(
         fds,
         fs_context: Rc::new(RefCell::new(FsContext { cwd, umask: 0o022 })),
         dead_threads: Rc::default(),
-        stack_limit: Rc::new(Cell::new([memory::STACK_CAPACITY; 2])),
+        stack_limit: init_stack_limit,
         robust_list: 0,
         clear_tid: 0,
         signal_mask: 0,

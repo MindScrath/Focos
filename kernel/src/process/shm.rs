@@ -112,7 +112,9 @@ impl ShmTable {
             0
         };
         let writable = shmflg & SHM_RDONLY == 0;
-        let start = memory.map_shared_frames(addr_hint, shmaddr != 0, writable, &seg.frames)?;
+        let start = memory
+            .map_shared_frames(addr_hint, shmaddr != 0, writable, &seg.frames)
+            .map_err(|e| if e == EEXIST { EINVAL } else { e })?;
         memory.record_shm_attach(start, seg.frames.len() * PAGE_SIZE, shmid);
         seg.nattach = seg.nattach.saturating_add(1);
         seg.lpid = pid;
@@ -184,9 +186,12 @@ impl ShmTable {
         }
     }
 
-    pub fn detach_all(&self, memory: &mut Memory) {
+    pub fn release_ids(&self, shmids: &[i32]) {
+        if shmids.is_empty() {
+            return;
+        }
         let mut inner = self.inner.borrow_mut();
-        for (_, _, shmid) in memory.drain_shm_attachments() {
+        for &shmid in shmids {
             let remove = if let Some(seg) = inner.segments.get_mut(&shmid) {
                 seg.nattach = seg.nattach.saturating_sub(1);
                 seg.marked_remove && seg.nattach == 0
@@ -197,6 +202,15 @@ impl ShmTable {
                 inner.segments.remove(&shmid);
             }
         }
+    }
+
+    pub fn detach_all(&self, memory: &mut Memory) {
+        let shmids: Vec<i32> = memory
+            .drain_shm_attachments()
+            .into_iter()
+            .map(|(_, _, shmid)| shmid)
+            .collect();
+        self.release_ids(&shmids);
     }
 
     pub fn clear_all(&self) {

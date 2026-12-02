@@ -195,7 +195,7 @@ impl OpenFile {
         let (dev, ino, kind) = match &self.kind {
             Kind::Node(f) => return f.stat().map_err(FsError::to_errno),
             Kind::ReadPipe(p) | Kind::WritePipe(p) => (4, p.borrow().ino, NodeKind::Fifo),
-            Kind::SocketPair { rx, .. } => (7, rx.borrow().ino, NodeKind::Fifo),
+            Kind::SocketPair { rx, .. } => (7, rx.borrow().ino, NodeKind::Socket),
         };
         Ok(Metadata {
             dev,
@@ -240,7 +240,7 @@ impl Fds {
         };
         fds.open(fs, "/dev/console", 0, 0)?;
         let out = fds.open(fs, "/dev/console", 1, 0)?;
-        fds.dup(out, 2, false)?;
+        fds.dup_from(out, 2, false)?;
         Ok(fds)
     }
     fn add(&mut self, file: Rc<OpenFile>, from: usize, cloexec: bool) -> Result<usize> {
@@ -258,11 +258,16 @@ impl Fds {
     pub fn on_exec(&mut self) {
         self.table.borrow_mut().close_cloexec();
     }
-    pub fn dup(&mut self, old: usize, from: usize, cloexec: bool) -> Result<usize> {
+    pub fn dup(&mut self, old: usize) -> Result<usize> {
+        let file = self.get(old)?;
+        self.add(file, 0, false)
+    }
+    pub fn dup_from(&mut self, old: usize, from: usize, cloexec: bool) -> Result<usize> {
+        let file = self.get(old)?;
         if from >= self.soft_limit() {
             return Err(EINVAL);
         }
-        self.add(self.get(old)?, from, cloexec)
+        self.add(file, from, cloexec)
     }
     pub fn dup3(&mut self, old: usize, new: usize, flags: usize) -> Result<usize> {
         if flags & !CLOEXEC != 0 {
@@ -279,7 +284,7 @@ impl Fds {
     pub fn fcntl(&mut self, fd: usize, cmd: usize, arg: usize) -> Result<usize> {
         let file = self.get(fd)?;
         match cmd {
-            0 | 1030 => self.dup(fd, arg, cmd == 1030),
+            0 | 1030 => self.dup_from(fd, arg, cmd == 1030),
             1 => Ok(usize::from(
                 self.table
                     .borrow()

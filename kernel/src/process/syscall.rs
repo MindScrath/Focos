@@ -42,7 +42,7 @@ impl Scheduler {
                 mem.write(a + len - 1, &[0])?;
                 len
             }
-            nr::DUP => task.fds.dup(a, 0, false)?,
+            nr::DUP => task.fds.dup(a)?,
             nr::DUP3 => task.fds.dup3(a, b, c)?,
             nr::FCNTL => task.fds.fcntl(a, b, c)?,
             nr::IOCTL => {
@@ -703,7 +703,12 @@ impl Scheduler {
             }
             nr::BRK => task.memory.borrow_mut().brk(a),
             nr::MUNMAP => {
-                task.memory.borrow_mut().munmap(a, b)?;
+                let detached = {
+                    let mut mem = task.memory.borrow_mut();
+                    mem.munmap(a, b)?;
+                    mem.take_detached_shm()
+                };
+                task.files.shm.release_ids(&detached);
                 task.files.mappings.reap()?;
                 0
             }
@@ -743,13 +748,14 @@ impl Scheduler {
                 let argv = mem.strings(b, &mut budget)?;
                 let env = mem.strings(c, &mut budget)?;
                 drop(mem);
-                let program = load_program(
+                let mut program = load_program(
                     task.files.clone(),
                     &path,
                     argv,
                     &env,
                     task.stack_limit.get()[0],
                 )?;
+                program.memory.set_stack_limit(task.stack_limit.clone());
                 self.end_peers(task.tgid);
                 self.release_thread_words(task);
                 task.pid = task.tgid;
@@ -784,10 +790,13 @@ impl Scheduler {
                 } else {
                     None
                 };
-                let result =
-                    task.memory
-                        .borrow_mut()
-                        .mmap(&task.files.mappings, file.as_ref(), args);
+                let (result, detached) = {
+                    let mut mem = task.memory.borrow_mut();
+                    let res = mem.mmap(&task.files.mappings, file.as_ref(), args);
+                    let detached = mem.take_detached_shm();
+                    (res, detached)
+                };
+                task.files.shm.release_ids(&detached);
                 // 即使其他 inode 的延迟写回失败，已经安装的映射仍需返回给调用者。
                 let _ = task.files.mappings.reap();
                 result?
@@ -807,9 +816,7 @@ impl Scheduler {
                 0
             }
             nr::MLOCK | nr::MUNLOCK => {
-                if b != 0 {
-                    task.memory.borrow().check(a, b, false)?;
-                }
+                task.memory.borrow().check_mapped(a, b)?;
                 0
             }
             nr::MLOCKALL => {

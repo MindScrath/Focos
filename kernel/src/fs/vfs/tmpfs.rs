@@ -13,6 +13,8 @@ use crate::fs::vfs::{DirEntry, FileTime, Filesystem, FsStats, Metadata, NodeKind
 const PAGE_BYTES: usize = 4096;
 const ROOT_INO: u64 = 1;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
+/// 每个 TmpFs 实例受控的页数上限（8 MiB），避免大临时文件耗尽 24 MiB 内核全局堆。
+const MAX_PAGES: usize = 2048;
 
 enum TmpData {
     File {
@@ -82,6 +84,7 @@ struct TmpInner {
     dev: u64,
     clock: FsClock,
     next_ino: u64,
+    used_pages: usize,
     nodes: BTreeMap<u64, TmpNode>,
 }
 
@@ -113,33 +116,69 @@ impl TmpInner {
             return Err(FsError::FileTooLarge);
         }
         let now = self.now_sec();
+        // 第一阶段：只读扫描缺失的非零页并校验配额，全部预分配成功后再提交，避免部分写入污染。
+        let mut missing = Vec::new();
+        {
+            let node = self.node(ino)?;
+            let TmpData::File { pages, .. } = &node.data else {
+                return Err(match node.kind() {
+                    NodeKind::Directory => FsError::IsADirectory,
+                    _ => FsError::InvalidInput,
+                });
+            };
+            let mut scan = 0usize;
+            while scan < data.len() {
+                let pos = offset + scan as u64;
+                let page_idx = pos / PAGE_BYTES as u64;
+                let page_off = (pos % PAGE_BYTES as u64) as usize;
+                let take = (PAGE_BYTES - page_off).min(data.len() - scan);
+                let chunk = &data[scan..scan + take];
+                if !pages.contains_key(&page_idx) && chunk.iter().any(|&b| b != 0) {
+                    missing.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+                    missing.push(page_idx);
+                }
+                scan += take;
+            }
+        }
+        if self
+            .used_pages
+            .checked_add(missing.len())
+            .is_none_or(|n| n > MAX_PAGES)
+        {
+            return Err(FsError::NoSpace);
+        }
+        let mut staged: Vec<(u64, Box<[u8; PAGE_BYTES]>)> = Vec::new();
+        staged
+            .try_reserve_exact(missing.len())
+            .map_err(|_| FsError::NoSpace)?;
+        for page_idx in missing {
+            let mut raw = Vec::new();
+            raw.try_reserve_exact(PAGE_BYTES)
+                .map_err(|_| FsError::NoSpace)?;
+            raw.resize(PAGE_BYTES, 0);
+            let boxed: Box<[u8; PAGE_BYTES]> = raw
+                .into_boxed_slice()
+                .try_into()
+                .map_err(|_| FsError::NoSpace)?;
+            staged.push((page_idx, boxed));
+        }
+        // 第二阶段：提交新页与数据，此阶段不再可能因空间不足失败。
+        let added = staged.len();
         let node = self.node_mut(ino)?;
         let TmpData::File { size, pages } = &mut node.data else {
-            return Err(match node.kind() {
-                NodeKind::Directory => FsError::IsADirectory,
-                _ => FsError::InvalidInput,
-            });
+            return Err(FsError::InvalidInput);
         };
+        for (page_idx, boxed) in staged {
+            pages.insert(page_idx, boxed);
+        }
         let mut done = 0usize;
         while done < data.len() {
             let pos = offset + done as u64;
             let page_idx = pos / PAGE_BYTES as u64;
             let page_off = (pos % PAGE_BYTES as u64) as usize;
             let take = (PAGE_BYTES - page_off).min(data.len() - done);
-            let chunk = &data[done..done + take];
             if let Some(page) = pages.get_mut(&page_idx) {
-                page[page_off..page_off + take].copy_from_slice(chunk);
-            } else if chunk.iter().any(|&b| b != 0) {
-                let mut raw = Vec::new();
-                raw.try_reserve_exact(PAGE_BYTES)
-                    .map_err(|_| FsError::NoSpace)?;
-                raw.resize(PAGE_BYTES, 0);
-                raw[page_off..page_off + take].copy_from_slice(chunk);
-                let boxed: Box<[u8; PAGE_BYTES]> = raw
-                    .into_boxed_slice()
-                    .try_into()
-                    .map_err(|_| FsError::NoSpace)?;
-                pages.insert(page_idx, boxed);
+                page[page_off..page_off + take].copy_from_slice(&data[done..done + take]);
             }
             done += take;
         }
@@ -148,6 +187,7 @@ impl TmpInner {
         }
         node.mtime = now;
         node.ctime = now;
+        self.used_pages += added;
         Ok(done)
     }
 }
@@ -181,6 +221,7 @@ impl TmpFs {
                 dev,
                 clock,
                 next_ino: ROOT_INO + 1,
+                used_pages: 0,
                 nodes,
             }),
         }
@@ -204,16 +245,8 @@ impl Filesystem for TmpFs {
 
     fn stats(&self) -> Result<FsStats, FsError> {
         let inner = self.inner.lock();
-        let used_pages: u64 = inner
-            .nodes
-            .values()
-            .map(|n| match &n.data {
-                TmpData::File { pages, .. } => pages.len() as u64,
-                _ => 0,
-            })
-            .sum();
-        let total_blocks: u64 = 16_384;
-        let free = total_blocks.saturating_sub(used_pages);
+        let total_blocks = MAX_PAGES as u64;
+        let free = total_blocks.saturating_sub(inner.used_pages as u64);
         Ok(FsStats {
             magic: TMPFS_MAGIC,
             block_size: PAGE_BYTES as u64,
@@ -357,9 +390,12 @@ impl Filesystem for TmpFs {
                 _ => FsError::InvalidInput,
             });
         };
+        let mut freed = 0usize;
         if new_size < *size {
             let keep_pages = new_size.div_ceil(PAGE_BYTES as u64);
+            let before = pages.len();
             pages.retain(|&idx, _| idx < keep_pages);
+            freed = before - pages.len();
             let rem = (new_size % PAGE_BYTES as u64) as usize;
             if rem != 0
                 && let Some(tail) = pages.get_mut(&(new_size / PAGE_BYTES as u64))
@@ -370,6 +406,7 @@ impl Filesystem for TmpFs {
         *size = new_size;
         node.mtime = now;
         node.ctime = now;
+        inner.used_pages = inner.used_pages.saturating_sub(freed);
         Ok(())
     }
 
@@ -581,8 +618,11 @@ impl Filesystem for TmpFs {
 
     fn reap_unlinked(&self, ino: u64) -> Result<(), FsError> {
         let mut inner = self.inner.lock();
-        if inner.nodes.get(&ino).is_some_and(|n| n.nlink == 0) {
-            inner.nodes.remove(&ino);
+        if inner.nodes.get(&ino).is_some_and(|n| n.nlink == 0)
+            && let Some(removed) = inner.nodes.remove(&ino)
+            && let TmpData::File { pages, .. } = removed.data
+        {
+            inner.used_pages = inner.used_pages.saturating_sub(pages.len());
         }
         Ok(())
     }
@@ -660,7 +700,7 @@ impl Filesystem for TmpFs {
             if let TmpData::Dir { entries, .. } = &mut old_dir.data {
                 entries.remove(old_name);
             }
-            if src_is_dir && old_parent != new_parent {
+            if src_is_dir && (old_parent != new_parent || dst_ino.is_some()) {
                 old_dir.nlink = old_dir.nlink.saturating_sub(1);
             }
             old_dir.mtime = now;

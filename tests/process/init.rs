@@ -1116,6 +1116,66 @@ fn check_m2_runtime_extras() {
     assert_eq!(&spbuf, b"pong");
     assert_eq!(call(57, sv[0] as usize, 0, 0), 0);
     assert_eq!(call(57, sv[1] as usize, 0, 0), 0);
+
+    // 6. 复核边界：mlock(PROT_NONE)/未映射返回 -ENOMEM、shmat 重叠返回 -EINVAL、
+    //    munmap 同步清理 SHM 附着、dup 无效 fd 返回 -EBADF、TmpFs 同目录重命名覆盖目录 nlink。
+    let prot_none = syscall(222, [0, 4096, 0, 0x22, usize::MAX, 0]) as usize;
+    assert_eq!(call(228, prot_none, 4096, 0), 0);
+    assert_eq!(call(229, prot_none, 4096, 0), 0);
+    assert_eq!(call(215, prot_none, 4096, 0), 0);
+    assert_eq!(call(228, prot_none, 4096, 0), -12); // -ENOMEM
+    let shmid2 = call(194, 0, 4096, 0o600);
+    assert!(shmid2 > 0);
+    let shm2 = call(196, shmid2 as usize, 0, 0) as usize;
+    assert_eq!(call(196, shmid2 as usize, shm2, 0), -22); // -EINVAL on overlap
+    assert_eq!(call(215, shm2, 4096, 0), 0); // munmap 同步清理 SHM 附着
+    assert_eq!(call(197, shm2, 0, 0), -22); // shmdt 应返回 -EINVAL
+    assert_eq!(call(195, shmid2 as usize, 0, 0), 0); // IPC_RMID
+    assert_eq!(call(23, 999, 0, 0), -9); // dup(invalid) -> -EBADF
+    assert_eq!(call(34, CWD, c"/tmp/rn-parent".as_ptr() as usize, 0o755), 0);
+    assert_eq!(
+        call(34, CWD, c"/tmp/rn-parent/a".as_ptr() as usize, 0o755),
+        0
+    );
+    assert_eq!(
+        call(34, CWD, c"/tmp/rn-parent/b".as_ptr() as usize, 0o755),
+        0
+    );
+    assert_eq!(
+        syscall(
+            38,
+            [
+                CWD,
+                c"/tmp/rn-parent/a".as_ptr() as usize,
+                CWD,
+                c"/tmp/rn-parent/b".as_ptr() as usize,
+                0,
+                0,
+            ],
+        ),
+        0
+    );
+    let mut pst = [0u8; 128];
+    assert_eq!(
+        syscall(
+            79,
+            [
+                CWD,
+                c"/tmp/rn-parent".as_ptr() as usize,
+                pst.as_mut_ptr() as usize,
+                0,
+                0,
+                0,
+            ],
+        ),
+        0
+    );
+    assert_eq!(u32::from_le_bytes(pst[20..24].try_into().unwrap()), 3); // ., .., b
+    assert_eq!(
+        call(35, CWD, c"/tmp/rn-parent/b".as_ptr() as usize, 0x200),
+        0
+    );
+    assert_eq!(call(35, CWD, c"/tmp/rn-parent".as_ptr() as usize, 0x200), 0);
 }
 
 use core::sync::atomic::{AtomicU32, Ordering};
