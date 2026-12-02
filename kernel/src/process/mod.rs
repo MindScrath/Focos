@@ -90,6 +90,16 @@ struct FsContext {
     umask: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Creds {
+    uid: u32,
+    euid: u32,
+    suid: u32,
+    gid: u32,
+    egid: u32,
+    sgid: u32,
+}
+
 #[derive(Default)]
 struct DeadThreads {
     usage: Usage,
@@ -102,6 +112,7 @@ struct Task {
     tgid: usize,
     parent: usize,
     group: usize,
+    creds: Creds,
     did_exec: bool,
     exit_signal: usize,
     files: Rc<BootVolume>,
@@ -123,6 +134,11 @@ struct Task {
     altstack: [usize; 3],
     sched_policy: i32,
     sched_priority: i32,
+    comm: [u8; 16],
+    exe_path: String,
+    pdeathsig: i32,
+    dumpable: u8,
+    no_new_privs: bool,
     usage: Usage,
     children_usage: Usage,
 }
@@ -151,16 +167,22 @@ impl Task {
         let full = if path.starts_with('/') {
             path.to_string()
         } else {
-            let dir = if dirfd as i32 == -100 {
-                self.fs_context.borrow().cwd.clone()
+            let base = if dirfd as i32 == -100 {
+                self.fs_context
+                    .borrow()
+                    .cwd
+                    .directory_path()
+                    .map_err(FsError::to_errno)?
             } else {
-                self.fds
-                    .get(dirfd as u32 as usize)?
-                    .node()
-                    .map_err(|_| ENOTDIR)?
-                    .clone()
+                let file = self.fds.get(dirfd as u32 as usize)?;
+                if let Ok(node) = file.node() {
+                    node.directory_path().map_err(FsError::to_errno)?
+                } else if file.metadata()?.kind == crate::fs::NodeKind::Directory {
+                    file.path().ok_or(ENOTDIR)?.to_string()
+                } else {
+                    return Err(ENOTDIR);
+                }
             };
-            let base = dir.directory_path().map_err(FsError::to_errno)?;
             format!("{}/{}", base.trim_end_matches('/'), path)
         };
         if full == "/proc/self" {
@@ -170,6 +192,13 @@ impl Task {
             return Ok(format!("/proc/{}/{rest}", self.tgid));
         }
         Ok(full)
+    }
+
+    fn is_proc_exe(&self, path: &str) -> bool {
+        path.strip_prefix("/proc/")
+            .and_then(|rest| rest.strip_suffix("/exe"))
+            .and_then(|pid_s| pid_s.parse::<usize>().ok())
+            == Some(self.tgid)
     }
 
     fn finish(&mut self, value: isize) {
@@ -533,6 +562,7 @@ impl Scheduler {
             tgid: if thread { task.tgid } else { pid },
             parent: if thread { task.parent } else { task.tgid },
             group: task.group,
+            creds: task.creds,
             did_exec: thread && task.did_exec,
             exit_signal: if thread {
                 task.exit_signal
@@ -586,6 +616,11 @@ impl Scheduler {
             altstack: if vm && !vf { [0, 2, 0] } else { task.altstack },
             sched_policy: task.sched_policy,
             sched_priority: task.sched_priority,
+            comm: task.comm,
+            exe_path: task.exe_path.clone(),
+            pdeathsig: 0,
+            dumpable: task.dumpable,
+            no_new_privs: task.no_new_privs,
             usage: Usage::default(),
             children_usage: Usage::default(),
         });
@@ -1093,6 +1128,7 @@ struct Program {
     memory: Memory,
     context: UserContext,
     files: Rc<BootVolume>,
+    exe_path: String,
 }
 
 fn load_program(
@@ -1118,6 +1154,7 @@ fn load_program(
                 memory,
                 context,
                 files: fs,
+                exe_path: canonical,
             });
         }
         let end = bytes
@@ -1169,6 +1206,7 @@ pub unsafe fn run(
         mut memory,
         context,
         files,
+        exe_path,
     } = load_program(
         fs,
         program,
@@ -1196,6 +1234,7 @@ pub unsafe fn run(
         tgid: 1,
         parent: 0,
         group: 1,
+        creds: Creds::default(),
         did_exec: true,
         exit_signal: SIGCHLD,
         files: files.clone(),
@@ -1222,6 +1261,11 @@ pub unsafe fn run(
         altstack: [0, 2, 0],
         sched_policy: 0,
         sched_priority: 0,
+        comm: *b"focos\0\0\0\0\0\0\0\0\0\0\0",
+        exe_path,
+        pdeathsig: 0,
+        dumpable: 1,
+        no_new_privs: false,
         usage: Usage::default(),
         children_usage: Usage::default(),
     });

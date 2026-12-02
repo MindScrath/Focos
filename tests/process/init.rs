@@ -1498,6 +1498,140 @@ fn check_m2_runtime_extras() {
     let mut long_name = [b'a'; 260];
     long_name[259] = 0;
     assert_eq!(call(49, long_name.as_ptr() as usize, 0, 0), -36); // ENAMETOOLONG
+
+    // 8. 凭据、/etc/passwd、/dev/rtc0、O_PATH + /proc/self/fd、prctl/sysinfo/flock/memfd/sendfile。
+    let rtc = call(56, CWD, c"/dev/rtc0".as_ptr() as usize, 0);
+    assert!(rtc >= 0);
+    let mut rtc_tm = [0i32; 9];
+    assert_eq!(
+        call(29, rtc as usize, 0x8024_7009, rtc_tm.as_mut_ptr() as usize),
+        0
+    );
+    assert!(rtc_tm[5] >= 70); // tm_year >= 1970
+    assert!((0..=365).contains(&rtc_tm[7])); // tm_yday 合法范围
+    assert_eq!(call(57, rtc as usize, 0, 0), 0);
+    let mrtc = call(56, CWD, c"/dev/misc/rtc".as_ptr() as usize, 0);
+    assert!(mrtc >= 0);
+    assert_eq!(call(57, mrtc as usize, 0, 0), 0);
+    let ur = call(56, CWD, c"/dev/urandom".as_ptr() as usize, 0);
+    assert!(ur >= 0);
+    let mut ubuf = [0u8; 16];
+    assert_eq!(read(ur as usize, &mut ubuf), 16);
+    assert_eq!(call(57, ur as usize, 0, 0), 0);
+    let pw = call(56, CWD, c"/etc/passwd".as_ptr() as usize, 0);
+    assert!(pw >= 0);
+    let mut pwbuf = [0u8; 64];
+    assert!(read(pw as usize, &mut pwbuf) > 10);
+    assert_eq!(call(57, pw as usize, 0, 0), 0);
+    let opath = call(56, CWD, c"/tmp".as_ptr() as usize, 0x200000); // O_PATH
+    assert!(opath >= 0);
+    assert_eq!(call(32, opath as usize, 2, 0), -9); // flock on O_PATH -> EBADF
+    assert_eq!(call(29, opath as usize, 0, 0), -9); // ioctl on O_PATH -> EBADF
+    let mut rbuf = [0u8; 32];
+    assert_eq!(
+        syscall(
+            78,
+            [
+                CWD,
+                c"/proc/9999/fd/0".as_ptr() as usize,
+                rbuf.as_mut_ptr() as usize,
+                rbuf.len(),
+                0,
+                0,
+            ],
+        ),
+        -2
+    );
+    let fd_link = [
+        b'/',
+        b'p',
+        b'r',
+        b'o',
+        b'c',
+        b'/',
+        b's',
+        b'e',
+        b'l',
+        b'f',
+        b'/',
+        b'f',
+        b'd',
+        b'/',
+        b'0' + opath as u8,
+        0,
+    ];
+    let rn = syscall(
+        78,
+        [
+            CWD,
+            fd_link.as_ptr() as usize,
+            rbuf.as_mut_ptr() as usize,
+            rbuf.len(),
+            0,
+            0,
+        ],
+    );
+    assert_eq!(rn, 4);
+    assert_eq!(&rbuf[..4], b"/tmp");
+    let exe_n = syscall(
+        78,
+        [
+            CWD,
+            c"/proc/self/exe".as_ptr() as usize,
+            rbuf.as_mut_ptr() as usize,
+            rbuf.len(),
+            0,
+            0,
+        ],
+    );
+    assert_eq!(exe_n, 5);
+    assert_eq!(&rbuf[..5], b"/init");
+    assert_eq!(call(57, opath as usize, 0, 0), 0);
+    let mut sinfo = [0u8; 112];
+    assert_eq!(call(179, sinfo.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(167, 3, 0, 0), 1); // PR_GET_DUMPABLE
+    assert_eq!(call(167, 15, c"focos-test".as_ptr() as usize, 0), 0); // PR_SET_NAME
+    let mut comm = [0u8; 16];
+    assert_eq!(call(167, 16, comm.as_mut_ptr() as usize, 0), 0); // PR_GET_NAME
+    assert_eq!(&comm[..10], b"focos-test");
+    assert_eq!(call(167, 15, usize::MAX, 0), -14); // EFAULT
+    let cred_child = fork();
+    if cred_child == 0 {
+        assert_eq!(call(147, 1000, 1000, 1000), 0); // setresuid
+        assert_eq!(call(174, 0, 0, 0), 1000); // getuid
+        assert_eq!(call(175, 0, 0, 0), 1000); // geteuid
+        assert_eq!(call(146, 0, 0, 0), -1); // non-root setuid(0) -> EPERM
+        exit(0);
+    }
+    assert_eq!(wait(cred_child), 0);
+    let mfd_a = call(279, c"m2-a".as_ptr() as usize, 1, 0);
+    let mfd_b = call(279, c"m2-b".as_ptr() as usize, 1, 0);
+    assert!(mfd_a >= 0 && mfd_b >= 0);
+    assert_eq!(call(32, mfd_a as usize, 2, 0), 0); // flock LOCK_EX
+    assert_eq!(call(223, mfd_a as usize, 0, 0), 0); // fadvise64
+    assert_eq!(write(mfd_a as usize, b"copy-ok"), 7);
+    let mut off_in = 0i64;
+    assert_eq!(
+        syscall(
+            71,
+            [
+                mfd_b as usize,
+                mfd_a as usize,
+                (&raw mut off_in) as usize,
+                7,
+                0,
+                0,
+            ],
+        ),
+        7
+    );
+    assert_eq!(off_in, 7);
+    assert_eq!(call(62, mfd_b as usize, 0, 0), 0);
+    let mut cbuf = [0u8; 7];
+    assert_eq!(read(mfd_b as usize, &mut cbuf), 7);
+    assert_eq!(&cbuf, b"copy-ok");
+    assert_eq!(call(57, mfd_a as usize, 0, 0), 0);
+    assert_eq!(call(57, mfd_b as usize, 0, 0), 0);
 }
 
 use core::sync::atomic::{AtomicU32, Ordering};

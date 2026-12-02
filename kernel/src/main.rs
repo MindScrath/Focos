@@ -261,10 +261,13 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                         let vfs = Vfs::with_clock(fs.clone(), FsClock::new(kernel_fs_timespec));
                         vfs.mount(
                             "/dev",
-                            Arc::new(DevFs::with_block_devices(
-                                Arc::new(KernelConsole::default()),
-                                dev_blocks,
-                            )),
+                            Arc::new(
+                                DevFs::with_block_devices(
+                                    Arc::new(KernelConsole::default()),
+                                    dev_blocks,
+                                )
+                                .with_rng(process::runtime::fill_urandom),
+                            ),
                         )
                         .expect("mount /dev");
                         vfs.mount(

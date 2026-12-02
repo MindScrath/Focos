@@ -22,6 +22,10 @@ struct Pipe {
 
 enum Kind {
     Node(Arc<OpenFileDescription>),
+    PathOnly {
+        path: alloc::string::String,
+        meta: Metadata,
+    },
     ReadPipe(Rc<RefCell<Pipe>>),
     WritePipe(Rc<RefCell<Pipe>>),
     SocketPair {
@@ -32,6 +36,7 @@ enum Kind {
 
 pub struct OpenFile {
     kind: Kind,
+    path: Option<alloc::string::String>,
     mode: u16,
     flags: Cell<usize>,
 }
@@ -55,14 +60,24 @@ impl OpenFile {
         match &self.kind {
             Kind::Node(f) => f.readable(),
             Kind::ReadPipe(_) | Kind::SocketPair { .. } => true,
-            Kind::WritePipe(_) => false,
+            Kind::WritePipe(_) | Kind::PathOnly { .. } => false,
         }
     }
     pub fn can_write(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.writable(),
             Kind::WritePipe(_) | Kind::SocketPair { .. } => true,
-            Kind::ReadPipe(_) => false,
+            Kind::ReadPipe(_) | Kind::PathOnly { .. } => false,
+        }
+    }
+    pub fn is_path_only(&self) -> bool {
+        matches!(self.kind, Kind::PathOnly { .. })
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::PathOnly { path, .. } => Some(path.as_str()),
+            _ => self.path.as_deref(),
         }
     }
     pub fn is_console_input(&self) -> bool {
@@ -109,12 +124,27 @@ impl OpenFile {
                     | (if t.bytes.len() < PIPE_BUF { write } else { 0 })
                     | (if t.reader { 0 } else { ERR })
             }
+            Kind::PathOnly { .. } => 0,
         };
         available & (requested | HUP | ERR)
     }
     fn new(kind: Kind, mode: u16, flags: usize) -> Rc<Self> {
         Rc::new(Self {
             kind,
+            path: None,
+            mode,
+            flags: Cell::new(flags),
+        })
+    }
+    fn with_path(
+        kind: Kind,
+        path: Option<alloc::string::String>,
+        mode: u16,
+        flags: usize,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            kind,
+            path,
             mode,
             flags: Cell::new(flags),
         })
@@ -200,6 +230,7 @@ impl OpenFile {
         use crate::fs::FsStats;
         match &self.kind {
             Kind::Node(f) => f.stats().map_err(FsError::to_errno),
+            Kind::PathOnly { .. } => Err(EBADF),
             Kind::ReadPipe(_) | Kind::WritePipe(_) => Ok(FsStats::pseudo(0x50495045, 4, false)),
             Kind::SocketPair { .. } => Ok(FsStats::pseudo(0x534f434b, 7, false)),
         }
@@ -208,6 +239,7 @@ impl OpenFile {
     pub fn metadata(&self) -> Result<Metadata> {
         let (dev, ino, kind) = match &self.kind {
             Kind::Node(f) => return f.stat().map_err(FsError::to_errno),
+            Kind::PathOnly { meta, .. } => return Ok(*meta),
             Kind::ReadPipe(p) | Kind::WritePipe(p) => (4, p.borrow().ino, NodeKind::Fifo),
             Kind::SocketPair { rx, .. } => (7, rx.borrow().ino, NodeKind::Socket),
         };
@@ -442,6 +474,7 @@ impl Fds {
         const NOFOLLOW: usize = 0x20000;
         const LARGEFILE: usize = 0x8000;
         const NOCTTY: usize = 0x100;
+        const O_PATH: usize = 0x200000;
         if flags
             & !(3
                 | CREAT
@@ -453,10 +486,33 @@ impl Fds {
                 | CLOEXEC
                 | NONBLOCK
                 | LARGEFILE
-                | NOCTTY)
+                | NOCTTY
+                | O_PATH)
             != 0
         {
             return Err(EOPNOTSUPP);
+        }
+        if flags & O_PATH != 0 {
+            let meta = if flags & NOFOLLOW != 0 {
+                fs.symlink_info(path)?
+            } else {
+                fs.info(path)?
+            };
+            if flags & DIRECTORY != 0 && meta.kind != NodeKind::Directory {
+                return Err(ENOTDIR);
+            }
+            let canon = if flags & NOFOLLOW != 0 {
+                alloc::string::ToString::to_string(path)
+            } else {
+                fs.canonical(path)
+                    .unwrap_or_else(|_| alloc::string::ToString::to_string(path))
+            };
+            self.table.borrow_mut().install(
+                fd,
+                OpenFile::new(Kind::PathOnly { path: canon, meta }, meta.mode, O_PATH),
+                flags & CLOEXEC != 0,
+            );
+            return Ok(fd);
         }
         for (bit, opt) in [
             (CREAT, OpenFlags::CREAT),
@@ -471,10 +527,11 @@ impl Fds {
             }
         }
         let node = fs.open(path, options, mode as u16 & 0o7777)?;
+        let canon = fs.canonical(path).ok();
         let keep = flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY);
         self.table.borrow_mut().install(
             fd,
-            OpenFile::new(Kind::Node(node), 0, keep),
+            OpenFile::with_path(Kind::Node(node), canon, 0, keep),
             flags & CLOEXEC != 0,
         );
         Ok(fd)
