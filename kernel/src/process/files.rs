@@ -1,13 +1,119 @@
 //! 进程和 ELF 加载器共用同一 VFS。比赛盘的库目录别名只属于当前进程。
 use super::{error::*, filemap::FileMappings, shm::ShmTable};
 use crate::fs::{FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, Vfs};
-use alloc::{borrow::Cow, format, rc::Rc, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    borrow::Cow, collections::BTreeMap, format, rc::Rc, string::String, sync::Arc, vec::Vec,
+};
+use core::cell::RefCell;
+
+#[derive(Clone, Copy)]
+pub(super) struct RecordLock {
+    pub pid: usize,
+    pub write: bool,
+    pub start: u64,
+    pub end: u64, // 闭区间端点；u64::MAX 表示至文件尾
+}
+
+/// 跨进程共享的 POSIX 建议性字节范围锁（`fcntl(F_GETLK/F_SETLK/F_SETLKW)`）。
+#[derive(Default)]
+pub(super) struct FileLocks {
+    entries: RefCell<BTreeMap<(usize, u64), Vec<RecordLock>>>,
+}
+
+impl FileLocks {
+    pub fn find_conflict(
+        &self,
+        key: (usize, u64),
+        pid: usize,
+        write: bool,
+        start: u64,
+        end: u64,
+    ) -> Option<RecordLock> {
+        let map = self.entries.borrow();
+        let list = map.get(&key)?;
+        list.iter()
+            .copied()
+            .find(|l| l.pid != pid && (write || l.write) && l.start <= end && start <= l.end)
+    }
+
+    pub fn set_lock(
+        &self,
+        key: (usize, u64),
+        pid: usize,
+        lock_type: i16,
+        start: u64,
+        end: u64,
+    ) -> Result<()> {
+        let write = lock_type == 1;
+        if lock_type != 2 && self.find_conflict(key, pid, write, start, end).is_some() {
+            return Err(EAGAIN);
+        }
+        let mut map = self.entries.borrow_mut();
+        let list = map.entry(key).or_default();
+        let mut next = Vec::with_capacity(list.len() + 2);
+        for l in list.drain(..) {
+            if l.pid != pid || l.end < start || l.start > end {
+                next.push(l);
+            } else {
+                if l.start < start {
+                    next.push(RecordLock {
+                        end: start - 1,
+                        ..l
+                    });
+                }
+                if l.end > end {
+                    next.push(RecordLock {
+                        start: end + 1,
+                        ..l
+                    });
+                }
+            }
+        }
+        if lock_type != 2 {
+            next.push(RecordLock {
+                pid,
+                write,
+                start,
+                end,
+            });
+        }
+        if next.is_empty() {
+            map.remove(&key);
+        } else {
+            *list = next;
+        }
+        Ok(())
+    }
+
+    pub fn release_inode(&self, pid: usize, key: (usize, u64)) {
+        let mut map = self.entries.borrow_mut();
+        if let Some(list) = map.get_mut(&key) {
+            list.retain(|l| l.pid != pid);
+            if list.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+
+    pub fn release_pid(&self, pid: usize) {
+        let mut map = self.entries.borrow_mut();
+        map.retain(|_, list| {
+            list.retain(|l| l.pid != pid);
+            !list.is_empty()
+        });
+    }
+
+    pub fn clear_all(&self) {
+        self.entries.borrow_mut().clear();
+    }
+}
 
 #[derive(Clone)]
 pub struct BootVolume {
     pub(super) vfs: Vfs,
     pub(super) mappings: Rc<FileMappings>,
     pub(super) shm: Rc<ShmTable>,
+    pub(super) locks: Rc<FileLocks>,
     suite: Option<&'static str>,
 }
 
@@ -17,6 +123,7 @@ impl BootVolume {
             vfs,
             mappings: Rc::default(),
             shm: Rc::default(),
+            locks: Rc::default(),
             suite: None,
         }
     }

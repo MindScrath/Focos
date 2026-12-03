@@ -304,24 +304,35 @@ impl Fds {
     pub fn close(&mut self, n: usize) -> Result<()> {
         self.table.borrow_mut().close(n).map_err(FsError::to_errno)
     }
-    pub fn close_range(&mut self, first: usize, last: usize, flags: usize) -> Result<()> {
+    pub fn close_range(
+        &mut self,
+        first: usize,
+        last: usize,
+        flags: usize,
+    ) -> Result<alloc::vec::Vec<(usize, u64)>> {
         const CLOSE_RANGE_CLOEXEC: usize = 4;
         if flags & !CLOSE_RANGE_CLOEXEC != 0 || first > last {
             return Err(EINVAL);
         }
+        let mut closed = alloc::vec::Vec::new();
         let end = last.min(FD_LIMIT - 1);
         if first > end {
-            return Ok(());
+            return Ok(closed);
         }
         let mut table = self.table.borrow_mut();
         for fd in first..=end {
             if flags & CLOSE_RANGE_CLOEXEC != 0 {
                 let _ = table.set_cloexec(fd, true);
             } else {
+                if let Ok(file) = table.get(fd)
+                    && let Ok(node) = file.node()
+                {
+                    closed.push(node.identity());
+                }
                 let _ = table.close(fd);
             }
         }
-        Ok(())
+        Ok(closed)
     }
     pub fn on_exec(&mut self) {
         self.table.borrow_mut().close_cloexec();

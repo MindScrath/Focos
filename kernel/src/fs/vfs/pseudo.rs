@@ -485,10 +485,13 @@ impl ProcFs {
                     .to_string(),
             ),
             PROC_PASSWD_INO => Ok(
-                "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
+                "root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1:daemon:/usr/sbin:/bin/false\nbin:x:2:2:bin:/bin:/bin/false\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
                     .to_string(),
             ),
-            PROC_GROUP_INO => Ok("root:x:0:\nnogroup:x:65534:\nnobody:x:65534:\n".to_string()),
+            PROC_GROUP_INO => Ok(
+                "root:x:0:\ndaemon:x:1:\nbin:x:2:\nusers:x:100:\nnogroup:x:65534:\nnobody:x:65534:\n"
+                    .to_string(),
+            ),
             ino if (PROC_PID_STAT_BASE + 1..=PROC_PID_STAT_BASE + PROC_PID_LIMIT).contains(&ino) => {
                 let pid = ino - PROC_PID_STAT_BASE;
                 if !self.provider.pid_exists(pid) {

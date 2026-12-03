@@ -1699,6 +1699,90 @@ fn check_m2_runtime_extras() {
     assert_eq!(call(62, mfd_b as usize, 0, 1), 11);
     assert_eq!(call(57, mfd_a as usize, 0, 0), 0);
     assert_eq!(call(57, mfd_b as usize, 0, 0), 0);
+
+    // 9. TmpFs fchown 持久化 uid/gid 与清除 SUID/SGID、非 root access 权限、fcntl 记录锁。
+    let chfd = syscall(
+        56,
+        [
+            CWD,
+            c"/tmp/chown-test".as_ptr() as usize,
+            0o102,
+            0o770,
+            0,
+            0,
+        ],
+    );
+    assert!(chfd >= 0);
+    assert_eq!(call(52, chfd as usize, 0o6770, 0), 0); // fchmod 06770
+    assert_eq!(call(55, chfd as usize, 700, 701), 0); // fchown(700, 701)
+    let mut cst = [0u8; 128];
+    assert_eq!(call(80, chfd as usize, cst.as_mut_ptr() as usize, 0), 0);
+    let cmode = u32::from_le_bytes(cst[16..20].try_into().unwrap());
+    let cuid = u32::from_le_bytes(cst[24..28].try_into().unwrap());
+    let cgid = u32::from_le_bytes(cst[28..32].try_into().unwrap());
+    assert_eq!((cmode & 0o7777, cuid, cgid), (0o0770, 700, 701));
+    // fcntl(F_SETLK) 跨进程锁冲突检测与释放
+    let mut flk = [0u8; 32];
+    flk[0..2].copy_from_slice(&1i16.to_le_bytes()); // F_WRLCK
+    flk[16..24].copy_from_slice(&16i64.to_le_bytes()); // l_len = 16
+    assert_eq!(call(25, chfd as usize, 6, flk.as_ptr() as usize), 0); // F_SETLK
+    let me_pid = call(172, 0, 0, 0) as i32;
+    let lk_child = fork();
+    if lk_child == 0 {
+        let mut q = [0u8; 32];
+        q[0..2].copy_from_slice(&1i16.to_le_bytes()); // F_WRLCK
+        q[16..24].copy_from_slice(&16i64.to_le_bytes());
+        assert_eq!(call(25, chfd as usize, 6, q.as_ptr() as usize), -11); // EAGAIN
+        assert_eq!(call(25, chfd as usize, 5, q.as_mut_ptr() as usize), 0); // F_GETLK
+        assert_eq!(i16::from_le_bytes(q[0..2].try_into().unwrap()), 1);
+        assert_eq!(i32::from_le_bytes(q[24..28].try_into().unwrap()), me_pid);
+        // 降权后对 0o444 文件检查 W_OK 应返回 EACCES
+        assert_eq!(call(52, chfd as usize, 0o444, 0), 0);
+        assert_eq!(call(147, 65534, 65534, 65534), 0);
+        assert_eq!(
+            syscall(
+                439,
+                [CWD, c"/tmp/chown-test".as_ptr() as usize, 2, 0x200, 0, 0]
+            ),
+            -13
+        );
+        // 非 root mkdir 应继承 euid/egid，本人可 fchmodat
+        assert_eq!(
+            call(34, CWD, c"/tmp/nobody-dir".as_ptr() as usize, 0o700),
+            0
+        );
+        assert_eq!(
+            call(53, CWD, c"/tmp/nobody-dir".as_ptr() as usize, 0o750),
+            0
+        );
+        assert_eq!(
+            call(35, CWD, c"/tmp/nobody-dir".as_ptr() as usize, 0x200),
+            0
+        );
+        exit(0);
+    }
+    assert_eq!(wait(lk_child), 0);
+    // fcntl(F_SETLK) 结束偏移溢出 i64::MAX 应返回 EOVERFLOW (-75)
+    let mut ovf = [0u8; 32];
+    ovf[0..2].copy_from_slice(&1i16.to_le_bytes());
+    ovf[8..16].copy_from_slice(&i64::MAX.to_le_bytes());
+    ovf[16..24].copy_from_slice(&16i64.to_le_bytes());
+    assert_eq!(call(25, chfd as usize, 6, ovf.as_ptr() as usize), -75);
+    // close_range 关闭持锁 fd 后应释放跨进程记录锁
+    assert_eq!(call(436, chfd as usize, chfd as usize, 0), 0);
+    let chfd2 = syscall(56, [CWD, c"/tmp/chown-test".as_ptr() as usize, 2, 0, 0, 0]);
+    assert!(chfd2 >= 0);
+    let lk_after = fork();
+    if lk_after == 0 {
+        let mut q = [0u8; 32];
+        q[0..2].copy_from_slice(&1i16.to_le_bytes());
+        q[16..24].copy_from_slice(&16i64.to_le_bytes());
+        assert_eq!(call(25, chfd2 as usize, 6, q.as_ptr() as usize), 0);
+        exit(0);
+    }
+    assert_eq!(wait(lk_after), 0);
+    assert_eq!(call(57, chfd2 as usize, 0, 0), 0);
+    assert_eq!(call(35, CWD, c"/tmp/chown-test".as_ptr() as usize, 0), 0);
 }
 
 use core::sync::atomic::{AtomicU32, Ordering};

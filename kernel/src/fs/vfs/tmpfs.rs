@@ -33,6 +33,8 @@ enum TmpData {
 struct TmpNode {
     ino: u64,
     mode: u16,
+    uid: u32,
+    gid: u32,
     nlink: u16,
     atime: i64,
     mtime: i64,
@@ -70,8 +72,8 @@ impl TmpNode {
             ino: self.ino,
             kind: self.kind(),
             mode: self.mode,
-            uid: 0,
-            gid: 0,
+            uid: self.uid,
+            gid: self.gid,
             nlink: self.nlink,
             size: self.size(),
             blocks: self.blocks(),
@@ -213,6 +215,8 @@ impl TmpFs {
             TmpNode {
                 ino: ROOT_INO,
                 mode: 0o041777,
+                uid: 0,
+                gid: 0,
                 nlink: 2,
                 atime: now,
                 mtime: now,
@@ -301,6 +305,31 @@ impl Filesystem for TmpFs {
         let now = inner.now_sec();
         let node = inner.node_mut(ino)?;
         node.mode = (node.mode & !0o7777) | (mode & 0o7777);
+        node.ctime = now;
+        Ok(())
+    }
+
+    fn set_owner(&self, ino: u64, uid: Option<u32>, gid: Option<u32>) -> Result<(), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        let node = inner.node_mut(ino)?;
+        let changed = uid.is_some() || gid.is_some();
+        if let Some(u) = uid {
+            node.uid = u;
+        }
+        if let Some(g) = gid {
+            node.gid = g;
+        }
+        // Linux chown(2): 修改普通文件属主/属组时清除 S_ISUID；若含组执行位则同时清除 S_ISGID。
+        if changed && node.kind() == NodeKind::RegularFile && node.mode & 0o111 != 0 {
+            node.mode &= !0o4000;
+            if node.mode & 0o010 != 0 {
+                node.mode &= !0o2000;
+            }
+        }
         node.ctime = now;
         Ok(())
     }
@@ -470,6 +499,8 @@ impl Filesystem for TmpFs {
         let node = TmpNode {
             ino,
             mode: 0o100000 | (mode & 0o7777),
+            uid: 0,
+            gid: 0,
             nlink: 1,
             atime: now,
             mtime: now,
@@ -514,6 +545,8 @@ impl Filesystem for TmpFs {
         let node = TmpNode {
             ino,
             mode: 0o040000 | (mode & 0o7777),
+            uid: 0,
+            gid: 0,
             nlink: 2,
             atime: now,
             mtime: now,
@@ -559,6 +592,8 @@ impl Filesystem for TmpFs {
         let node = TmpNode {
             ino,
             mode: 0o120777,
+            uid: 0,
+            gid: 0,
             nlink: 1,
             atime: now,
             mtime: now,

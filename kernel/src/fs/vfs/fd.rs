@@ -235,6 +235,10 @@ impl OpenFileDescription {
         self.fs.set_mode(self.ino, mode & 0o7777)
     }
 
+    pub fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), FsError> {
+        self.fs.set_owner(self.ino, uid, gid)
+    }
+
     pub fn stat(&self) -> Result<Metadata, FsError> {
         self.fs.stat(self.ino)
     }
