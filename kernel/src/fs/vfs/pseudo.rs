@@ -10,10 +10,15 @@ use crate::block::{BLOCK_SIZE, SharedBlockDevice};
 use crate::fs::error::FsError;
 use crate::fs::vfs::{DirEntry, Filesystem, Metadata, NodeKind};
 
+const DEV_FS_DEV_ID: u64 = 2;
 const DEV_ROOT_INO: u64 = 1;
 const DEV_NULL_INO: u64 = 2;
 const DEV_ZERO_INO: u64 = 3;
 const DEV_CONSOLE_INO: u64 = 4;
+const DEV_RTC_INO: u64 = 5;
+const DEV_URANDOM_INO: u64 = 6;
+const DEV_RANDOM_INO: u64 = 7;
+const DEV_MISC_INO: u64 = 8;
 const DEV_BLOCK_INO_BASE: u64 = 16;
 
 /// 控制台 I/O 回调接口，用于隔离 `/dev/console` 与底层架构/驱动。
@@ -41,10 +46,11 @@ impl ConsoleIo for NullConsole {
     }
 }
 
-/// `/dev` 伪文件系统：提供 `null`、`zero`、`console`、`tty` 及注册的块设备节点。
+/// `/dev` 伪文件系统：提供 `null`、`zero`、`console`、`tty`、`rtc0`/`misc/rtc`、`urandom`/`random` 及注册的块设备节点。
 pub struct DevFs {
     console: Arc<dyn ConsoleIo>,
     block_devices: Vec<(String, Arc<dyn SharedBlockDevice>)>,
+    rng: Option<fn(&mut [u8])>,
 }
 
 impl DevFs {
@@ -52,6 +58,7 @@ impl DevFs {
         Self {
             console,
             block_devices: Vec::new(),
+            rng: None,
         }
     }
 
@@ -62,7 +69,13 @@ impl DevFs {
         Self {
             console,
             block_devices,
+            rng: None,
         }
+    }
+
+    pub fn with_rng(mut self, rng: fn(&mut [u8])) -> Self {
+        self.rng = Some(rng);
+        self
     }
 
     fn block_slot(&self, ino: u64) -> Option<(&str, &Arc<dyn SharedBlockDevice>)> {
@@ -71,9 +84,14 @@ impl DevFs {
         Some((name.as_str(), dev))
     }
 
+    /// 判断元数据是否指向本伪文件系统提供的 RTC 字符设备节点。
+    pub fn is_rtc_node(meta: &Metadata) -> bool {
+        meta.kind == NodeKind::CharDevice && meta.dev == DEV_FS_DEV_ID && meta.ino == DEV_RTC_INO
+    }
+
     fn dev_meta(ino: u64, kind: NodeKind, mode: u16) -> Metadata {
         Metadata {
-            dev: 2,
+            dev: DEV_FS_DEV_ID,
             ino,
             kind,
             mode,
@@ -112,10 +130,12 @@ impl Filesystem for DevFs {
 
     fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
         match ino {
-            DEV_ROOT_INO => Ok(Self::dev_meta(ino, NodeKind::Directory, 0o040755)),
-            DEV_NULL_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666)),
-            DEV_ZERO_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666)),
+            DEV_ROOT_INO | DEV_MISC_INO => Ok(Self::dev_meta(ino, NodeKind::Directory, 0o040755)),
+            DEV_NULL_INO | DEV_ZERO_INO | DEV_URANDOM_INO | DEV_RANDOM_INO => {
+                Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666))
+            }
             DEV_CONSOLE_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020620)),
+            DEV_RTC_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020644)),
             _ => {
                 let (_, dev) = self.block_slot(ino).ok_or(FsError::NotFound)?;
                 let mut meta = Self::dev_meta(ino, NodeKind::BlockDevice, 0o060660);
@@ -128,6 +148,15 @@ impl Filesystem for DevFs {
     }
 
     fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError> {
+        if parent == DEV_MISC_INO {
+            let ino = match name {
+                "." => DEV_MISC_INO,
+                ".." => DEV_ROOT_INO,
+                "rtc" => DEV_RTC_INO,
+                _ => return Ok(None),
+            };
+            return self.stat(ino).map(Some);
+        }
         if parent != DEV_ROOT_INO {
             return Err(FsError::NotADirectory);
         }
@@ -136,6 +165,10 @@ impl Filesystem for DevFs {
             "null" => DEV_NULL_INO,
             "zero" => DEV_ZERO_INO,
             "console" | "tty" => DEV_CONSOLE_INO,
+            "rtc0" | "rtc" => DEV_RTC_INO,
+            "urandom" => DEV_URANDOM_INO,
+            "random" => DEV_RANDOM_INO,
+            "misc" => DEV_MISC_INO,
             other => {
                 let Some(idx) = self.block_devices.iter().position(|(n, _)| n == other) else {
                     return Ok(None);
@@ -147,6 +180,25 @@ impl Filesystem for DevFs {
     }
 
     fn read_dir(&self, dir_ino: u64) -> Result<Vec<DirEntry>, FsError> {
+        if dir_ino == DEV_MISC_INO {
+            return Ok(vec![
+                DirEntry {
+                    ino: DEV_MISC_INO,
+                    kind: NodeKind::Directory,
+                    name: ".".to_string(),
+                },
+                DirEntry {
+                    ino: DEV_ROOT_INO,
+                    kind: NodeKind::Directory,
+                    name: "..".to_string(),
+                },
+                DirEntry {
+                    ino: DEV_RTC_INO,
+                    kind: NodeKind::CharDevice,
+                    name: "rtc".to_string(),
+                },
+            ]);
+        }
         if dir_ino != DEV_ROOT_INO {
             return Err(FsError::NotADirectory);
         }
@@ -181,6 +233,26 @@ impl Filesystem for DevFs {
                 kind: NodeKind::CharDevice,
                 name: "tty".to_string(),
             },
+            DirEntry {
+                ino: DEV_RTC_INO,
+                kind: NodeKind::CharDevice,
+                name: "rtc0".to_string(),
+            },
+            DirEntry {
+                ino: DEV_URANDOM_INO,
+                kind: NodeKind::CharDevice,
+                name: "urandom".to_string(),
+            },
+            DirEntry {
+                ino: DEV_RANDOM_INO,
+                kind: NodeKind::CharDevice,
+                name: "random".to_string(),
+            },
+            DirEntry {
+                ino: DEV_MISC_INO,
+                kind: NodeKind::Directory,
+                name: "misc".to_string(),
+            },
         ];
         for (idx, (name, _)) in self.block_devices.iter().enumerate() {
             entries.push(DirEntry {
@@ -200,7 +272,26 @@ impl Filesystem for DevFs {
                 Ok(buf.len())
             }
             DEV_CONSOLE_INO => self.console.read(buf),
-            DEV_ROOT_INO => Err(FsError::IsADirectory),
+            DEV_RTC_INO => Err(FsError::InvalidInput),
+            DEV_URANDOM_INO | DEV_RANDOM_INO => {
+                if let Some(fill) = self.rng {
+                    fill(buf);
+                } else {
+                    static FALLBACK: spin::Mutex<u64> = spin::Mutex::new(0x9e37_79b9_7f4a_7c15);
+                    let mut st = FALLBACK.lock();
+                    for chunk in buf.chunks_mut(8) {
+                        *st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                        let mut z = *st;
+                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                        z ^= z >> 31;
+                        let bytes = z.to_le_bytes();
+                        chunk.copy_from_slice(&bytes[..chunk.len()]);
+                    }
+                }
+                Ok(buf.len())
+            }
+            DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
             _ => {
                 let (_, dev) = self.block_slot(ino).ok_or(FsError::NotFound)?;
                 let total = dev.block_count().saturating_mul(BLOCK_SIZE as u64);
@@ -226,9 +317,10 @@ impl Filesystem for DevFs {
 
     fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         match ino {
-            DEV_NULL_INO | DEV_ZERO_INO => Ok(data.len()),
+            DEV_NULL_INO | DEV_ZERO_INO | DEV_URANDOM_INO | DEV_RANDOM_INO => Ok(data.len()),
             DEV_CONSOLE_INO => self.console.write(data),
-            DEV_ROOT_INO => Err(FsError::IsADirectory),
+            DEV_RTC_INO => Err(FsError::InvalidInput),
+            DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
             _ => {
                 let (_, dev) = self.block_slot(ino).ok_or(FsError::NotFound)?;
                 if dev.read_only() {
@@ -263,8 +355,9 @@ impl Filesystem for DevFs {
 
     fn truncate(&self, ino: u64, _size: u64) -> Result<(), FsError> {
         match ino {
-            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO => Err(FsError::InvalidInput),
-            DEV_ROOT_INO => Err(FsError::IsADirectory),
+            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO | DEV_RTC_INO | DEV_URANDOM_INO
+            | DEV_RANDOM_INO => Err(FsError::InvalidInput),
+            DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
             _ if self.block_slot(ino).is_some() => Err(FsError::InvalidInput),
             _ => Err(FsError::NotFound),
         }
@@ -333,6 +426,8 @@ const PROC_PID_MAX_INO: u64 = 8;
 const PROC_SELF_INO: u64 = 9;
 const PROC_SELF_STAT_INO: u64 = 10;
 const PROC_SELF_STATUS_INO: u64 = 11;
+const PROC_PASSWD_INO: u64 = 12;
+const PROC_GROUP_INO: u64 = 13;
 const PROC_PID_DIR_BASE: u64 = 0x10000;
 const PROC_PID_STAT_BASE: u64 = 0x20000;
 const PROC_PID_STATUS_BASE: u64 = 0x30000;
@@ -389,6 +484,11 @@ impl ProcFs {
                 "Name:\tfocos\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n"
                     .to_string(),
             ),
+            PROC_PASSWD_INO => Ok(
+                "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
+                    .to_string(),
+            ),
+            PROC_GROUP_INO => Ok("root:x:0:\nnogroup:x:65534:\nnobody:x:65534:\n".to_string()),
             ino if (PROC_PID_STAT_BASE + 1..=PROC_PID_STAT_BASE + PROC_PID_LIMIT).contains(&ino) => {
                 let pid = ino - PROC_PID_STAT_BASE;
                 if !self.provider.pid_exists(pid) {
@@ -490,6 +590,8 @@ impl Filesystem for ProcFs {
             (PROC_ROOT_INO, "cpuinfo") => PROC_CPUINFO_INO,
             (PROC_ROOT_INO, "sys") => PROC_SYS_INO,
             (PROC_ROOT_INO, "self") => PROC_SELF_INO,
+            (PROC_ROOT_INO, "passwd") => PROC_PASSWD_INO,
+            (PROC_ROOT_INO, "group") => PROC_GROUP_INO,
             (PROC_ROOT_INO, s) => {
                 let Ok(pid) = s.parse::<u64>() else {
                     return Ok(None);

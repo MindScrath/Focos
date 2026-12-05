@@ -42,6 +42,14 @@ pub fn random(dst: &mut [u8]) -> bool {
     }
 }
 
+/// 供 `/dev/urandom` 与 `/dev/random` 使用：优先用 DTB 熵池，缺失时以时钟种子兜底。
+pub fn fill_urandom(dst: &mut [u8]) {
+    if !random(dst) {
+        let mut rng = ChaCha20Rng::seed_from_u64(crate::hal::read_time());
+        rng.fill_bytes(dst);
+    }
+}
+
 /// 无 DTB 种子时仍提供 libc 要求的 16 字节 AT_RANDOM。时钟只作启动兜底，
 /// 不初始化熵池，应用请求 getrandom 时仍会收到永久不可用的错误。
 pub fn startup_bytes() -> [u8; 16] {

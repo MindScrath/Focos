@@ -46,8 +46,32 @@ impl Scheduler {
             nr::DUP3 => task.fds.dup3(a, b, c)?,
             nr::FCNTL => task.fds.fcntl(a, b, c)?,
             nr::IOCTL => {
-                task.fds.get(a)?;
+                const RTC_RD_TIME: u32 = 0x8024_7009;
+                let file = task.fds.get(a)?;
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
+                if b as u32 == RTC_RD_TIME {
+                    let meta = file.metadata()?;
+                    if crate::fs::DevFs::is_rtc_node(&meta) {
+                        let secs = super::runtime::realtime_ns().unwrap_or(0) / 1_000_000_000;
+                        let rtc = encode_rtc_time(secs as i64);
+                        task.memory.borrow().write(c, &rtc)?;
+                        return Ok(Action::Return(0));
+                    }
+                }
                 return Err(ENOTTY);
+            }
+            nr::FLOCK => {
+                let file = task.fds.get(a)?;
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let op = b & !4; // 去掉 LOCK_NB
+                if !matches!(op, 1 | 2 | 8) {
+                    return Err(EINVAL);
+                }
+                0
             }
             nr::MKDIRAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
@@ -109,12 +133,33 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 let mem = task.memory.borrow();
-                let path = task.path(a, &mem.string(b, 4096)?)?;
-                let target = task
-                    .files
-                    .vfs
-                    .readlink("/", &task.files.resolve(&path)?)
-                    .map_err(FsError::to_errno)?;
+                let raw = mem.string(b, 4096)?;
+                let target = if raw.is_empty() && a as i32 != -100 {
+                    let file = task.fds.get(a as u32 as usize)?;
+                    let p = file.path().ok_or(EINVAL)?;
+                    task.files
+                        .vfs
+                        .readlink("/", &task.files.resolve(p)?)
+                        .map_err(FsError::to_errno)?
+                } else {
+                    let path = task.path(a, &raw)?;
+                    if task.is_proc_exe(&path) {
+                        task.exe_path.clone()
+                    } else if let Some(fd_str) = path
+                        .strip_prefix("/proc/")
+                        .and_then(|rest| rest.split_once("/fd/"))
+                        .filter(|(pid_s, _)| pid_s.parse::<usize>().ok() == Some(task.tgid))
+                        .map(|(_, f)| f)
+                        && let Ok(fd_num) = fd_str.parse::<usize>()
+                    {
+                        task.fds.get(fd_num)?.path().ok_or(ENOENT)?.into()
+                    } else {
+                        task.files
+                            .vfs
+                            .readlink("/", &task.files.resolve(&path)?)
+                            .map_err(FsError::to_errno)?
+                    }
+                };
                 let n = target.len().min(size as usize);
                 mem.write(c, &target.as_bytes()[..n])?;
                 n
@@ -195,6 +240,9 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 let fd = task.fds.get(a)?;
+                if fd.is_path_only() {
+                    return Err(EBADF);
+                }
                 let node = fd.node().map_err(|_| EINVAL)?;
                 node.truncate(b as u64).map_err(FsError::to_errno)?;
                 task.files.mappings.truncated(node, b as u64);
@@ -202,6 +250,9 @@ impl Scheduler {
             }
             nr::FCHMOD => {
                 let fd = task.fds.get(a)?;
+                if fd.is_path_only() {
+                    return Err(EBADF);
+                }
                 let node = fd.node().map_err(|_| EINVAL)?;
                 node.set_mode(b as u16).map_err(FsError::to_errno)?;
                 0
@@ -230,6 +281,9 @@ impl Scheduler {
             }
             nr::FCHOWN => {
                 let fd = task.fds.get(a)?;
+                if fd.is_path_only() {
+                    return Err(EBADF);
+                }
                 let node = fd.node().map_err(|_| EINVAL)?;
                 if node.is_read_only() {
                     return Err(EROFS);
@@ -267,12 +321,86 @@ impl Scheduler {
             }
             nr::FSYNC | nr::FDATASYNC => {
                 let fd = task.fds.get(a)?;
+                if fd.is_path_only() {
+                    return Err(EBADF);
+                }
                 let node = fd.node().map_err(|_| EINVAL)?;
                 task.files.mappings.sync_file(node)?;
                 node.sync().map_err(FsError::to_errno)?;
                 0
             }
             nr::UMASK => core::mem::replace(&mut task.fs_context.borrow_mut().umask, a & 0o777),
+            nr::PRCTL => match a {
+                1 => {
+                    // PR_SET_PDEATHSIG
+                    if b > 64 {
+                        return Err(EINVAL);
+                    }
+                    task.pdeathsig = b as i32;
+                    0
+                }
+                2 => {
+                    // PR_GET_PDEATHSIG
+                    task.memory
+                        .borrow()
+                        .write(b, &task.pdeathsig.to_le_bytes())?;
+                    0
+                }
+                3 => usize::from(task.dumpable), // PR_GET_DUMPABLE
+                4 => {
+                    // PR_SET_DUMPABLE
+                    if b > 1 {
+                        return Err(EINVAL);
+                    }
+                    task.dumpable = b as u8;
+                    0
+                }
+                15 => {
+                    // PR_SET_NAME
+                    let mem = task.memory.borrow();
+                    let mut comm = [0u8; 16];
+                    for (i, slot) in comm.iter_mut().take(15).enumerate() {
+                        let mut byte = [0u8; 1];
+                        mem.read(b.checked_add(i).ok_or(EFAULT)?, &mut byte)?;
+                        if byte[0] == 0 {
+                            break;
+                        }
+                        *slot = byte[0];
+                    }
+                    task.comm = comm;
+                    0
+                }
+                16 => {
+                    // PR_GET_NAME
+                    task.memory.borrow().write(b, &task.comm)?;
+                    0
+                }
+                38 => {
+                    // PR_SET_NO_NEW_PRIVS
+                    if b != 1 || c != 0 || d != 0 || e != 0 {
+                        return Err(EINVAL);
+                    }
+                    task.no_new_privs = true;
+                    0
+                }
+                39 => usize::from(task.no_new_privs), // PR_GET_NO_NEW_PRIVS
+                _ => return Err(EINVAL),
+            },
+            nr::SYSINFO => {
+                let mut info = [0u8; 112];
+                let uptime = hal::read_time() / self.timer.frequency.max(1);
+                let free_bytes = (crate::mm::available_frames() * crate::mm::PAGE_SIZE) as u64;
+                let total_bytes = (crate::mm::total_frames() * crate::mm::PAGE_SIZE) as u64;
+                let total_bytes = total_bytes.max(free_bytes);
+                let procs = (self.live().count() + 1) as u16;
+                info[0..8].copy_from_slice(&uptime.to_le_bytes());
+                info[32..40].copy_from_slice(&total_bytes.to_le_bytes());
+                info[40..48].copy_from_slice(&free_bytes.to_le_bytes());
+                info[80..82].copy_from_slice(&procs.to_le_bytes());
+                info[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit = 1
+                task.memory.borrow().write(a, &info)?;
+                0
+            }
             nr::FACCESSAT | nr::FACCESSAT2 => {
                 // faccessat / faccessat2
                 if c & !7 != 0 || (number == nr::FACCESSAT2 && d & !0x300 != 0) {
@@ -305,15 +433,25 @@ impl Scheduler {
             }
             nr::FCHDIR => {
                 let fd = task.fds.get(a)?;
-                let dir = fd.node().map_err(|_| ENOTDIR)?;
-                if dir.kind() != NodeKind::Directory {
+                let dir = if let Ok(node) = fd.node() {
+                    if node.kind() != NodeKind::Directory {
+                        return Err(ENOTDIR);
+                    }
+                    node.clone()
+                } else if fd.is_path_only() && fd.metadata()?.kind == NodeKind::Directory {
+                    let p = fd.path().ok_or(ENOTDIR)?;
+                    task.files.open(p, OpenFlags::DIRECTORY, 0)?
+                } else {
                     return Err(ENOTDIR);
-                }
-                task.fs_context.borrow_mut().cwd = dir.clone();
+                };
+                task.fs_context.borrow_mut().cwd = dir;
                 0
             }
             nr::OPENAT => {
-                let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                let mut path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                if task.is_proc_exe(&path) {
+                    path = task.exe_path.clone();
+                }
                 task.fds
                     .open(&task.files, &path, c, d & !task.fs_context.borrow().umask)?
             }
@@ -534,9 +672,10 @@ impl Scheduler {
             }
             nr::SCHED_SETATTR => {
                 let pid = a as i32;
-                if pid < 0 || c != 0 {
+                if pid < 0 || c != 0 || b == 0 {
                     return Err(EINVAL);
                 }
+                let _ = self.find_task(task, pid)?;
                 let mut attr = [0u8; 48];
                 task.memory.borrow().read(b, &mut attr)?;
                 let size = u32::from_le_bytes(attr[0..4].try_into().unwrap());
@@ -548,6 +687,15 @@ impl Scheduler {
                 match policy {
                     0 | 3 | 5 if prio == 0 => {}
                     1 | 2 if (1..=99).contains(&prio) => {}
+                    6 if prio == 0 => {
+                        let runtime = u64::from_le_bytes(attr[24..32].try_into().unwrap());
+                        let deadline = u64::from_le_bytes(attr[32..40].try_into().unwrap());
+                        let period = u64::from_le_bytes(attr[40..48].try_into().unwrap());
+                        let period = if period == 0 { deadline } else { period };
+                        if runtime == 0 || runtime > deadline || deadline > period {
+                            return Err(EINVAL);
+                        }
+                    }
                     _ => return Err(EINVAL),
                 }
                 let target = self.find_task_mut(task, pid)?;
@@ -853,34 +1001,134 @@ impl Scheduler {
             nr::GETPID => task.tgid,
             nr::GETTID => task.pid,
             nr::GETPPID => task.parent,
-            nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
-            nr::SETUID | nr::SETGID => {
-                if a as u32 != 0 && a as u32 != u32::MAX {
+            nr::GETUID => task.creds.uid as usize,
+            nr::GETEUID => task.creds.euid as usize,
+            nr::GETGID => task.creds.gid as usize,
+            nr::GETEGID => task.creds.egid as usize,
+            nr::SETUID => {
+                let id = a as u32;
+                if id == u32::MAX {
+                    return Err(EINVAL);
+                }
+                if task.creds.euid == 0 {
+                    task.creds.uid = id;
+                    task.creds.euid = id;
+                    task.creds.suid = id;
+                } else if id == task.creds.uid || id == task.creds.suid || id == task.creds.euid {
+                    task.creds.euid = id;
+                } else {
                     return Err(EPERM);
                 }
                 0
             }
-            nr::SETREUID | nr::SETREGID => {
-                for id in [a as u32, b as u32] {
-                    if id != 0 && id != u32::MAX {
-                        return Err(EPERM);
-                    }
+            nr::SETGID => {
+                let id = a as u32;
+                if id == u32::MAX {
+                    return Err(EINVAL);
+                }
+                if task.creds.euid == 0 {
+                    task.creds.gid = id;
+                    task.creds.egid = id;
+                    task.creds.sgid = id;
+                } else if id == task.creds.gid || id == task.creds.sgid || id == task.creds.egid {
+                    task.creds.egid = id;
+                } else {
+                    return Err(EPERM);
                 }
                 0
             }
-            nr::SETRESUID | nr::SETRESGID => {
-                for id in [a as u32, b as u32, c as u32] {
-                    if id != 0 && id != u32::MAX {
-                        return Err(EPERM);
-                    }
+            nr::SETREUID => {
+                let (ruid, euid) = (a as u32, b as u32);
+                let old_uid = task.creds.uid;
+                let old_euid = task.creds.euid;
+                let old_suid = task.creds.suid;
+                let ruid_ok = ruid == u32::MAX || ruid == old_uid || ruid == old_euid;
+                let euid_ok =
+                    euid == u32::MAX || euid == old_uid || euid == old_euid || euid == old_suid;
+                if old_euid != 0 && (!ruid_ok || !euid_ok) {
+                    return Err(EPERM);
+                }
+                if ruid != u32::MAX {
+                    task.creds.uid = ruid;
+                }
+                if euid != u32::MAX {
+                    task.creds.euid = euid;
+                }
+                if ruid != u32::MAX || (euid != u32::MAX && euid != old_uid) {
+                    task.creds.suid = task.creds.euid;
                 }
                 0
             }
-            nr::GETRESUID | nr::GETRESGID => {
+            nr::SETREGID => {
+                let (rgid, egid) = (a as u32, b as u32);
+                let old_gid = task.creds.gid;
+                let old_egid = task.creds.egid;
+                let old_sgid = task.creds.sgid;
+                let rgid_ok = rgid == u32::MAX || rgid == old_gid || rgid == old_egid;
+                let egid_ok =
+                    egid == u32::MAX || egid == old_gid || egid == old_egid || egid == old_sgid;
+                if task.creds.euid != 0 && (!rgid_ok || !egid_ok) {
+                    return Err(EPERM);
+                }
+                if rgid != u32::MAX {
+                    task.creds.gid = rgid;
+                }
+                if egid != u32::MAX {
+                    task.creds.egid = egid;
+                }
+                if rgid != u32::MAX || (egid != u32::MAX && egid != old_gid) {
+                    task.creds.sgid = task.creds.egid;
+                }
+                0
+            }
+            nr::SETRESUID => {
+                let (ruid, euid, suid) = (a as u32, b as u32, c as u32);
+                let (ou, oe, os) = (task.creds.uid, task.creds.euid, task.creds.suid);
+                let allowed = |v: u32| v == u32::MAX || v == ou || v == oe || v == os;
+                if oe != 0 && (!allowed(ruid) || !allowed(euid) || !allowed(suid)) {
+                    return Err(EPERM);
+                }
+                if ruid != u32::MAX {
+                    task.creds.uid = ruid;
+                }
+                if euid != u32::MAX {
+                    task.creds.euid = euid;
+                }
+                if suid != u32::MAX {
+                    task.creds.suid = suid;
+                }
+                0
+            }
+            nr::SETRESGID => {
+                let (rgid, egid, sgid) = (a as u32, b as u32, c as u32);
+                let (og, oe, os) = (task.creds.gid, task.creds.egid, task.creds.sgid);
+                let allowed = |v: u32| v == u32::MAX || v == og || v == oe || v == os;
+                if task.creds.euid != 0 && (!allowed(rgid) || !allowed(egid) || !allowed(sgid)) {
+                    return Err(EPERM);
+                }
+                if rgid != u32::MAX {
+                    task.creds.gid = rgid;
+                }
+                if egid != u32::MAX {
+                    task.creds.egid = egid;
+                }
+                if sgid != u32::MAX {
+                    task.creds.sgid = sgid;
+                }
+                0
+            }
+            nr::GETRESUID => {
                 let mem = task.memory.borrow();
-                for ptr in [a, b, c] {
-                    mem.write(ptr, &0u32.to_le_bytes())?;
-                }
+                mem.write(a, &task.creds.uid.to_le_bytes())?;
+                mem.write(b, &task.creds.euid.to_le_bytes())?;
+                mem.write(c, &task.creds.suid.to_le_bytes())?;
+                0
+            }
+            nr::GETRESGID => {
+                let mem = task.memory.borrow();
+                mem.write(a, &task.creds.gid.to_le_bytes())?;
+                mem.write(b, &task.creds.egid.to_le_bytes())?;
+                mem.write(c, &task.creds.sgid.to_le_bytes())?;
                 0
             }
             nr::GETGROUPS => {
@@ -992,7 +1240,10 @@ impl Scheduler {
             nr::CLONE => return self.fork(task, args),
             nr::EXECVE => {
                 let mem = task.memory.borrow();
-                let path = task.path((-100isize) as usize, &mem.string(a, 4096)?)?;
+                let mut path = task.path((-100isize) as usize, &mem.string(a, 4096)?)?;
+                if task.is_proc_exe(&path) {
+                    path = task.exe_path.clone();
+                }
                 let mut budget = 0;
                 let argv = mem.strings(b, &mut budget)?;
                 let env = mem.strings(c, &mut budget)?;
@@ -1017,6 +1268,7 @@ impl Scheduler {
                 let _ = task.files.mappings.reap();
                 task.context = program.context;
                 task.files = program.files;
+                task.exe_path = program.exe_path;
                 task.clear_tid = 0;
                 task.did_exec = true;
                 // Linux execve(2) 在替换映像并合并线程组时统一将进程退出信号重置为 SIGCHLD。
@@ -1035,7 +1287,11 @@ impl Scheduler {
             }
             nr::MMAP => {
                 let file = if d & abi::MAP_ANONYMOUS == 0 {
-                    Some(task.fds.get(e as u32 as usize)?.node()?.clone())
+                    let f = task.fds.get(e as u32 as usize)?;
+                    if f.is_path_only() {
+                        return Err(EBADF);
+                    }
+                    Some(f.node()?.clone())
                 } else {
                     None
                 };
@@ -1059,6 +1315,47 @@ impl Scheduler {
                     task.files.vfs.sync_all().map_err(FsError::to_errno)?;
                 }
                 0
+            }
+            nr::FADVISE64 => {
+                let file = task.fds.get(a)?;
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let node = file.node().map_err(|_| ESPIPE)?;
+                if node.kind() == NodeKind::Fifo {
+                    return Err(ESPIPE);
+                }
+                if (c as i64) < 0 || d > 5 {
+                    return Err(EINVAL);
+                }
+                0
+            }
+            nr::MEMFD_CREATE => {
+                const MFD_CLOEXEC: usize = 1;
+                const MFD_ALLOW_SEALING: usize = 2;
+                if b & !(MFD_CLOEXEC | MFD_ALLOW_SEALING) != 0 {
+                    return Err(EINVAL);
+                }
+                let _name = task
+                    .memory
+                    .borrow()
+                    .string(a, 249)
+                    .map_err(|e| if e == ENAMETOOLONG { EINVAL } else { e })?;
+                static NEXT_MEMFD: core::sync::atomic::AtomicU64 =
+                    core::sync::atomic::AtomicU64::new(1);
+                let id = NEXT_MEMFD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let path = alloc::format!("/dev/shm/.memfd-{id}");
+                let open_flags = 2 | 0x40 | 0x80 | if b & MFD_CLOEXEC != 0 { 0x80000 } else { 0 };
+                let fd = task.fds.open(&task.files, &path, open_flags, 0o600)?;
+                let _ = task.files.vfs.unlink("/", &path);
+                fd
+            }
+            nr::SENDFILE => copy_between_fds(task, b, a, c, 0, d, false)?,
+            nr::COPY_FILE_RANGE => {
+                if args[5] != 0 {
+                    return Err(EINVAL);
+                }
+                copy_between_fds(task, a, c, b, d, e, true)?
             }
             nr::MPROTECT => {
                 task.memory.borrow_mut().protect(a, b, c)?;
@@ -1142,6 +1439,26 @@ impl Scheduler {
             };
         }
         let path = task.path(dirfd, &name)?;
+        if task.is_proc_exe(&path) {
+            return if flags & NOFOLLOW != 0 {
+                Ok(Metadata {
+                    dev: 3,
+                    ino: 0x40000 + task.tgid as u64,
+                    kind: NodeKind::Symlink,
+                    mode: 0o120777,
+                    uid: task.creds.uid,
+                    gid: task.creds.gid,
+                    nlink: 1,
+                    size: task.exe_path.len() as u64,
+                    blocks: 0,
+                    atime: 0,
+                    mtime: 0,
+                    ctime: 0,
+                })
+            } else {
+                task.files.info(&task.exe_path)
+            };
+        }
         if flags & NOFOLLOW != 0 {
             task.files.symlink_info(&path)
         } else {
@@ -1820,4 +2137,141 @@ fn mount_fs(
         }
         _ => Err(ENODEV),
     })
+}
+
+/// 将 Unix 秒数转为 Linux `struct rtc_time`（9 * i32 = 36 字节，UTC）。
+fn encode_rtc_time(unix_secs: i64) -> [u8; 36] {
+    let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400);
+    let sec = (rem % 60) as i32;
+    let min = ((rem / 60) % 60) as i32;
+    let hour = (rem / 3600) as i32;
+    let wday = (days + 4).rem_euclid(7) as i32;
+    // Howard Hinnant civil-from-days 算法
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let mday = (doy - (153 * mp + 2) / 5 + 1) as i32;
+    let mon_1 = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(mon_1 <= 2)) as i32;
+    let mon = (mon_1 - 1) as i32;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    const CUM_DAYS: [i32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let yday = CUM_DAYS[mon as usize] + (mday - 1) + i32::from(leap && mon >= 2);
+    let words = [sec, min, hour, mday, mon, year - 1900, wday, yday, 0];
+    let mut out = [0u8; 36];
+    for (i, w) in words.into_iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn copy_between_fds(
+    task: &Task,
+    in_fd: usize,
+    out_fd: usize,
+    off_in_ptr: usize,
+    off_out_ptr: usize,
+    count: usize,
+    reject_append: bool,
+) -> Result<usize> {
+    let src = task.fds.get(in_fd)?;
+    let dst = task.fds.get(out_fd)?;
+    if !src.can_read() || !dst.can_write() {
+        return Err(EBADF);
+    }
+    let src_node = src.node().map_err(|_| EINVAL)?;
+    if src_node.kind() == NodeKind::Directory {
+        return Err(EISDIR);
+    }
+    let mem = task.memory.borrow();
+    let mut off_in = if off_in_ptr != 0 {
+        let mut raw = [0u8; 8];
+        mem.read(off_in_ptr, &mut raw)?;
+        let v = i64::from_le_bytes(raw);
+        if v < 0 {
+            return Err(EINVAL);
+        }
+        Some(v as u64)
+    } else {
+        None
+    };
+    let mut off_out = if off_out_ptr != 0 {
+        let mut raw = [0u8; 8];
+        mem.read(off_out_ptr, &mut raw)?;
+        let v = i64::from_le_bytes(raw);
+        if v < 0 {
+            return Err(EINVAL);
+        }
+        Some(v as u64)
+    } else {
+        None
+    };
+    if (reject_append || off_out_ptr != 0) && dst.flags() & 0x400 != 0 {
+        return Err(EBADF);
+    }
+    let mut buf = io_buffer(count.min(PIPE_BUF))?;
+    let mut total = 0usize;
+    while total < count {
+        let take = (count - total).min(buf.len());
+        let read_off = off_in.unwrap_or_else(|| src_node.offset());
+        let got = src_node
+            .read_at(read_off, &mut buf[..take])
+            .map_err(FsError::to_errno)?;
+        task.files
+            .mappings
+            .overlay_read(src_node, read_off, &mut buf[..got]);
+        if got == 0 {
+            break;
+        }
+        let write_res = if let Some(off) = off_out.as_mut() {
+            let dst_node = dst.node().map_err(|_| ESPIPE)?;
+            dst_node
+                .write_at(*off, &buf[..got])
+                .map_err(FsError::to_errno)
+                .inspect(|&n| {
+                    if dst_node.kind() == NodeKind::RegularFile {
+                        task.files.mappings.wrote(dst_node, *off, &buf[..n]);
+                    }
+                    *off = off.saturating_add(n as u64);
+                })
+        } else {
+            dst.write(&buf[..got]).inspect(|&n| {
+                if let Ok(dst_node) = dst.node()
+                    && dst_node.kind() == NodeKind::RegularFile
+                {
+                    task.files.mappings.wrote(
+                        dst_node,
+                        dst_node.offset().saturating_sub(n as u64),
+                        &buf[..n],
+                    );
+                }
+            })
+        };
+        let written = match write_res {
+            Ok(n) => n,
+            Err(_) if total > 0 => break,
+            Err(e) => return Err(e),
+        };
+        if let Some(off) = off_in.as_mut() {
+            *off = off.saturating_add(written as u64);
+        } else if written > 0 {
+            let _ = src_node.seek(SeekFrom::Start(read_off.saturating_add(written as u64)));
+        }
+        total += written;
+        if written < got {
+            break;
+        }
+    }
+    if let Some(off) = off_in {
+        mem.write(off_in_ptr, &(off as i64).to_le_bytes())?;
+    }
+    if let Some(off) = off_out {
+        mem.write(off_out_ptr, &(off as i64).to_le_bytes())?;
+    }
+    Ok(total)
 }

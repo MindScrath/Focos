@@ -5,6 +5,7 @@ pub mod nr {
     pub const DUP3: usize = 24;
     pub const FCNTL: usize = 25;
     pub const IOCTL: usize = 29;
+    pub const FLOCK: usize = 32;
     pub const MKDIRAT: usize = 34;
     pub const UNLINKAT: usize = 35;
     pub const SYMLINKAT: usize = 36;
@@ -36,6 +37,7 @@ pub mod nr {
     pub const PWRITE64: usize = 68;
     pub const PREADV: usize = 69;
     pub const PWRITEV: usize = 70;
+    pub const SENDFILE: usize = 71;
     pub const PSELECT6: usize = 72;
     pub const PPOLL: usize = 73;
     pub const READLINKAT: usize = 78;
@@ -100,6 +102,7 @@ pub mod nr {
     pub const PRLIMIT64: usize = 261;
     pub const GETRUSAGE: usize = 165;
     pub const UMASK: usize = 166;
+    pub const PRCTL: usize = 167;
     pub const GETTIMEOFDAY: usize = 169;
     pub const GETPID: usize = 172;
     pub const GETPPID: usize = 173;
@@ -108,6 +111,7 @@ pub mod nr {
     pub const GETGID: usize = 176;
     pub const GETEGID: usize = 177;
     pub const GETTID: usize = 178;
+    pub const SYSINFO: usize = 179;
     pub const SHMGET: usize = 194;
     pub const SHMCTL: usize = 195;
     pub const SHMAT: usize = 196;
@@ -119,6 +123,7 @@ pub mod nr {
     pub const CLONE: usize = 220;
     pub const EXECVE: usize = 221;
     pub const MMAP: usize = 222;
+    pub const FADVISE64: usize = 223;
     pub const MPROTECT: usize = 226;
     pub const MSYNC: usize = 227;
     pub const MLOCK: usize = 228;
@@ -131,6 +136,8 @@ pub mod nr {
     pub const SCHED_GETATTR: usize = 275;
     pub const RENAMEAT2: usize = 276;
     pub const GETRANDOM: usize = 278;
+    pub const MEMFD_CREATE: usize = 279;
+    pub const COPY_FILE_RANGE: usize = 285;
     pub const STATX: usize = 291;
     pub const CLOSE_RANGE: usize = 436;
     pub const FACCESSAT2: usize = 439;

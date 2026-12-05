@@ -38,6 +38,18 @@ impl BootVolume {
     }
 
     pub(super) fn resolve<'a>(&self, path: &'a str) -> Result<Cow<'a, str>> {
+        if matches!(path, "/etc/passwd" | "/etc/group") {
+            let fallback = if path == "/etc/passwd" {
+                "/proc/passwd"
+            } else {
+                "/proc/group"
+            };
+            return match self.vfs.stat("/", path, false) {
+                Ok(_) => Ok(Cow::Borrowed(path)),
+                Err(FsError::NotFound) => Ok(Cow::Borrowed(fallback)),
+                Err(e) => Err(e.to_errno()),
+            };
+        }
         let Some(dir) = self.suite else {
             return Ok(Cow::Borrowed(path));
         };

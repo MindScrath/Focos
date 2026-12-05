@@ -7,6 +7,7 @@ use super::address::{PhysAddr, PhysPageNum};
 
 /// 基于水位线 + 回收栈的 O(1) 物理页帧分配器。
 pub struct StackFrameAllocator {
+    start: usize,
     current: usize,
     end: usize,
     recycled: Vec<usize>,
@@ -15,6 +16,7 @@ pub struct StackFrameAllocator {
 impl StackFrameAllocator {
     pub const fn empty() -> Self {
         Self {
+            start: 0,
             current: 0,
             end: 0,
             recycled: Vec::new(),
@@ -23,6 +25,7 @@ impl StackFrameAllocator {
 
     /// 初始化可分配物理页号区间 `[start, end)`。
     pub fn init(&mut self, start: PhysPageNum, end: PhysPageNum) {
+        self.start = start.0;
         self.current = start.0;
         self.end = end.0;
         self.recycled.clear();
@@ -65,6 +68,11 @@ impl StackFrameAllocator {
     /// 当前剩余可分配页数。
     pub fn available_pages(&self) -> usize {
         self.end.saturating_sub(self.current) + self.recycled.len()
+    }
+
+    /// 初始化时托管的总物理页数。
+    pub fn total_pages(&self) -> usize {
+        self.end.saturating_sub(self.start)
     }
 }
 
@@ -147,6 +155,11 @@ pub fn available_frames() -> usize {
     FRAME_ALLOCATOR.lock().available_pages()
 }
 
+/// 查询全局分配器初始化时托管的总物理页数。
+pub fn total_frames() -> usize {
+    FRAME_ALLOCATOR.lock().total_pages()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,12 +169,14 @@ mod tests {
         let mut alloc = StackFrameAllocator::empty();
         alloc.init(PhysPageNum(0x100), PhysPageNum(0x103));
         assert_eq!(alloc.available_pages(), 3);
+        assert_eq!(alloc.total_pages(), 3);
 
         let a = alloc.alloc().unwrap();
         let b = alloc.alloc().unwrap();
         let c = alloc.alloc().unwrap();
         assert_eq!((a.0, b.0, c.0), (0x100, 0x101, 0x102));
         assert_eq!(alloc.alloc(), None);
+        assert_eq!(alloc.total_pages(), 3);
 
         alloc.dealloc(b);
         assert_eq!(alloc.available_pages(), 1);
