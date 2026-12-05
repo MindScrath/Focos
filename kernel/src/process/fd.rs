@@ -211,6 +211,9 @@ impl OpenFile {
         }
     }
     pub fn seek(&self, offset: i64, whence: usize) -> Result<usize> {
+        if self.is_path_only() {
+            return Err(EBADF);
+        }
         let f = self.node().map_err(|_| ESPIPE)?;
         let pos = match whence {
             0 => SeekFrom::Start(u64::try_from(offset).map_err(|_| EINVAL)?),

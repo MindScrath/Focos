@@ -1527,6 +1527,8 @@ fn check_m2_runtime_extras() {
     assert!(opath >= 0);
     assert_eq!(call(32, opath as usize, 2, 0), -9); // flock on O_PATH -> EBADF
     assert_eq!(call(29, opath as usize, 0, 0), -9); // ioctl on O_PATH -> EBADF
+    assert_eq!(call(62, opath as usize, 0, 0), -9); // lseek on O_PATH -> EBADF
+    assert_eq!(syscall(222, [0, 4096, 1, 2, opath as usize, 0]), -9); // mmap on O_PATH -> EBADF
     let mut rbuf = [0u8; 32];
     assert_eq!(
         syscall(
@@ -1589,18 +1591,62 @@ fn check_m2_runtime_extras() {
     assert_eq!(call(57, opath as usize, 0, 0), 0);
     let mut sinfo = [0u8; 112];
     assert_eq!(call(179, sinfo.as_mut_ptr() as usize, 0, 0), 0);
+    let total_ram = u64::from_le_bytes(sinfo[32..40].try_into().unwrap());
+    let free_ram = u64::from_le_bytes(sinfo[40..48].try_into().unwrap());
+    assert!(total_ram > 0 && total_ram >= free_ram);
     assert_eq!(call(167, 3, 0, 0), 1); // PR_GET_DUMPABLE
+    assert_eq!(call(167, 4, 2, 0), -22); // PR_SET_DUMPABLE(2) -> EINVAL
     assert_eq!(call(167, 15, c"focos-test".as_ptr() as usize, 0), 0); // PR_SET_NAME
     let mut comm = [0u8; 16];
     assert_eq!(call(167, 16, comm.as_mut_ptr() as usize, 0), 0); // PR_GET_NAME
     assert_eq!(&comm[..10], b"focos-test");
     assert_eq!(call(167, 15, usize::MAX, 0), -14); // EFAULT
+    let mut pd_ready = [0i32; 2];
+    assert_eq!(call(59, pd_ready.as_mut_ptr() as usize, 0, 0), 0);
+    let mut pd_hold = [0i32; 2];
+    assert_eq!(call(59, pd_hold.as_mut_ptr() as usize, 0, 0), 0);
+    let pd_parent = fork();
+    if pd_parent == 0 {
+        assert_eq!(call(57, pd_hold[0] as usize, 0, 0), 0);
+        let grand = fork();
+        if grand == 0 {
+            assert_eq!(call(57, pd_ready[0] as usize, 0, 0), 0);
+            assert_eq!(call(167, 1, 9, 0), 0); // PR_SET_PDEATHSIG(SIGKILL)
+            assert_eq!(write(pd_ready[1] as usize, b"R"), 1);
+            loop {
+                call(124, 0, 0, 0); // sched_yield
+            }
+        }
+        assert_eq!(call(57, pd_ready[1] as usize, 0, 0), 0);
+        assert_eq!(call(57, pd_hold[1] as usize, 0, 0), 0);
+        let mut r = [0u8; 1];
+        assert_eq!(read(pd_ready[0] as usize, &mut r), 1);
+        exit(0);
+    }
+    assert_eq!(call(57, pd_ready[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, pd_ready[1] as usize, 0, 0), 0);
+    assert_eq!(call(57, pd_hold[1] as usize, 0, 0), 0);
+    assert_eq!(wait(pd_parent), 0);
+    let mut eof = [0u8; 1];
+    assert_eq!(read(pd_hold[0] as usize, &mut eof), 0); // 孙进程被 PDEATHSIG 终止
+    assert_eq!(call(57, pd_hold[0] as usize, 0, 0), 0);
+    let mut grand_status = 0i32;
+    assert!(
+        syscall(
+            260,
+            [usize::MAX, (&raw mut grand_status) as usize, 0, 0, 0, 0],
+        ) > 0
+    );
+    assert_eq!(grand_status & 0x7f, 9);
     let cred_child = fork();
     if cred_child == 0 {
-        assert_eq!(call(147, 1000, 1000, 1000), 0); // setresuid
+        assert_eq!(call(147, 1000, 1001, 1002), 0); // setresuid(r=1000, e=1001, s=1002)
         assert_eq!(call(174, 0, 0, 0), 1000); // getuid
-        assert_eq!(call(175, 0, 0, 0), 1000); // geteuid
+        assert_eq!(call(175, 0, 0, 0), 1001); // geteuid
         assert_eq!(call(146, 0, 0, 0), -1); // non-root setuid(0) -> EPERM
+        assert_eq!(call(145, 1002, u32::MAX as usize, 0), -1); // ruid 不能设为 old_suid
+        assert_eq!(call(145, u32::MAX as usize, 1002, 0), 0); // euid 允许设为 old_suid
+        assert_eq!(call(175, 0, 0, 0), 1002);
         exit(0);
     }
     assert_eq!(wait(cred_child), 0);
@@ -1630,6 +1676,27 @@ fn check_m2_runtime_extras() {
     let mut cbuf = [0u8; 7];
     assert_eq!(read(mfd_b as usize, &mut cbuf), 7);
     assert_eq!(&cbuf, b"copy-ok");
+    // sendfile off_in == NULL 写入失败（EPIPE）时不得推进输入偏移。
+    assert_eq!(call(62, mfd_a as usize, 0, 0), 0);
+    let mut sp = [0i32; 2];
+    assert_eq!(call(59, sp.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(57, sp[0] as usize, 0, 0), 0);
+    assert_eq!(
+        syscall(71, [sp[1] as usize, mfd_a as usize, 0, 4, 0, 0]),
+        -32
+    );
+    assert_eq!(call(62, mfd_a as usize, 0, 1), 0); // SEEK_CUR 仍为 0
+    assert_eq!(call(57, sp[1] as usize, 0, 0), 0);
+    // copy_file_range 对 O_APPEND 目标（即使 off_out == NULL）应返回 EBADF。
+    assert_eq!(call(25, mfd_b as usize, 4, 0x400), 0); // F_SETFL O_APPEND
+    assert_eq!(
+        syscall(285, [mfd_a as usize, 0, mfd_b as usize, 0, 4, 0]),
+        -9
+    );
+    // sendfile 对 O_APPEND 目标仍按追加写入。
+    assert_eq!(call(62, mfd_b as usize, 0, 0), 0);
+    assert_eq!(syscall(71, [mfd_b as usize, mfd_a as usize, 0, 4, 0, 0]), 4);
+    assert_eq!(call(62, mfd_b as usize, 0, 1), 11);
     assert_eq!(call(57, mfd_a as usize, 0, 0), 0);
     assert_eq!(call(57, mfd_b as usize, 0, 0), 0);
 }

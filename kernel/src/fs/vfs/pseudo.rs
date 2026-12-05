@@ -10,6 +10,7 @@ use crate::block::{BLOCK_SIZE, SharedBlockDevice};
 use crate::fs::error::FsError;
 use crate::fs::vfs::{DirEntry, Filesystem, Metadata, NodeKind};
 
+const DEV_FS_DEV_ID: u64 = 2;
 const DEV_ROOT_INO: u64 = 1;
 const DEV_NULL_INO: u64 = 2;
 const DEV_ZERO_INO: u64 = 3;
@@ -83,9 +84,14 @@ impl DevFs {
         Some((name.as_str(), dev))
     }
 
+    /// 判断元数据是否指向本伪文件系统提供的 RTC 字符设备节点。
+    pub fn is_rtc_node(meta: &Metadata) -> bool {
+        meta.kind == NodeKind::CharDevice && meta.dev == DEV_FS_DEV_ID && meta.ino == DEV_RTC_INO
+    }
+
     fn dev_meta(ino: u64, kind: NodeKind, mode: u16) -> Metadata {
         Metadata {
-            dev: 2,
+            dev: DEV_FS_DEV_ID,
             ino,
             kind,
             mode,

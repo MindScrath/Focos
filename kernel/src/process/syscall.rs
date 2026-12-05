@@ -53,7 +53,7 @@ impl Scheduler {
                 }
                 if b as u32 == RTC_RD_TIME {
                     let meta = file.metadata()?;
-                    if meta.kind == NodeKind::CharDevice && meta.dev == 2 && meta.ino == 5 {
+                    if crate::fs::DevFs::is_rtc_node(&meta) {
                         let secs = super::runtime::realtime_ns().unwrap_or(0) / 1_000_000_000;
                         let rtc = encode_rtc_time(secs as i64);
                         task.memory.borrow().write(c, &rtc)?;
@@ -349,7 +349,7 @@ impl Scheduler {
                 3 => usize::from(task.dumpable), // PR_GET_DUMPABLE
                 4 => {
                     // PR_SET_DUMPABLE
-                    if b > 2 {
+                    if b > 1 {
                         return Err(EINVAL);
                     }
                     task.dumpable = b as u8;
@@ -390,7 +390,8 @@ impl Scheduler {
                 let mut info = [0u8; 112];
                 let uptime = hal::read_time() / self.timer.frequency.max(1);
                 let free_bytes = (crate::mm::available_frames() * crate::mm::PAGE_SIZE) as u64;
-                let total_bytes = free_bytes.max(128 * 1024 * 1024);
+                let total_bytes = (crate::mm::total_frames() * crate::mm::PAGE_SIZE) as u64;
+                let total_bytes = total_bytes.max(free_bytes);
                 let procs = (self.live().count() + 1) as u16;
                 info[0..8].copy_from_slice(&uptime.to_le_bytes());
                 info[32..40].copy_from_slice(&total_bytes.to_le_bytes());
@@ -1041,9 +1042,10 @@ impl Scheduler {
                 let old_uid = task.creds.uid;
                 let old_euid = task.creds.euid;
                 let old_suid = task.creds.suid;
-                let allowed =
-                    |v: u32| v == u32::MAX || v == old_uid || v == old_euid || v == old_suid;
-                if old_euid != 0 && (!allowed(ruid) || !allowed(euid)) {
+                let ruid_ok = ruid == u32::MAX || ruid == old_uid || ruid == old_euid;
+                let euid_ok =
+                    euid == u32::MAX || euid == old_uid || euid == old_euid || euid == old_suid;
+                if old_euid != 0 && (!ruid_ok || !euid_ok) {
                     return Err(EPERM);
                 }
                 if ruid != u32::MAX {
@@ -1062,9 +1064,10 @@ impl Scheduler {
                 let old_gid = task.creds.gid;
                 let old_egid = task.creds.egid;
                 let old_sgid = task.creds.sgid;
-                let allowed =
-                    |v: u32| v == u32::MAX || v == old_gid || v == old_egid || v == old_sgid;
-                if task.creds.euid != 0 && (!allowed(rgid) || !allowed(egid)) {
+                let rgid_ok = rgid == u32::MAX || rgid == old_gid || rgid == old_egid;
+                let egid_ok =
+                    egid == u32::MAX || egid == old_gid || egid == old_egid || egid == old_sgid;
+                if task.creds.euid != 0 && (!rgid_ok || !egid_ok) {
                     return Err(EPERM);
                 }
                 if rgid != u32::MAX {
@@ -1284,7 +1287,11 @@ impl Scheduler {
             }
             nr::MMAP => {
                 let file = if d & abi::MAP_ANONYMOUS == 0 {
-                    Some(task.fds.get(e as u32 as usize)?.node()?.clone())
+                    let f = task.fds.get(e as u32 as usize)?;
+                    if f.is_path_only() {
+                        return Err(EBADF);
+                    }
+                    Some(f.node()?.clone())
                 } else {
                     None
                 };
@@ -1343,12 +1350,12 @@ impl Scheduler {
                 let _ = task.files.vfs.unlink("/", &path);
                 fd
             }
-            nr::SENDFILE => copy_between_fds(task, b, a, c, 0, d)?,
+            nr::SENDFILE => copy_between_fds(task, b, a, c, 0, d, false)?,
             nr::COPY_FILE_RANGE => {
                 if args[5] != 0 {
                     return Err(EINVAL);
                 }
-                copy_between_fds(task, a, c, b, d, e)?
+                copy_between_fds(task, a, c, b, d, e, true)?
             }
             nr::MPROTECT => {
                 task.memory.borrow_mut().protect(a, b, c)?;
@@ -2170,6 +2177,7 @@ fn copy_between_fds(
     off_in_ptr: usize,
     off_out_ptr: usize,
     count: usize,
+    reject_append: bool,
 ) -> Result<usize> {
     let src = task.fds.get(in_fd)?;
     let dst = task.fds.get(out_fd)?;
@@ -2203,29 +2211,20 @@ fn copy_between_fds(
     } else {
         None
     };
-    if off_out_ptr != 0 && dst.flags() & 0x400 != 0 {
+    if (reject_append || off_out_ptr != 0) && dst.flags() & 0x400 != 0 {
         return Err(EBADF);
     }
     let mut buf = io_buffer(count.min(PIPE_BUF))?;
     let mut total = 0usize;
     while total < count {
         let take = (count - total).min(buf.len());
-        let got = if let Some(off) = off_in {
-            let n = src_node
-                .read_at(off, &mut buf[..take])
-                .map_err(FsError::to_errno)?;
-            task.files
-                .mappings
-                .overlay_read(src_node, off, &mut buf[..n]);
-            n
-        } else {
-            let off = src_node.offset();
-            let n = src_node.read(&mut buf[..take]).map_err(FsError::to_errno)?;
-            task.files
-                .mappings
-                .overlay_read(src_node, off, &mut buf[..n]);
-            n
-        };
+        let read_off = off_in.unwrap_or_else(|| src_node.offset());
+        let got = src_node
+            .read_at(read_off, &mut buf[..take])
+            .map_err(FsError::to_errno)?;
+        task.files
+            .mappings
+            .overlay_read(src_node, read_off, &mut buf[..got]);
         if got == 0 {
             break;
         }
@@ -2235,19 +2234,23 @@ fn copy_between_fds(
                 .write_at(*off, &buf[..got])
                 .map_err(FsError::to_errno)
                 .inspect(|&n| {
-                    task.files.mappings.wrote(dst_node, *off, &buf[..n]);
+                    if dst_node.kind() == NodeKind::RegularFile {
+                        task.files.mappings.wrote(dst_node, *off, &buf[..n]);
+                    }
                     *off = off.saturating_add(n as u64);
                 })
-        } else if let Ok(dst_node) = dst.node() {
-            let off = dst_node.offset();
-            dst_node
-                .write(&buf[..got])
-                .map_err(FsError::to_errno)
-                .inspect(|&n| {
-                    task.files.mappings.wrote(dst_node, off, &buf[..n]);
-                })
         } else {
-            dst.write(&buf[..got])
+            dst.write(&buf[..got]).inspect(|&n| {
+                if let Ok(dst_node) = dst.node()
+                    && dst_node.kind() == NodeKind::RegularFile
+                {
+                    task.files.mappings.wrote(
+                        dst_node,
+                        dst_node.offset().saturating_sub(n as u64),
+                        &buf[..n],
+                    );
+                }
+            })
         };
         let written = match write_res {
             Ok(n) => n,
@@ -2256,6 +2259,8 @@ fn copy_between_fds(
         };
         if let Some(off) = off_in.as_mut() {
             *off = off.saturating_add(written as u64);
+        } else if written > 0 {
+            let _ = src_node.seek(SeekFrom::Start(read_off.saturating_add(written as u64)));
         }
         total += written;
         if written < got {

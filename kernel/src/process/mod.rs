@@ -878,6 +878,10 @@ impl Scheduler {
             if child.parent == task.tgid {
                 child.parent = 1;
                 child.exit_signal = SIGCHLD;
+                if child.pdeathsig > 0 {
+                    let _ =
+                        child.queue_group_signal(signal::Info::kernel(child.pdeathsig as usize));
+                }
             }
         }
         let init_auto_reaps = self.live().any(|t| t.tgid == 1 && t.auto_reap_children());
