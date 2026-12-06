@@ -107,9 +107,24 @@ musl 的 `ld-musl` 用 `MAP_PRIVATE` 映射共享库，于是 `open` 成功、`m
 
 PR #80 已经把校验改成同时接受 `MAP_PRIVATE`，并支持 `MAP_DENYWRITE`。**#80 合入后用本节命令复跑**，再判断 vim 是卡在 termios 还是别处。
 
+## #80 合入后的复测（2026-12-06）
+
+同一个工具镜像、同一条命令，`#80` 合入后全部通过：
+
+| 检查 | 结果 |
+|---|---|
+| `vim -Nu NONE -c "wq /root/out.txt" /root/in.txt` | 退出 0，`cat out.txt` 得到 `alpha`，字节一致 |
+| `gcc -o /root/t /root/t.c` | 退出 0 |
+| 运行 `/root/t`（`return 7`） | 退出 7 |
+| `make` 两文件全量 | `cc -c a.c`、`cc -c b.c`、`cc -o app a.o b.o`，退出 0 |
+| 改 `b.c` 后增量 | 只重编 `b.c` 再链接 |
+| `make clean` | `rm -f app a.o b.o`，退出 0；`ls` 只剩源文件和 Makefile，产物确实删除 |
+| clean 后 `make` | 重新完整构建，`./app` 退出 9 |
+
+串口原文在 `work/m1check/tools-probe-4.log` 与 `make-clean5.log`。
+
+一个操作上的坑：Makefile 里的制表符经 QEMU `-append` 传进客体时会被转义破坏（`\t` 变成 `/`，`clean:` 那行变成 `/n/trm`）。最后是把 Makefile 和源文件打成 tar、用第二块 virtio-blk 盘搬进去、客体里 `tar xf` 解开才跑通的。写这类用例时不要靠命令行转义传制表符。
+
 ## 未完成
 
-- vim 真实编辑、保存、重开（等 #80；之后要 `tcgetattr`/`tcsetattr`，也就是 termios，可能还有第二个失败点）。
-- gcc 编译链接与运行（同上，cc1 依赖 libmpfr/libisl/libgmp/libmpc）。
-- make 两文件全量/增量/clean（等编译器可用）。
 - VisionFive2 真板（依赖 #2/#3 与板上存储）。
