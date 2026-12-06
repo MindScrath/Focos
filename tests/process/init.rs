@@ -3649,8 +3649,198 @@ extern "C" fn start(stack: *const usize) -> ! {
     }
     assert_eq!(wait(child) & 0x7f, 13);
     write(1, b"user: fault isolated\n");
+    check_pid1_proc_sysv_mknod_splice();
     write(1, b"user: process checks passed\n");
     exit(0);
+}
+
+fn check_pid1_proc_sysv_mknod_splice() {
+    const AT_FDCWD: usize = (-100isize) as usize;
+    let open_at = |dirfd: usize, path: &[u8], flags: usize, mode: usize| -> isize {
+        syscall(56, [dirfd, path.as_ptr() as usize, flags, mode, 0, 0])
+    };
+    let call6 = |nr: usize, args: [usize; 6]| -> isize { syscall(nr, args) };
+    // 1. PID 1 信号免疫：对 PID 1 发送 SIGKILL 不应杀死 init。
+    assert_eq!(call(129, 1, 9, 0), 0);
+
+    // 2. 新增标准 /proc 只读节点：mounts / maps / fd / pipe-max-size。
+    let mut buf = [0u8; 512];
+    let fd_mounts = open_at(AT_FDCWD, b"/proc/self/mounts\0", 0, 0);
+    assert!(fd_mounts >= 0);
+    let n_mounts = read(fd_mounts as usize, &mut buf);
+    assert!(n_mounts > 0);
+    assert_eq!(call(57, fd_mounts as usize, 0, 0), 0);
+
+    let fd_maps = open_at(AT_FDCWD, b"/proc/self/maps\0", 0, 0);
+    assert!(fd_maps >= 0);
+    let n_maps = read(fd_maps as usize, &mut buf);
+    assert!(n_maps > 0);
+    assert_eq!(call(57, fd_maps as usize, 0, 0), 0);
+
+    let fd_dir = open_at(AT_FDCWD, b"/proc/self/fd\0", 0, 0);
+    assert!(fd_dir >= 0);
+    let n_dents = call(61, fd_dir as usize, buf.as_mut_ptr() as usize, buf.len());
+    assert!(n_dents > 0);
+    assert_eq!(call(57, fd_dir as usize, 0, 0), 0);
+
+    let fd_pmax = open_at(AT_FDCWD, b"/proc/sys/fs/pipe-max-size\0", 0, 0);
+    assert!(fd_pmax >= 0);
+    let n_pmax = read(fd_pmax as usize, &mut buf);
+    assert_eq!(&buf[..n_pmax as usize], b"1048576\n");
+    assert_eq!(call(57, fd_pmax as usize, 0, 0), 0);
+
+    // 3. SysV 消息队列（含跨进程阻塞唤醒与 IPC_STAT/IPC_RMID）。
+    let msqid = call(186, 0, 0o1600, 0); // IPC_PRIVATE | IPC_CREAT | 0600
+    assert!(msqid > 0);
+    let child = fork();
+    if child == 0 {
+        let mut rbuf = [0u8; 24];
+        let got = call6(
+            188,
+            [msqid as usize, rbuf.as_mut_ptr() as usize, 16, 7, 0, 0],
+        );
+        assert_eq!(got, 5);
+        assert_eq!(i64::from_le_bytes(rbuf[0..8].try_into().unwrap()), 7);
+        assert_eq!(&rbuf[8..13], b"hello");
+        exit(0);
+    }
+    let mut sbuf = [0u8; 24];
+    sbuf[0..8].copy_from_slice(&7i64.to_le_bytes());
+    sbuf[8..13].copy_from_slice(b"hello");
+    assert_eq!(
+        call6(189, [msqid as usize, sbuf.as_ptr() as usize, 5, 0, 0, 0]),
+        0
+    );
+    assert_eq!(wait(child), 0);
+    let mut msq_ds = [0u8; 120];
+    assert_eq!(
+        call(187, msqid as usize, 2, msq_ds.as_mut_ptr() as usize),
+        0
+    );
+    assert_eq!(call(187, msqid as usize, 0, 0), 0);
+
+    // 4. SysV 信号量（含阻塞唤醒、SEM_UNDO 退出恢复与 SHM_INFO）。
+    let semid = call(190, 0, 1, 0o1600);
+    assert!(semid > 0);
+    assert_eq!(call6(191, [semid as usize, 0, 16, 0, 0, 0]), 0); // SETVAL=0
+    let child = fork();
+    if child == 0 {
+        let sop: [u8; 6] = [0, 0, 0xff, 0xff, 0, 0x10]; // num=0, op=-1, flg=SEM_UNDO
+        assert_eq!(call(193, semid as usize, sop.as_ptr() as usize, 1), 0);
+        exit(0);
+    }
+    let sop_up: [u8; 6] = [0, 0, 1, 0, 0, 0]; // num=0, op=+1
+    assert_eq!(call(193, semid as usize, sop_up.as_ptr() as usize, 1), 0);
+    assert_eq!(wait(child), 0);
+    // 子进程带 SEM_UNDO 减 1 后退出，内核应自动加回 1。
+    assert_eq!(call6(191, [semid as usize, 0, 12, 0, 0, 0]), 1); // GETVAL==1
+    assert_eq!(call6(191, [semid as usize, 0, 0, 0, 0, 0]), 0); // IPC_RMID
+    let mut shm_info = [0u8; 48];
+    assert!(call(195, 0, 14, shm_info.as_mut_ptr() as usize) >= 0);
+
+    // 5. mknodat（/tmp 下普通文件与 FIFO 节点 + 非法模式 EINVAL）。
+    assert_eq!(
+        call6(
+            33,
+            [
+                AT_FDCWD,
+                b"/tmp/mk_reg\0".as_ptr() as usize,
+                0o100644,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            33,
+            [
+                AT_FDCWD,
+                b"/tmp/mk_fifo\0".as_ptr() as usize,
+                0o010644,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            33,
+            [
+                AT_FDCWD,
+                b"/tmp/mk_bad\0".as_ptr() as usize,
+                0o040755,
+                0,
+                0,
+                0
+            ]
+        ),
+        -22
+    );
+    assert_eq!(call(35, AT_FDCWD, b"/tmp/mk_reg\0".as_ptr() as usize, 0), 0);
+    assert_eq!(
+        call(35, AT_FDCWD, b"/tmp/mk_fifo\0".as_ptr() as usize, 0),
+        0
+    );
+
+    // 6. splice / tee / vmsplice。
+    let mut p1 = [0i32; 2];
+    let mut p2 = [0i32; 2];
+    assert_eq!(call(59, p1.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(59, p2.as_mut_ptr() as usize, 0, 0), 0);
+    let payload = b"splice-tee-ok";
+    let iov = [payload.as_ptr() as usize, payload.len()];
+    assert_eq!(
+        call6(75, [p1[1] as usize, iov.as_ptr() as usize, 1, 0, 0, 0]),
+        payload.len() as isize
+    );
+    // tee 不消耗 p1 数据
+    assert_eq!(
+        call6(77, [p1[0] as usize, p2[1] as usize, payload.len(), 0, 0, 0]),
+        payload.len() as isize
+    );
+    let mut out1 = [0u8; 32];
+    let mut out2 = [0u8; 32];
+    assert_eq!(
+        read(p2[0] as usize, &mut out2[..payload.len()]),
+        payload.len() as isize
+    );
+    assert_eq!(&out2[..payload.len()], payload);
+    // splice p1 -> /tmp/sp_out
+    let sp_fd = open_at(AT_FDCWD, b"/tmp/sp_out\0", 0o100 | 0o1000 | 2, 0o600);
+    assert!(sp_fd >= 0);
+    let mut off_out = 0i64;
+    assert_eq!(
+        call6(
+            76,
+            [
+                p1[0] as usize,
+                0,
+                sp_fd as usize,
+                (&mut off_out as *mut i64) as usize,
+                payload.len(),
+                0,
+            ]
+        ),
+        payload.len() as isize
+    );
+    assert_eq!(off_out as usize, payload.len());
+    assert_eq!(
+        read(sp_fd as usize, &mut out1[..payload.len()]),
+        payload.len() as isize
+    );
+    assert_eq!(&out1[..payload.len()], payload);
+    assert_eq!(call(57, sp_fd as usize, 0, 0), 0);
+    assert_eq!(call(35, AT_FDCWD, b"/tmp/sp_out\0".as_ptr() as usize, 0), 0);
+    assert_eq!(call(57, p1[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, p1[1] as usize, 0, 0), 0);
+    assert_eq!(call(57, p2[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, p2[1] as usize, 0, 0), 0);
+    write(1, b"user: pid1/proc/sysv/mknod/splice ok\n");
 }
 
 fn ticks() -> usize {

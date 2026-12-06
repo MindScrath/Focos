@@ -480,12 +480,18 @@ const PROC_CMDLINE_INO: u64 = 14;
 const PROC_SELF_MOUNTS_INO: u64 = 15;
 const PROC_NGROUPS_MAX_INO: u64 = 16;
 const PROC_TAINTED_INO: u64 = 17;
+const PROC_SYS_FS_INO: u64 = 18;
+const PROC_PIPE_MAX_SIZE_INO: u64 = 19;
+const PROC_SHMMAX_INO: u64 = 20;
+const PROC_SHMALL_INO: u64 = 21;
+const PROC_SHMMNI_INO: u64 = 22;
 const PROC_PID_DIR_BASE: u64 = 0x10000;
 const PROC_PID_STAT_BASE: u64 = 0x20000;
 const PROC_PID_STATUS_BASE: u64 = 0x30000;
 const PROC_PID_MOUNTS_BASE: u64 = 0x40000;
 const PROC_PID_LIMIT: u64 = 32768;
 const PROC_NGROUPS_LIMIT: usize = 65536;
+const PROC_PIPE_MAX_SZ: usize = 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ProcTaskStatus {
@@ -571,7 +577,7 @@ impl ProcFs {
     fn is_dir_ino(ino: u64) -> bool {
         matches!(
             ino,
-            PROC_ROOT_INO | PROC_SYS_INO | PROC_SYS_KERNEL_INO | PROC_SELF_INO
+            PROC_ROOT_INO | PROC_SYS_INO | PROC_SYS_KERNEL_INO | PROC_SYS_FS_INO | PROC_SELF_INO
         ) || (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&ino)
     }
 
@@ -579,10 +585,13 @@ impl ProcFs {
         match ino {
             PROC_MOUNTS_INO | PROC_SELF_MOUNTS_INO => Ok(self.provider.mounts_text()),
             PROC_CMDLINE_INO => Ok(self.provider.cmdline()),
+            PROC_PIPE_MAX_SIZE_INO => Ok(format!("{PROC_PIPE_MAX_SZ}\n")),
             ino if (PROC_PID_MOUNTS_BASE + 1..=PROC_PID_MOUNTS_BASE + PROC_PID_LIMIT)
                 .contains(&ino) =>
             {
-                self.provider.pid_mounts_text(ino - PROC_PID_MOUNTS_BASE).ok_or(FsError::NotFound)
+                self.provider
+                    .pid_mounts_text(ino - PROC_PID_MOUNTS_BASE)
+                    .ok_or(FsError::NotFound)
             }
             PROC_MEMINFO_INO => {
                 let (free_kib, total_kib) = self.provider.memory_kib();
@@ -597,6 +606,9 @@ impl ProcFs {
             PROC_PID_MAX_INO => Ok(format!("{PROC_PID_LIMIT}\n")),
             PROC_NGROUPS_MAX_INO => Ok(format!("{PROC_NGROUPS_LIMIT}\n")),
             PROC_TAINTED_INO => Ok("0\n".to_string()),
+            PROC_SHMMAX_INO => Ok("67108864\n".to_string()),
+            PROC_SHMALL_INO => Ok("16384\n".to_string()),
+            PROC_SHMMNI_INO => Ok("4096\n".to_string()),
             PROC_SELF_STAT_INO => Ok(self.provider.self_status().map_or_else(
                 || "1 (focos) R 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n".into(),
                 |status| status.render_stat(),
@@ -630,6 +642,15 @@ impl ProcFs {
                 Ok(format!(
                     "Name:\tfocos\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nVmLck:\t0 kB\nThreads:\t1\n"
                 ))
+            }
+            ino if (PROC_PID_MOUNTS_BASE + 1..=PROC_PID_MOUNTS_BASE + PROC_PID_LIMIT)
+                .contains(&ino) =>
+            {
+                let pid = ino - PROC_PID_MOUNTS_BASE;
+                if !self.provider.pid_exists(pid) {
+                    return Err(FsError::NotFound);
+                }
+                Ok(self.provider.mounts_text())
             }
             _ => Err(FsError::NotFound),
         }
@@ -700,7 +721,7 @@ impl Filesystem for ProcFs {
         let ino = match (parent, name) {
             (p, ".") => p,
             (PROC_ROOT_INO | PROC_SYS_INO | PROC_SELF_INO, "..") => PROC_ROOT_INO,
-            (PROC_SYS_KERNEL_INO, "..") => PROC_SYS_INO,
+            (PROC_SYS_KERNEL_INO | PROC_SYS_FS_INO, "..") => PROC_SYS_INO,
             (p, "..")
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
             {
@@ -723,9 +744,14 @@ impl Filesystem for ProcFs {
                 PROC_PID_DIR_BASE + pid
             }
             (PROC_SYS_INO, "kernel") => PROC_SYS_KERNEL_INO,
+            (PROC_SYS_INO, "fs") => PROC_SYS_FS_INO,
             (PROC_SYS_KERNEL_INO, "pid_max") => PROC_PID_MAX_INO,
             (PROC_SYS_KERNEL_INO, "ngroups_max") => PROC_NGROUPS_MAX_INO,
             (PROC_SYS_KERNEL_INO, "tainted") => PROC_TAINTED_INO,
+            (PROC_SYS_KERNEL_INO, "shmmax") => PROC_SHMMAX_INO,
+            (PROC_SYS_KERNEL_INO, "shmall") => PROC_SHMALL_INO,
+            (PROC_SYS_KERNEL_INO, "shmmni") => PROC_SHMMNI_INO,
+            (PROC_SYS_FS_INO, "pipe-max-size") => PROC_PIPE_MAX_SIZE_INO,
             (PROC_SELF_INO, "stat") => PROC_SELF_STAT_INO,
             (PROC_SELF_INO, "mounts") => PROC_SELF_MOUNTS_INO,
             (p, "mounts")
@@ -776,6 +802,7 @@ impl Filesystem for ProcFs {
                 entry(PROC_SYS_INO, NodeKind::Directory, "."),
                 entry(PROC_ROOT_INO, NodeKind::Directory, ".."),
                 entry(PROC_SYS_KERNEL_INO, NodeKind::Directory, "kernel"),
+                entry(PROC_SYS_FS_INO, NodeKind::Directory, "fs"),
             ]),
             PROC_SYS_KERNEL_INO => Ok(vec![
                 entry(PROC_SYS_KERNEL_INO, NodeKind::Directory, "."),
@@ -783,6 +810,18 @@ impl Filesystem for ProcFs {
                 entry(PROC_PID_MAX_INO, NodeKind::RegularFile, "pid_max"),
                 entry(PROC_NGROUPS_MAX_INO, NodeKind::RegularFile, "ngroups_max"),
                 entry(PROC_TAINTED_INO, NodeKind::RegularFile, "tainted"),
+                entry(PROC_SHMMAX_INO, NodeKind::RegularFile, "shmmax"),
+                entry(PROC_SHMALL_INO, NodeKind::RegularFile, "shmall"),
+                entry(PROC_SHMMNI_INO, NodeKind::RegularFile, "shmmni"),
+            ]),
+            PROC_SYS_FS_INO => Ok(vec![
+                entry(PROC_SYS_FS_INO, NodeKind::Directory, "."),
+                entry(PROC_SYS_INO, NodeKind::Directory, ".."),
+                entry(
+                    PROC_PIPE_MAX_SIZE_INO,
+                    NodeKind::RegularFile,
+                    "pipe-max-size",
+                ),
             ]),
             PROC_SELF_INO => Ok(vec![
                 entry(PROC_SELF_INO, NodeKind::Directory, "."),
@@ -790,6 +829,7 @@ impl Filesystem for ProcFs {
                 entry(PROC_SELF_STAT_INO, NodeKind::RegularFile, "stat"),
                 entry(PROC_SELF_MOUNTS_INO, NodeKind::RegularFile, "mounts"),
                 entry(PROC_SELF_STATUS_INO, NodeKind::RegularFile, "status"),
+                entry(PROC_SELF_MOUNTS_INO, NodeKind::RegularFile, "mounts"),
             ]),
             p if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) => {
                 let pid = p - PROC_PID_DIR_BASE;

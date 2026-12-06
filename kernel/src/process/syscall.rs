@@ -115,6 +115,36 @@ impl Scheduler {
                 }
                 0
             }
+            nr::MKNODAT => {
+                let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                let ftype = c & 0o170000;
+                let kind = match ftype {
+                    0 | 0o100000 => NodeKind::RegularFile,
+                    0o010000 => NodeKind::Fifo,
+                    0o140000 => NodeKind::Socket,
+                    0o020000 => {
+                        if task.creds.euid != 0 {
+                            return Err(EPERM);
+                        }
+                        NodeKind::CharDevice
+                    }
+                    0o060000 => {
+                        if task.creds.euid != 0 {
+                            return Err(EPERM);
+                        }
+                        NodeKind::BlockDevice
+                    }
+                    _ => return Err(EINVAL),
+                };
+                let perm = (c & !task.fs_context.borrow().umask & 0o7777) as u16;
+                task.vfs()
+                    .mknod_as(path.base(), &path.name, kind, perm, &task.fs_creds())
+                    .map_err(|e| match e {
+                        FsError::Unsupported => EPERM,
+                        other => other.to_errno(),
+                    })?;
+                0
+            }
             nr::MKDIRAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 volume
@@ -741,6 +771,45 @@ impl Scheduler {
             }
             nr::OPENAT => {
                 let mut path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                let proc_text = path.proc_path.as_deref().unwrap_or(&path.name);
+                if task.is_proc_self_suffix(proc_text, "/maps") {
+                    let bytes = task.memory.borrow().format_maps().into_bytes();
+                    let ino = 0x50000 + task.tgid as u64;
+                    return Ok(Action::Return(task.fds.open_virtual_read(
+                        proc_text.into(),
+                        bytes,
+                        ino,
+                        c,
+                    )?));
+                }
+                if task.is_proc_self_suffix(proc_text, "/fd") {
+                    let base_ino = 0x60000 + (task.tgid as u64) * 2048;
+                    let mut entries = alloc::vec![
+                        crate::fs::DirEntry {
+                            ino: base_ino,
+                            kind: NodeKind::Directory,
+                            name: ".".into(),
+                        },
+                        crate::fs::DirEntry {
+                            ino: 0x10000 + task.tgid as u64,
+                            kind: NodeKind::Directory,
+                            name: "..".into(),
+                        },
+                    ];
+                    for fd_num in task.fds.open_fd_numbers() {
+                        entries.push(crate::fs::DirEntry {
+                            ino: base_ino + 1 + fd_num as u64,
+                            kind: NodeKind::Symlink,
+                            name: alloc::format!("{fd_num}"),
+                        });
+                    }
+                    return Ok(Action::Return(task.fds.open_virtual_dir(
+                        proc_text.into(),
+                        entries,
+                        base_ino,
+                        c,
+                    )?));
+                }
                 let volume = if let Some(tgid) = path.proc_exe_tgid() {
                     let target = self.check_proc_ptrace_read(task, tgid)?;
                     path = TaskPath::absolute(target.exe_path.clone());
@@ -1500,6 +1569,141 @@ impl Scheduler {
                 task.creds.groups = Arc::from(groups);
                 0
             }
+            nr::MSGGET => self
+                .sysv
+                .msgget(a as i32, b, task.creds.euid, task.creds.egid)?,
+            nr::MSGSND => {
+                const IPC_NOWAIT: usize = 0o4000;
+                let (mtype, data) =
+                    self.sysv
+                        .msgsnd_prepare(&task.memory.borrow(), a as i32, b, c)?;
+                if !self.sysv.try_msgsnd(
+                    a as i32,
+                    mtype,
+                    &data,
+                    task.creds.euid,
+                    task.creds.egid,
+                    task.tgid,
+                    false,
+                )? {
+                    if d & IPC_NOWAIT != 0 {
+                        return Err(EAGAIN);
+                    }
+                    return Ok(Action::Block(Wait::MsgSend(
+                        super::sysv_ipc::PendingMsgSend {
+                            msqid: a as i32,
+                            mtype,
+                            data,
+                        },
+                    )));
+                }
+                0
+            }
+            nr::MSGRCV => {
+                const IPC_NOWAIT: usize = 0o4000;
+                if let Some(n) = self.sysv.try_msgrcv(
+                    &task.memory.borrow(),
+                    a as i32,
+                    b,
+                    c,
+                    d as isize as i64,
+                    e,
+                    task.creds.euid,
+                    task.creds.egid,
+                    task.tgid,
+                    false,
+                )? {
+                    n
+                } else {
+                    if e & IPC_NOWAIT != 0 {
+                        return Err(ENOMSG);
+                    }
+                    return Ok(Action::Block(Wait::MsgRecv(
+                        super::sysv_ipc::PendingMsgRecv {
+                            msqid: a as i32,
+                            msgp: b,
+                            msgsz: c,
+                            msgtyp: d as isize as i64,
+                            msgflg: e,
+                        },
+                    )));
+                }
+            }
+            nr::MSGCTL => self.sysv.msgctl(
+                &task.memory.borrow(),
+                a as i32,
+                b,
+                c,
+                task.creds.euid,
+                task.creds.egid,
+            )?,
+            nr::SEMGET => {
+                self.sysv
+                    .semget(a as i32, b as i32, c, task.creds.euid, task.creds.egid)?
+            }
+            nr::SEMOP | nr::SEMTIMEDOP => {
+                let ops = self.sysv.read_semops(&task.memory.borrow(), b, c)?;
+                let deadline = if number == nr::SEMTIMEDOP && d != 0 {
+                    let ticks =
+                        super::signal::timespec(&task.memory.borrow(), d, self.timer.frequency)?;
+                    Some(hal::read_time().saturating_add(ticks))
+                } else {
+                    None
+                };
+                if !self.sysv.try_semop(
+                    a as i32,
+                    &ops,
+                    task.creds.euid,
+                    task.creds.egid,
+                    task.tgid,
+                    false,
+                )? {
+                    if deadline.is_some_and(|dl| hal::read_time() >= dl) {
+                        return Err(EAGAIN);
+                    }
+                    return Ok(Action::Block(Wait::SemOp(super::sysv_ipc::PendingSemOp {
+                        semid: a as i32,
+                        ops,
+                        deadline,
+                    })));
+                }
+                0
+            }
+            nr::SEMCTL => {
+                let semid = a as i32;
+                let semnum = b as i32;
+                let (mut ncnt, mut zcnt) = (0usize, 0usize);
+                for (_, wait) in &self.blocked {
+                    if let Wait::SemOp(p) = wait
+                        && p.semid == semid
+                    {
+                        if p.ops
+                            .iter()
+                            .any(|op| i32::from(op.num) == semnum && op.op < 0)
+                        {
+                            ncnt += 1;
+                        }
+                        if p.ops
+                            .iter()
+                            .any(|op| i32::from(op.num) == semnum && op.op == 0)
+                        {
+                            zcnt += 1;
+                        }
+                    }
+                }
+                self.sysv.semctl(
+                    &task.memory.borrow(),
+                    semid,
+                    semnum,
+                    c,
+                    d,
+                    task.creds.euid,
+                    task.creds.egid,
+                    task.tgid,
+                    ncnt,
+                    zcnt,
+                )?
+            }
             nr::SHMGET => task.files.shm.shmget(a as i32, b, c, task.tgid)?,
             nr::SHMAT => {
                 task.files
@@ -1751,6 +1955,9 @@ impl Scheduler {
                 fd
             }
             nr::SENDFILE => copy_between_fds(task, b, a, c, 0, d, FileCopy::Sendfile)?,
+            nr::SPLICE => return handle_splice(task, a, b, c, d, e, args[5]),
+            nr::TEE => return handle_tee(task, a, b, c, d),
+            nr::VMSPLICE => return handle_vmsplice(task, a, b, c, d),
             nr::COPY_FILE_RANGE => {
                 if args[5] != 0 {
                     return Err(EINVAL);
@@ -1892,6 +2099,40 @@ impl Scheduler {
                     .volume()
                     .info_at_as(PathBase::Root, &target.exe_path, true, &task.fs_creds())
             };
+        }
+        let proc_text = path.proc_path.as_deref().unwrap_or(&path.name);
+        if task.is_proc_self_suffix(proc_text, "/maps") {
+            let size = task.memory.borrow().format_maps().len() as u64;
+            return Ok(Metadata {
+                dev: 3,
+                ino: 0x50000 + task.tgid as u64,
+                kind: NodeKind::RegularFile,
+                mode: 0o100444,
+                uid: task.creds.uid,
+                gid: task.creds.gid,
+                nlink: 1,
+                size,
+                blocks: 0,
+                atime: 0,
+                mtime: 0,
+                ctime: 0,
+            });
+        }
+        if task.is_proc_self_suffix(proc_text, "/fd") {
+            return Ok(Metadata {
+                dev: 3,
+                ino: 0x60000 + (task.tgid as u64) * 2048,
+                kind: NodeKind::Directory,
+                mode: 0o040555,
+                uid: task.creds.uid,
+                gid: task.creds.gid,
+                nlink: 2,
+                size: 0,
+                blocks: 0,
+                atime: 0,
+                mtime: 0,
+                ctime: 0,
+            });
         }
         volume.info_at_as(
             path.base(),
@@ -2615,11 +2856,26 @@ fn getdents(task: &Task, fd: usize, address: usize, count: usize) -> Result<usiz
     if fd.is_path_only() {
         return Err(EBADF);
     }
-    let open = fd.node().map_err(|_| ENOTDIR)?;
-    let entries = open
-        .read_dir_in(&task.mount_ns)
-        .map_err(FsError::to_errno)?;
-    let start = usize::try_from(open.offset()).map_err(|_| EINVAL)?;
+    let (v_entries, node_entries, open_opt, v_pos_opt) =
+        if let Some((entries, pos)) = fd.virtual_dir_entries() {
+            (Some(entries), None, None, Some(pos))
+        } else {
+            let open = fd.node().map_err(|_| ENOTDIR)?;
+            let entries = open
+                .read_dir_in(&task.mount_ns)
+                .map_err(FsError::to_errno)?;
+            (None, Some(entries), Some(open), None)
+        };
+    let entries: &[crate::fs::DirEntry] = match (&v_entries, &node_entries) {
+        (Some(s), _) => s,
+        (_, Some(v)) => v.as_slice(),
+        _ => return Err(ENOTDIR),
+    };
+    let start = if let Some(pos) = v_pos_opt {
+        pos.get()
+    } else {
+        usize::try_from(open_opt.unwrap().offset()).map_err(|_| EINVAL)?
+    };
     let mut written = 0;
     let mem = task.memory.borrow();
     for (index, entry) in entries.iter().enumerate().skip(start) {
@@ -2653,8 +2909,14 @@ fn getdents(task: &Task, fd: usize, address: usize, count: usize) -> Result<usiz
         {
             return if written == 0 { Err(e) } else { Ok(written) };
         }
-        open.seek(SeekFrom::Start((index + 1) as u64))
-            .map_err(FsError::to_errno)?;
+        if let Some(pos) = v_pos_opt {
+            pos.set(index + 1);
+        } else {
+            open_opt
+                .unwrap()
+                .seek(SeekFrom::Start((index + 1) as u64))
+                .map_err(FsError::to_errno)?;
+        }
         written += len;
     }
     Ok(written)
@@ -2938,7 +3200,7 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
         return Err(ENOTTY);
     };
     if let Some(ctl) = node.loop_control() {
-        let vfs = &task.files.vfs;
+        let vfs = task.vfs();
         return match req {
             LOOP_CTL_ADD => {
                 let nr = u32::try_from(arg as i32).map_err(|_| EINVAL)?;
@@ -2987,7 +3249,7 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 if !loop_dev.is_bound() {
                     return Err(ENXIO);
                 }
-                if task.files.vfs.is_backing_dev_mounted(loop_dev.dev_key()) {
+                if task.vfs().is_backing_dev_mounted(loop_dev.dev_key()) {
                     return Err(EBUSY);
                 }
                 loop_dev.clear_fd().map_err(map_loop_err)?;
@@ -3447,5 +3709,234 @@ impl Scheduler {
             .locks
             .set_lock(key, task.tgid, l_type, start as u64, end as u64)?;
         Ok(Action::Return(0))
+    }
+}
+
+fn handle_splice(
+    task: &mut Task,
+    fd_in: usize,
+    off_in_ptr: usize,
+    fd_out: usize,
+    off_out_ptr: usize,
+    len: usize,
+    flags: usize,
+) -> Result<Action> {
+    const SPLICE_F_NONBLOCK: usize = 2;
+    const O_APPEND: usize = 0x400;
+    let src = task.fds.get(fd_in)?;
+    let dst = task.fds.get(fd_out)?;
+    if !src.can_read() || !dst.can_write() {
+        return Err(EBADF);
+    }
+    if dst.flags() & O_APPEND != 0 {
+        return Err(EINVAL);
+    }
+    if !src.is_pipe() && !dst.is_pipe() {
+        return Err(EINVAL);
+    }
+    if src.same_pipe(&dst) {
+        return Err(EINVAL);
+    }
+    if (src.is_pipe() && off_in_ptr != 0) || (dst.is_pipe() && off_out_ptr != 0) {
+        return Err(ESPIPE);
+    }
+    if len == 0 {
+        return Ok(Action::Return(0));
+    }
+    let nonblock = (flags & SPLICE_F_NONBLOCK != 0)
+        || (src.flags() & super::fd::NONBLOCK != 0)
+        || (dst.flags() & super::fd::NONBLOCK != 0);
+
+    let mut off_in = if off_in_ptr != 0 {
+        let mut raw = [0u8; 8];
+        task.memory.borrow().read(off_in_ptr, &mut raw)?;
+        let v = i64::from_le_bytes(raw);
+        if v < 0 {
+            return Err(EINVAL);
+        }
+        Some(v as u64)
+    } else {
+        None
+    };
+    let mut off_out = if off_out_ptr != 0 {
+        let mut raw = [0u8; 8];
+        task.memory.borrow().read(off_out_ptr, &mut raw)?;
+        let v = i64::from_le_bytes(raw);
+        if v < 0 {
+            return Err(EINVAL);
+        }
+        Some(v as u64)
+    } else {
+        None
+    };
+
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while total < len {
+        let want = (len - total).min(buf.len());
+        let read_res = if let Some(off) = off_in {
+            src.node()
+                .map_err(|_| EINVAL)?
+                .read_at(off, &mut buf[..want])
+                .map_err(FsError::to_errno)
+        } else {
+            src.read(&mut buf[..want])
+        };
+        let got = match read_res {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(EAGAIN) if total > 0 => break,
+            Err(EAGAIN) if !nonblock && src.is_pipe() => {
+                return Ok(Action::Block(Wait::Read(fd_in)));
+            }
+            Err(e) => return Err(e),
+        };
+        let write_res = if let Some(off) = off_out {
+            let dst_node = dst.node().map_err(|_| EINVAL)?;
+            dst_node
+                .write_at(off, &buf[..got])
+                .map_err(FsError::to_errno)
+                .inspect(|&n| {
+                    if dst_node.kind() == NodeKind::RegularFile {
+                        task.files.mappings.wrote(dst_node, off, &buf[..n]);
+                    }
+                })
+        } else {
+            dst.write(&buf[..got]).inspect(|&n| {
+                if let Ok(dst_node) = dst.node()
+                    && dst_node.kind() == NodeKind::RegularFile
+                {
+                    task.files.mappings.wrote(
+                        dst_node,
+                        dst_node.offset().saturating_sub(n as u64),
+                        &buf[..n],
+                    );
+                }
+            })
+        };
+        let written = match write_res {
+            Ok(n) => n,
+            Err(EPIPE) if total == 0 => {
+                task.queue_thread_signal(super::signal::Info::kernel(13))?;
+                return Err(EPIPE);
+            }
+            Err(_) if total > 0 => break,
+            Err(e) => return Err(e),
+        };
+        if let Some(off) = off_in.as_mut() {
+            *off = off.saturating_add(written as u64);
+        }
+        if let Some(off) = off_out.as_mut() {
+            *off = off.saturating_add(written as u64);
+        }
+        total += written;
+        if written < got || src.is_pipe() || dst.is_pipe() {
+            break;
+        }
+    }
+    if let Some(off) = off_in {
+        task.memory
+            .borrow()
+            .write(off_in_ptr, &(off as i64).to_le_bytes())?;
+    }
+    if let Some(off) = off_out {
+        task.memory
+            .borrow()
+            .write(off_out_ptr, &(off as i64).to_le_bytes())?;
+    }
+    Ok(Action::Return(total))
+}
+
+fn handle_tee(
+    task: &mut Task,
+    fd_in: usize,
+    fd_out: usize,
+    len: usize,
+    flags: usize,
+) -> Result<Action> {
+    const SPLICE_F_NONBLOCK: usize = 2;
+    let src = task.fds.get(fd_in)?;
+    let dst = task.fds.get(fd_out)?;
+    let nonblock = (flags & SPLICE_F_NONBLOCK != 0)
+        || (src.flags() & super::fd::NONBLOCK != 0)
+        || (dst.flags() & super::fd::NONBLOCK != 0);
+    match src.tee_to(&dst, len) {
+        Ok(n) => Ok(Action::Return(n)),
+        Err(EPIPE) => {
+            task.queue_thread_signal(super::signal::Info::kernel(13))?;
+            Err(EPIPE)
+        }
+        Err(EAGAIN) if !nonblock && !src.read_ready() => Ok(Action::Block(Wait::Read(fd_in))),
+        Err(e) => Err(e),
+    }
+}
+
+fn handle_vmsplice(
+    task: &mut Task,
+    fd: usize,
+    iov_ptr: usize,
+    nr_segs: usize,
+    flags: usize,
+) -> Result<Action> {
+    const SPLICE_F_NONBLOCK: usize = 2;
+    let file = task.fds.get(fd)?;
+    if !file.is_pipe() {
+        return Err(EBADF);
+    }
+    let vectors = read_iovecs(&task.memory.borrow(), iov_ptr, nr_segs)?;
+    if vectors.is_empty() {
+        return Ok(Action::Return(0));
+    }
+    let nonblock = (flags & SPLICE_F_NONBLOCK != 0) || (file.flags() & super::fd::NONBLOCK != 0);
+    let mut total = 0usize;
+    let mut buf = [0u8; 4096];
+    if file.is_write_pipe() {
+        for (addr, mut rem) in vectors {
+            let mut cur = addr;
+            while rem > 0 {
+                let n = rem.min(buf.len());
+                task.memory.borrow().read(cur, &mut buf[..n])?;
+                match file.write(&buf[..n]) {
+                    Ok(w) => {
+                        total += w;
+                        cur += w;
+                        rem -= w;
+                        if w < n {
+                            return Ok(Action::Return(total));
+                        }
+                    }
+                    Err(EPIPE) if total == 0 => {
+                        task.queue_thread_signal(super::signal::Info::kernel(13))?;
+                        return Err(EPIPE);
+                    }
+                    Err(_) if total > 0 => return Ok(Action::Return(total)),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(Action::Return(total))
+    } else {
+        for (addr, mut rem) in vectors {
+            let mut cur = addr;
+            while rem > 0 {
+                let n = rem.min(buf.len());
+                match file.read(&mut buf[..n]) {
+                    Ok(0) => return Ok(Action::Return(total)),
+                    Ok(r) => {
+                        task.memory.borrow().write(cur, &buf[..r])?;
+                        total += r;
+                        cur += r;
+                        rem -= r;
+                        if r < n {
+                            return Ok(Action::Return(total));
+                        }
+                    }
+                    Err(EAGAIN) if total > 0 => return Ok(Action::Return(total)),
+                    Err(EAGAIN) if !nonblock => return Ok(Action::Block(Wait::Read(fd))),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(Action::Return(total))
     }
 }

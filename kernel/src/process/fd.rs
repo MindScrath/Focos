@@ -375,6 +375,16 @@ enum Kind {
     EventFd(Rc<RefCell<EventFd>>),
     TimerFd(Rc<RefCell<TimerFd>>),
     Epoll(Rc<RefCell<Epoll>>),
+    VirtualRead {
+        bytes: Vec<u8>,
+        pos: Cell<usize>,
+        meta: Metadata,
+    },
+    VirtualDir {
+        entries: Vec<crate::fs::DirEntry>,
+        pos: Cell<usize>,
+        meta: Metadata,
+    },
 }
 
 pub struct OpenFile {
@@ -401,17 +411,26 @@ impl OpenFile {
     pub fn can_read(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.readable(),
-            Kind::ReadPipe(_) | Kind::SocketPair { .. } | Kind::EventFd(_) | Kind::TimerFd(_) => {
-                true
+            Kind::ReadPipe(_)
+            | Kind::SocketPair { .. }
+            | Kind::EventFd(_)
+            | Kind::TimerFd(_)
+            | Kind::VirtualRead { .. } => true,
+            Kind::WritePipe(_) | Kind::PathOnly(_) | Kind::Epoll(_) | Kind::VirtualDir { .. } => {
+                false
             }
-            Kind::WritePipe(_) | Kind::PathOnly(_) | Kind::Epoll(_) => false,
         }
     }
     pub fn can_write(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.writable(),
             Kind::WritePipe(_) | Kind::SocketPair { .. } | Kind::EventFd(_) => true,
-            Kind::ReadPipe(_) | Kind::PathOnly(_) | Kind::TimerFd(_) | Kind::Epoll(_) => false,
+            Kind::ReadPipe(_)
+            | Kind::PathOnly(_)
+            | Kind::TimerFd(_)
+            | Kind::Epoll(_)
+            | Kind::VirtualRead { .. }
+            | Kind::VirtualDir { .. } => false,
         }
     }
     pub fn is_path_only(&self) -> bool {
@@ -420,7 +439,7 @@ impl OpenFile {
     pub fn is_epoll_supported(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => !matches!(f.kind(), NodeKind::RegularFile | NodeKind::Directory),
-            Kind::PathOnly(_) => false,
+            Kind::PathOnly(_) | Kind::VirtualRead { .. } | Kind::VirtualDir { .. } => false,
             Kind::ReadPipe(_)
             | Kind::WritePipe(_)
             | Kind::SocketPair { .. }
@@ -534,7 +553,8 @@ impl OpenFile {
                     0
                 }
             }
-            Kind::PathOnly(_) => 0,
+            Kind::VirtualRead { .. } => read,
+            Kind::PathOnly(_) | Kind::VirtualDir { .. } => 0,
         };
         available & (requested | HUP | ERR)
     }
@@ -558,6 +578,50 @@ impl OpenFile {
             _ => return None,
         };
         Some(pipe.borrow().bytes.len())
+    }
+    pub fn is_pipe(&self) -> bool {
+        matches!(self.kind, Kind::ReadPipe(_) | Kind::WritePipe(_))
+    }
+    pub fn is_write_pipe(&self) -> bool {
+        matches!(self.kind, Kind::WritePipe(_))
+    }
+    pub fn same_pipe(&self, other: &Self) -> bool {
+        let ptr = |k: &Kind| match k {
+            Kind::ReadPipe(p) | Kind::WritePipe(p) => Some(Rc::as_ptr(p)),
+            _ => None,
+        };
+        matches!((ptr(&self.kind), ptr(&other.kind)), (Some(a), Some(b)) if a == b)
+    }
+    pub fn tee_to(&self, dst: &Self, len: usize) -> Result<usize> {
+        let Kind::ReadPipe(src_p) = &self.kind else {
+            return Err(EINVAL);
+        };
+        let Kind::WritePipe(dst_p) = &dst.kind else {
+            return Err(EINVAL);
+        };
+        if Rc::ptr_eq(src_p, dst_p) {
+            return Err(EINVAL);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        let src = src_p.borrow();
+        let mut out = dst_p.borrow_mut();
+        if !out.reader {
+            return Err(EPIPE);
+        }
+        if src.bytes.is_empty() {
+            return if src.writer { Err(EAGAIN) } else { Ok(0) };
+        }
+        let space = out.capacity.saturating_sub(out.bytes.len());
+        if space == 0 {
+            return Err(EAGAIN);
+        }
+        let n = len.min(src.bytes.len()).min(space);
+        for &b in src.bytes.iter().take(n) {
+            out.bytes.push_back(b);
+        }
+        Ok(n)
     }
     pub fn read_ready(&self) -> bool {
         match &self.kind {
@@ -628,6 +692,17 @@ impl OpenFile {
                 dst[..8].copy_from_slice(&val.to_le_bytes());
                 Ok(8)
             }
+            Kind::VirtualRead { bytes, pos, .. } => {
+                let p = pos.get();
+                if p >= bytes.len() {
+                    return Ok(0);
+                }
+                let n = dst.len().min(bytes.len() - p);
+                dst[..n].copy_from_slice(&bytes[p..p + n]);
+                pos.set(p + n);
+                Ok(n)
+            }
+            Kind::VirtualDir { .. } => Err(EISDIR),
             Kind::Epoll(_) => Err(EINVAL),
             _ => Err(EBADF),
         }
@@ -672,6 +747,27 @@ impl OpenFile {
         if self.is_path_only() {
             return Err(EBADF);
         }
+        if let Kind::VirtualRead { bytes, pos, .. } = &self.kind {
+            let cur = pos.get() as i64;
+            let len = bytes.len() as i64;
+            let next = match whence {
+                0 => offset,
+                1 => cur.checked_add(offset).ok_or(EINVAL)?,
+                2 => len.checked_add(offset).ok_or(EINVAL)?,
+                _ => return Err(EINVAL),
+            };
+            let next = usize::try_from(next).map_err(|_| EINVAL)?;
+            pos.set(next);
+            return Ok(next);
+        }
+        if let Kind::VirtualDir { pos, .. } = &self.kind {
+            let next = match whence {
+                0 => usize::try_from(offset).map_err(|_| EINVAL)?,
+                _ => return Err(EINVAL),
+            };
+            pos.set(next);
+            return Ok(next);
+        }
         let f = self.node().map_err(|_| ESPIPE)?;
         let pos = match whence {
             0 => SeekFrom::Start(u64::try_from(offset).map_err(|_| EINVAL)?),
@@ -713,12 +809,22 @@ impl OpenFile {
             Kind::EventFd(_) | Kind::TimerFd(_) | Kind::Epoll(_) => {
                 Ok(FsStats::pseudo(0x0904_1934, 8, false))
             }
+            Kind::VirtualRead { .. } | Kind::VirtualDir { .. } => {
+                Ok(FsStats::pseudo(0x9fa0, 3, true))
+            }
         }
     }
 
+    pub fn virtual_dir_entries(&self) -> Option<(&[crate::fs::DirEntry], &Cell<usize>)> {
+        match &self.kind {
+            Kind::VirtualDir { entries, pos, .. } => Some((entries.as_slice(), pos)),
+            _ => None,
+        }
+    }
     pub fn metadata(&self) -> Result<Metadata> {
         let (dev, ino, kind) = match &self.kind {
             Kind::Node(f) | Kind::PathOnly(f) => return f.stat().map_err(FsError::to_errno),
+            Kind::VirtualRead { meta, .. } | Kind::VirtualDir { meta, .. } => return Ok(*meta),
             Kind::ReadPipe(p) | Kind::WritePipe(p) => (4, p.borrow().ino, NodeKind::Fifo),
             Kind::SocketPair { rx, .. } => (7, rx.borrow().ino, NodeKind::Socket),
             Kind::EventFd(e) => (8, e.borrow().ino, NodeKind::RegularFile),
@@ -780,6 +886,82 @@ impl Fds {
     }
     pub fn get(&self, n: usize) -> Result<Rc<OpenFile>> {
         self.table.borrow().get(n).map_err(FsError::to_errno)
+    }
+    pub fn open_fd_numbers(&self) -> Vec<usize> {
+        let table = self.table.borrow();
+        (0..FD_LIMIT).filter(|&fd| table.get(fd).is_ok()).collect()
+    }
+    pub fn open_virtual_read(
+        &mut self,
+        _path: alloc::string::String,
+        bytes: Vec<u8>,
+        ino: u64,
+        flags: usize,
+    ) -> Result<usize> {
+        let acc = flags & 3;
+        if acc != 0 {
+            return Err(EACCES);
+        }
+        let meta = Metadata {
+            dev: 3,
+            ino,
+            kind: NodeKind::RegularFile,
+            mode: 0o100444,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            size: bytes.len() as u64,
+            blocks: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+        };
+        let file = OpenFile::new(
+            Kind::VirtualRead {
+                bytes,
+                pos: Cell::new(0),
+                meta,
+            },
+            0o100444,
+            flags & NONBLOCK,
+        );
+        self.add(file, 0, flags & CLOEXEC != 0)
+    }
+    pub fn open_virtual_dir(
+        &mut self,
+        _path: alloc::string::String,
+        entries: Vec<crate::fs::DirEntry>,
+        ino: u64,
+        flags: usize,
+    ) -> Result<usize> {
+        let acc = flags & 3;
+        if acc != 0 {
+            return Err(EISDIR);
+        }
+        let meta = Metadata {
+            dev: 3,
+            ino,
+            kind: NodeKind::Directory,
+            mode: 0o040555,
+            uid: 0,
+            gid: 0,
+            nlink: 2,
+            size: 0,
+            blocks: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+        };
+        let file = OpenFile::new(
+            Kind::VirtualDir {
+                entries,
+                pos: Cell::new(0),
+                meta,
+            },
+            0o040555,
+            flags & NONBLOCK,
+        );
+        self.add(file, 0, flags & CLOEXEC != 0)
     }
     pub fn close(&mut self, n: usize) -> Result<()> {
         self.table.borrow_mut().close(n).map_err(FsError::to_errno)

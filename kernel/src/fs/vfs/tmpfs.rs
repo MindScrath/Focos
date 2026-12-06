@@ -28,6 +28,7 @@ enum TmpData {
         entries: BTreeMap<String, u64>,
     },
     Symlink(String),
+    Special(NodeKind),
 }
 
 struct TmpNode {
@@ -48,13 +49,14 @@ impl TmpNode {
             TmpData::File { .. } => NodeKind::RegularFile,
             TmpData::Dir { .. } => NodeKind::Directory,
             TmpData::Symlink(_) => NodeKind::Symlink,
+            TmpData::Special(kind) => kind,
         }
     }
 
     fn size(&self) -> u64 {
         match &self.data {
             TmpData::File { size, .. } => *size,
-            TmpData::Dir { .. } => 0,
+            TmpData::Dir { .. } | TmpData::Special(_) => 0,
             TmpData::Symlink(target) => target.len() as u64,
         }
     }
@@ -528,6 +530,62 @@ impl Filesystem for TmpFs {
                 size: 0,
                 pages: BTreeMap::new(),
             },
+        };
+        let meta = node.metadata(inner.dev);
+        inner.nodes.insert(ino, node);
+        if let TmpData::Dir { entries, .. } = &mut inner.node_mut(parent)?.data {
+            entries.insert(name.to_string(), ino);
+        }
+        let dir = inner.node_mut(parent)?;
+        dir.mtime = now;
+        dir.ctime = now;
+        Ok(meta)
+    }
+
+    fn create_special(
+        &self,
+        parent: u64,
+        name: &str,
+        kind: NodeKind,
+        mode: u16,
+    ) -> Result<Metadata, FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let type_bits = match kind {
+            NodeKind::Fifo => 0o010000,
+            NodeKind::CharDevice => 0o020000,
+            NodeKind::BlockDevice => 0o060000,
+            NodeKind::Socket => 0o140000,
+            _ => return Err(FsError::InvalidInput),
+        };
+        validate_name(name)?;
+        let mut inner = self.inner.lock();
+        if inner.nodes.len() >= MAX_INODES {
+            return Err(FsError::NoSpace);
+        }
+        let now = inner.now_sec();
+        let ino = inner.next_ino;
+        {
+            let dir = inner.node(parent)?;
+            let TmpData::Dir { entries, .. } = &dir.data else {
+                return Err(FsError::NotADirectory);
+            };
+            if entries.contains_key(name) {
+                return Err(FsError::AlreadyExists);
+            }
+        }
+        inner.next_ino += 1;
+        let node = TmpNode {
+            ino,
+            mode: type_bits | (mode & 0o7777),
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            data: TmpData::Special(kind),
         };
         let meta = node.metadata(inner.dev);
         inner.nodes.insert(ino, node);

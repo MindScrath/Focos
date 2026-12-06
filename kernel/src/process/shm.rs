@@ -11,9 +11,17 @@ const IPC_EXCL: usize = 0o2000;
 const IPC_RMID: usize = 0;
 const IPC_SET: usize = 1;
 const IPC_STAT: usize = 2;
+const IPC_INFO: usize = 3;
+const SHM_LOCK: usize = 11;
+const SHM_UNLOCK: usize = 12;
+const SHM_STAT: usize = 13;
+const SHM_INFO: usize = 14;
+const SHM_STAT_ANY: usize = 15;
+const SHM_LOCKED: u16 = 0o2000;
 const SHM_RDONLY: usize = 0o10000;
 const SHM_RND: usize = 0o20000;
 const MAX_SHM_BYTES: usize = 64 * 1024 * 1024;
+const SHMMNI: u64 = 4096;
 
 struct ShmSegment {
     id: i32,
@@ -25,6 +33,14 @@ struct ShmSegment {
     marked_remove: bool,
     cpid: usize,
     lpid: usize,
+    atime: i64,
+    dtime: i64,
+    ctime: i64,
+}
+
+fn now_secs() -> i64 {
+    let ns = super::runtime::realtime_ns().unwrap_or_else(super::runtime::monotonic_ns);
+    (ns / 1_000_000_000) as i64
 }
 
 #[derive(Default)]
@@ -85,6 +101,9 @@ impl ShmTable {
                 marked_remove: false,
                 cpid: pid,
                 lpid: 0,
+                atime: 0,
+                dtime: 0,
+                ctime: now_secs(),
             },
         );
         Ok(id as usize)
@@ -118,6 +137,7 @@ impl ShmTable {
         memory.record_shm_attach(start, seg.frames.len() * PAGE_SIZE, shmid);
         seg.nattach = seg.nattach.saturating_add(1);
         seg.lpid = pid;
+        seg.atime = now_secs();
         Ok(start)
     }
 
@@ -132,6 +152,7 @@ impl ShmTable {
         let remove = if let Some(seg) = inner.segments.get_mut(&shmid) {
             seg.nattach = seg.nattach.saturating_sub(1);
             seg.lpid = pid;
+            seg.dtime = now_secs();
             seg.marked_remove && seg.nattach == 0
         } else {
             false
@@ -156,15 +177,45 @@ impl ShmTable {
             }
             IPC_STAT => {
                 let seg = inner.segments.get(&shmid).ok_or(EINVAL)?;
-                // Linux RV64 struct shmid_ds (112 bytes)
-                let mut raw = [0u8; 112];
-                raw[0..4].copy_from_slice(&seg.key.to_le_bytes());
-                raw[20..24].copy_from_slice(&u32::from(seg.mode).to_le_bytes());
-                raw[48..56].copy_from_slice(&(seg.size as u64).to_le_bytes());
-                raw[80..84].copy_from_slice(&(seg.cpid as i32).to_le_bytes());
-                raw[84..88].copy_from_slice(&(seg.lpid as i32).to_le_bytes());
-                raw[88..96].copy_from_slice(&(seg.nattach as u64).to_le_bytes());
+                Self::write_shmid_ds(memory, buf, seg)?;
+                Ok(0)
+            }
+            SHM_STAT | SHM_STAT_ANY => {
+                let idx = usize::try_from(shmid).map_err(|_| EINVAL)?;
+                let seg = inner.segments.values().nth(idx).ok_or(EINVAL)?;
+                Self::write_shmid_ds(memory, buf, seg)?;
+                Ok(seg.id as usize)
+            }
+            IPC_INFO => {
+                // Linux RV64 struct shminfo (64 bytes)
+                let mut raw = [0u8; 64];
+                raw[0..8].copy_from_slice(&(MAX_SHM_BYTES as u64).to_le_bytes()); // shmmax
+                raw[8..16].copy_from_slice(&1u64.to_le_bytes()); // shmmin
+                raw[16..24].copy_from_slice(&SHMMNI.to_le_bytes()); // shmmni
+                raw[24..32].copy_from_slice(&SHMMNI.to_le_bytes()); // shmseg
+                raw[32..40].copy_from_slice(&((MAX_SHM_BYTES / PAGE_SIZE) as u64).to_le_bytes()); // shmall
                 memory.write(buf, &raw)?;
+                Ok(inner.segments.len().saturating_sub(1))
+            }
+            SHM_INFO => {
+                // Linux RV64 struct shm_info (48 bytes)
+                let used_ids = inner.segments.len() as i32;
+                let tot_pages: u64 = inner.segments.values().map(|s| s.frames.len() as u64).sum();
+                let mut raw = [0u8; 48];
+                raw[0..4].copy_from_slice(&used_ids.to_le_bytes());
+                raw[8..16].copy_from_slice(&tot_pages.to_le_bytes()); // shm_tot
+                raw[16..24].copy_from_slice(&tot_pages.to_le_bytes()); // shm_rss
+                memory.write(buf, &raw)?;
+                Ok(inner.segments.len().saturating_sub(1))
+            }
+            SHM_LOCK => {
+                let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
+                seg.mode |= SHM_LOCKED;
+                Ok(0)
+            }
+            SHM_UNLOCK => {
+                let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
+                seg.mode &= !SHM_LOCKED;
                 Ok(0)
             }
             IPC_SET => {
@@ -172,11 +223,27 @@ impl ShmTable {
                 memory.read(buf, &mut perm)?;
                 let mode = u32::from_le_bytes(perm[20..24].try_into().unwrap()) as u16;
                 let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
-                seg.mode = mode & 0o777;
+                seg.mode = (seg.mode & !0o777) | (mode & 0o777);
+                seg.ctime = now_secs();
                 Ok(0)
             }
             _ => Err(EINVAL),
         }
+    }
+
+    fn write_shmid_ds(memory: &Memory, buf: usize, seg: &ShmSegment) -> Result<()> {
+        // Linux RV64 struct shmid_ds (112 bytes)
+        let mut raw = [0u8; 112];
+        raw[0..4].copy_from_slice(&seg.key.to_le_bytes());
+        raw[20..24].copy_from_slice(&u32::from(seg.mode).to_le_bytes());
+        raw[48..56].copy_from_slice(&(seg.size as u64).to_le_bytes());
+        raw[56..64].copy_from_slice(&seg.atime.to_le_bytes());
+        raw[64..72].copy_from_slice(&seg.dtime.to_le_bytes());
+        raw[72..80].copy_from_slice(&seg.ctime.to_le_bytes());
+        raw[80..84].copy_from_slice(&(seg.cpid as i32).to_le_bytes());
+        raw[84..88].copy_from_slice(&(seg.lpid as i32).to_le_bytes());
+        raw[88..96].copy_from_slice(&(seg.nattach as u64).to_le_bytes());
+        memory.write(buf, &raw)
     }
 
     pub fn on_fork(&self, memory: &Memory) {

@@ -10,6 +10,7 @@ pub mod nr {
     pub const FCNTL: usize = 25;
     pub const IOCTL: usize = 29;
     pub const FLOCK: usize = 32;
+    pub const MKNODAT: usize = 33;
     pub const MKDIRAT: usize = 34;
     pub const UNLINKAT: usize = 35;
     pub const SYMLINKAT: usize = 36;
@@ -45,6 +46,9 @@ pub mod nr {
     pub const SENDFILE: usize = 71;
     pub const PSELECT6: usize = 72;
     pub const PPOLL: usize = 73;
+    pub const VMSPLICE: usize = 75;
+    pub const SPLICE: usize = 76;
+    pub const TEE: usize = 77;
     pub const READLINKAT: usize = 78;
     pub const NEWFSTATAT: usize = 79;
     pub const FSTAT: usize = 80;
@@ -127,6 +131,14 @@ pub mod nr {
     pub const GETEGID: usize = 177;
     pub const GETTID: usize = 178;
     pub const SYSINFO: usize = 179;
+    pub const MSGGET: usize = 186;
+    pub const MSGCTL: usize = 187;
+    pub const MSGRCV: usize = 188;
+    pub const MSGSND: usize = 189;
+    pub const SEMGET: usize = 190;
+    pub const SEMCTL: usize = 191;
+    pub const SEMTIMEDOP: usize = 192;
+    pub const SEMOP: usize = 193;
     pub const SHMGET: usize = 194;
     pub const SHMCTL: usize = 195;
     pub const SHMAT: usize = 196;

@@ -13,6 +13,7 @@ pub mod runtime;
 mod shm;
 mod signal;
 mod syscall;
+mod sysv_ipc;
 
 use crate::{
     fs::{
@@ -311,6 +312,13 @@ impl Task {
         name.to_string()
     }
 
+    fn is_proc_self_suffix(&self, path: &str, suffix: &str) -> bool {
+        path.strip_prefix("/proc/")
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .and_then(|pid_s| pid_s.parse::<usize>().ok())
+            == Some(self.tgid)
+    }
+
     fn finish(&mut self, value: isize) {
         self.context.set_result(value);
         self.context.finish_syscall();
@@ -375,12 +383,16 @@ enum Wait {
     },
     Stopped,
     SignalSet(u64, usize, Option<u64>),
+    MsgSend(sysv_ipc::PendingMsgSend),
+    MsgRecv(sysv_ipc::PendingMsgRecv),
+    SemOp(sysv_ipc::PendingSemOp),
 }
 
 impl Wait {
     fn external_wakeup(&self, fds: &Fds) -> bool {
         match self {
             Self::Futex(f) => f.deadline.is_some(),
+            Self::SemOp(s) => s.deadline.is_some(),
             Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
             Self::Read(fd) => fds.get(*fd).is_ok_and(|f| f.has_external_wakeup()),
             Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
@@ -448,6 +460,7 @@ struct Scheduler {
     next_pid: usize,
     preemptions: usize,
     trace: bool,
+    sysv: sysv_ipc::SysvIpcTable,
 }
 
 #[derive(Clone, Copy)]
@@ -597,7 +610,6 @@ impl Scheduler {
                     Wait::EventFdWrite(fd, val) => {
                         !task.fds.get(*fd).is_ok_and(|f| !f.can_write_eventfd(*val))
                     }
-                    }
                     Wait::Until(until, _) => {
                         if hal::read_time() >= *until {
                             task.finish(0);
@@ -632,6 +644,78 @@ impl Scheduler {
                             false
                         }
                     }
+                    Wait::MsgSend(p) => match self.sysv.try_msgsnd(
+                        p.msqid,
+                        p.mtype,
+                        &p.data,
+                        task.creds.euid,
+                        task.creds.egid,
+                        task.tgid,
+                        true,
+                    ) {
+                        Ok(true) => {
+                            wrote = true;
+                            task.finish(0);
+                            true
+                        }
+                        Ok(false) => false,
+                        Err(e) => {
+                            task.finish(-e);
+                            true
+                        }
+                    },
+                    Wait::MsgRecv(p) => {
+                        let res = self.sysv.try_msgrcv(
+                            &task.memory.borrow(),
+                            p.msqid,
+                            p.msgp,
+                            p.msgsz,
+                            p.msgtyp,
+                            p.msgflg,
+                            task.creds.euid,
+                            task.creds.egid,
+                            task.tgid,
+                            true,
+                        );
+                        match res {
+                            Ok(Some(n)) => {
+                                wrote = true;
+                                task.finish(n as isize);
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(e) => {
+                                task.finish(-e);
+                                true
+                            }
+                        }
+                    }
+                    Wait::SemOp(p) => match self.sysv.try_semop(
+                        p.semid,
+                        &p.ops,
+                        task.creds.euid,
+                        task.creds.egid,
+                        task.tgid,
+                        true,
+                    ) {
+                        Ok(true) => {
+                            wrote = true;
+                            task.finish(0);
+                            true
+                        }
+                        Ok(false) => {
+                            if p.deadline.is_some_and(|d| hal::read_time() >= d) {
+                                task.finish(-EAGAIN);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Err(e) => {
+                            task.finish(-e);
+                            true
+                        }
+                    },
                     Wait::Suspend => false,
                     Wait::Stopped => !task.group_signals.borrow().stopped,
                     Wait::SignalSet(set, info, end) => {
@@ -1214,6 +1298,7 @@ impl Scheduler {
             return None;
         }
         task.files.locks.release_pid(task.tgid);
+        self.sysv.on_process_exit(task.tgid);
         let status = if whole_group {
             status
         } else {
@@ -1311,6 +1396,7 @@ impl Scheduler {
                             match w {
                                 Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
                                 Wait::Futex(f) => f.deadline,
+                                Wait::SemOp(s) => s.deadline,
                                 Wait::Read(fd) => task
                                     .fds
                                     .get(*fd)
@@ -1682,6 +1768,7 @@ pub unsafe fn run(
         next_pid: 2,
         preemptions: 0,
         trace,
+        sysv: sysv_ipc::SysvIpcTable::default(),
     };
     let init = Task {
         pid: 1,

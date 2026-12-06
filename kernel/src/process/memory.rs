@@ -337,6 +337,56 @@ impl Memory {
         (self.pages.borrow().len() * (PAGE_SIZE / 1024)) as u64
     }
 
+    /// 按 Linux `/proc/self/maps` 格式导出当前地址空间的已映射与懒分配匿名区间。
+    pub fn format_maps(&self) -> String {
+        use core::fmt::Write;
+        // 收集所有页级/区间级 (start, end, flags, shared) 并按地址排序合并相邻同权限段。
+        let mut segs: Vec<(usize, usize, Flags, bool)> = Vec::new();
+        for (&vpn, page) in self.pages.borrow().iter() {
+            let start = vpn.start_addr().0;
+            let shared = matches!(
+                page.frame,
+                PageFrame::SharedAnon(_) | PageFrame::Shared { .. }
+            );
+            segs.push((start, start + PAGE_SIZE, page.flags, shared));
+        }
+        for area in self.lazy_anon.borrow().iter() {
+            segs.push((area.range.start, area.range.end, area.flags, false));
+        }
+        segs.sort_unstable_by_key(|s| s.0);
+        let mut merged: Vec<(usize, usize, Flags, bool)> = Vec::new();
+        for seg in segs {
+            if let Some(last) = merged.last_mut()
+                && last.1 == seg.0
+                && last.2 == seg.2
+                && last.3 == seg.3
+            {
+                last.1 = seg.1;
+            } else {
+                merged.push(seg);
+            }
+        }
+        let mut out = String::new();
+        for (start, end, flags, shared) in merged {
+            let r = if flags.contains(Flags::R) { 'r' } else { '-' };
+            let w = if flags.contains(Flags::W) { 'w' } else { '-' };
+            let x = if flags.contains(Flags::X) { 'x' } else { '-' };
+            let s = if shared { 's' } else { 'p' };
+            let label = if start >= STACK_LIMIT_BASE && end <= STACK_TOP {
+                " [stack]"
+            } else if self.heap_base != 0 && start >= self.heap_base && end <= self.brk {
+                " [heap]"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "{start:012x}-{end:012x} {r}{w}{x}{s} 00000000 00:00 0{label}"
+            );
+        }
+        out
+    }
+
     fn has_page(&self, vpn: VirtPageNum) -> bool {
         self.pages.borrow().contains_key(&vpn)
     }
