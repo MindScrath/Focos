@@ -1372,7 +1372,81 @@ fn check_vfat_mount() {
     assert_eq!(call(57, sfd as usize, 0, 0), 0);
 
     assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
+    check_lazy_anon_mmap();
     check_m2_runtime_extras();
+}
+
+fn check_lazy_anon_mmap() {
+    // 128 MiB 私有匿名映射在 128 MiB QEMU 下必须按需缺页分配：瞬时成功、零多余页帧占用。
+    const BIG_LEN: usize = 128 * 1024 * 1024;
+    let base = syscall(222, [0, BIG_LEN, 3, 0x22, usize::MAX, 0]);
+    assert!(base > 0);
+    let base = base as usize;
+    // 未触碰页首次读（load page fault）应返回 0，首次写（store page fault）可正常落页。
+    assert_eq!(unsafe { *(base as *const u64) }, 0);
+    unsafe { *((base + 64 * 1024 * 1024) as *mut u64) = 0xfeed_face_cafe_babe };
+    assert_eq!(
+        unsafe { *((base + 64 * 1024 * 1024) as *const u64) },
+        0xfeed_face_cafe_babe
+    );
+    // 内核态 read 直接写入尚未触碰过的懒匿名页（验证 Memory::check 按需具象化）。
+    let mut pfds = [0i32; 2];
+    assert_eq!(call(59, pfds.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(write(pfds[1] as usize, b"lazy-io"), 7);
+    let io_page = base + 32 * 1024 * 1024;
+    assert_eq!(call(63, pfds[0] as usize, io_page, 7), 7);
+    assert_eq!(
+        unsafe { core::slice::from_raw_parts(io_page as *const u8, 7) },
+        b"lazy-io"
+    );
+    assert_eq!(call(57, pfds[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, pfds[1] as usize, 0, 0), 0);
+    // mprotect 切分未触碰区间为 PROT_NONE，子进程触碰应收到 SIGSEGV，不影响父进程。
+    let guard = base + 16 * 1024 * 1024;
+    assert_eq!(call(226, guard, 8192, 0), 0);
+    let bad = fork();
+    if bad == 0 {
+        let _ = unsafe { (guard as *const u8).read_volatile() };
+        exit(0);
+    }
+    assert_eq!(wait(bad), 11); // SIGSEGV
+    assert_eq!(call(226, guard, 8192, 3), 0);
+    unsafe { *(guard as *mut u32) = 0x1357_2468 };
+    assert_eq!(unsafe { *(guard as *const u32) }, 0x1357_2468);
+    // fork 继承 128 MiB 懒区间：父子写已触碰页走 COW，未触碰页各自按需分配。
+    let child = fork();
+    if child == 0 {
+        assert_eq!(
+            unsafe { *((base + 64 * 1024 * 1024) as *const u64) },
+            0xfeed_face_cafe_babe
+        );
+        unsafe { *((base + 64 * 1024 * 1024) as *mut u64) = 0x1111_2222_3333_4444 };
+        assert_eq!(unsafe { *((base + 96 * 1024 * 1024) as *const u64) }, 0);
+        unsafe { *((base + 96 * 1024 * 1024) as *mut u64) = 0x5555_6666_7777_8888 };
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(
+        unsafe { *((base + 64 * 1024 * 1024) as *const u64) },
+        0xfeed_face_cafe_babe
+    );
+    assert_eq!(unsafe { *((base + 96 * 1024 * 1024) as *const u64) }, 0);
+    // madvise(MADV_DONTNEED) 回收物理页帧并归零。
+    assert_eq!(call(233, base + 64 * 1024 * 1024, 4096, 4), 0);
+    assert_eq!(unsafe { *((base + 64 * 1024 * 1024) as *const u64) }, 0);
+    // 混合区间（已触碰 + 未触碰）mremap 迁移并扩展。
+    let mix = syscall(222, [0, 64 * 1024, 3, 0x22, usize::MAX, 0]);
+    assert!(mix > 0);
+    let mix = mix as usize;
+    unsafe { *((mix + 8192) as *mut u32) = 0xabcd_ef01 };
+    let moved = syscall(216, [mix, 64 * 1024, 128 * 1024, 1, 0, 0]);
+    assert!(moved > 0);
+    let moved = moved as usize;
+    assert_eq!(unsafe { *((moved + 8192) as *const u32) }, 0xabcd_ef01);
+    assert_eq!(unsafe { *((moved + 4096) as *const u32) }, 0);
+    assert_eq!(unsafe { *((moved + 96 * 1024) as *const u32) }, 0);
+    assert_eq!(call(215, moved, 128 * 1024, 0), 0);
+    assert_eq!(call(215, base, BIG_LEN, 0), 0);
 }
 
 #[inline(never)]

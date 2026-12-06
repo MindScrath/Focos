@@ -12,7 +12,7 @@ use crate::mm::address::USER_END;
 use crate::mm::{
     self, FrameTracker, PAGE_SIZE, PTEFlags as Flags, PageTable, VirtAddr, VirtPageNum,
 };
-use alloc::{rc::Rc, sync::Arc};
+use alloc::{collections::BTreeMap, rc::Rc, sync::Arc};
 use alloc::{string::String, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
@@ -135,7 +135,6 @@ impl PageFrame {
     }
 }
 struct Page {
-    vpn: VirtPageNum,
     frame: PageFrame,
     flags: Flags,
     text_reloc: bool,
@@ -158,9 +157,17 @@ struct ShmAttachment {
     shmid: i32,
 }
 
+#[derive(Clone)]
+struct AnonArea {
+    range: Range<usize>,
+    flags: Flags,
+}
+
 pub struct Memory {
     table: RefCell<PageTable>,
-    pages: RefCell<Vec<Page>>,
+    pages: RefCell<BTreeMap<VirtPageNum, Page>>,
+    /// 尚未分配物理页帧的私有匿名映射区间（与 `pages` 严格互斥，按 `range.start` 升序无重叠）。
+    lazy_anon: RefCell<Vec<AnonArea>>,
     file_revision: u64,
     heap_base: usize,
     brk: usize,
@@ -175,7 +182,8 @@ impl Memory {
     fn empty() -> Result<Self> {
         Ok(Self {
             table: RefCell::new(PageTable::new_user(mm::kernel_root_ppn()).ok_or(ENOMEM)?),
-            pages: RefCell::new(Vec::new()),
+            pages: RefCell::new(BTreeMap::new()),
+            lazy_anon: RefCell::new(Vec::new()),
             file_revision: 0,
             heap_base: 0,
             brk: 0,
@@ -198,8 +206,205 @@ impl Memory {
         (self.pages.borrow().len() * (PAGE_SIZE / 1024)) as u64
     }
 
-    fn index(&self, vpn: VirtPageNum) -> core::result::Result<usize, usize> {
-        self.pages.borrow().binary_search_by_key(&vpn, |p| p.vpn)
+    fn has_page(&self, vpn: VirtPageNum) -> bool {
+        self.pages.borrow().contains_key(&vpn)
+    }
+
+    fn anon_flags(&self, vpn: VirtPageNum) -> Option<Flags> {
+        let addr = vpn.start_addr().0;
+        let areas = self.lazy_anon.borrow();
+        let i = areas.partition_point(|a| a.range.end <= addr);
+        areas
+            .get(i)
+            .filter(|a| a.range.start <= addr)
+            .map(|a| a.flags)
+    }
+
+    fn range_overlaps_anon(&self, lo: usize, hi: usize) -> bool {
+        if lo >= hi {
+            return false;
+        }
+        let areas = self.lazy_anon.borrow();
+        let i = areas.partition_point(|a| a.range.end <= lo);
+        areas.get(i).is_some_and(|a| a.range.start < hi)
+    }
+
+    fn is_range_covered(&self, start: usize, end: usize) -> bool {
+        let mut cur = start;
+        let pages = self.pages.borrow();
+        let areas = self.lazy_anon.borrow();
+        let mut piter = pages
+            .range(VirtPageNum(start / PAGE_SIZE)..VirtPageNum(end / PAGE_SIZE))
+            .peekable();
+        let mut ai = areas.partition_point(|a| a.range.end <= cur);
+        while cur < end {
+            if let Some(a) = areas.get(ai)
+                && a.range.start <= cur
+            {
+                cur = a.range.end.min(end);
+                ai += 1;
+                continue;
+            }
+            if piter
+                .peek()
+                .is_some_and(|(vpn, _)| vpn.start_addr().0 == cur)
+            {
+                piter.next();
+                cur += PAGE_SIZE;
+                continue;
+            }
+            return false;
+        }
+        true
+    }
+
+    /// 从 `lazy_anon` 中移除 `[range.start, range.end)`；若将某区间一分为二，调用方须预先 `try_reserve(1)`。
+    fn remove_anon_range_reserved(&self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let mut areas = self.lazy_anon.borrow_mut();
+        let mut i = areas.partition_point(|a| a.range.end <= range.start);
+        while i < areas.len() && areas[i].range.start < range.end {
+            let a = areas[i].clone();
+            if range.start <= a.range.start && range.end >= a.range.end {
+                areas.remove(i);
+            } else if range.start <= a.range.start {
+                areas[i].range.start = range.end;
+                i += 1;
+            } else if range.end >= a.range.end {
+                areas[i].range.end = range.start;
+                i += 1;
+            } else {
+                areas[i].range.end = range.start;
+                areas.insert(
+                    i + 1,
+                    AnonArea {
+                        range: range.end..a.range.end,
+                        flags: a.flags,
+                    },
+                );
+                break;
+            }
+        }
+    }
+
+    /// 插入与现有 `lazy_anon` 不重叠的区间，并合并相邻同权限区间；调用方须预先 `try_reserve(1)`。
+    fn insert_anon_area_reserved(&self, range: Range<usize>, flags: Flags) {
+        if range.is_empty() {
+            return;
+        }
+        let mut areas = self.lazy_anon.borrow_mut();
+        let i = areas.partition_point(|a| a.range.start < range.start);
+        let merge_prev =
+            i > 0 && areas[i - 1].range.end == range.start && areas[i - 1].flags == flags;
+        let merge_next =
+            i < areas.len() && areas[i].range.start == range.end && areas[i].flags == flags;
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let end = areas[i].range.end;
+                areas[i - 1].range.end = end;
+                areas.remove(i);
+            }
+            (true, false) => areas[i - 1].range.end = range.end,
+            (false, true) => areas[i].range.start = range.start,
+            (false, false) => areas.insert(i, AnonArea { range, flags }),
+        }
+    }
+
+    /// 更新 `lazy_anon` 中与 `range` 重叠子区间的权限，并合并相邻同权限区间；调用方须预先 `try_reserve(2)`。
+    fn protect_anon_range_reserved(&self, range: Range<usize>, flags: Flags) {
+        if range.is_empty() {
+            return;
+        }
+        let mut areas = self.lazy_anon.borrow_mut();
+        let mut i = areas.partition_point(|a| a.range.end <= range.start);
+        while i < areas.len() && areas[i].range.start < range.end {
+            let a = areas[i].clone();
+            if a.flags == flags {
+                i += 1;
+                continue;
+            }
+            let lo = a.range.start.max(range.start);
+            let hi = a.range.end.min(range.end);
+            areas.remove(i);
+            if a.range.start < lo {
+                areas.insert(
+                    i,
+                    AnonArea {
+                        range: a.range.start..lo,
+                        flags: a.flags,
+                    },
+                );
+                i += 1;
+            }
+            areas.insert(
+                i,
+                AnonArea {
+                    range: lo..hi,
+                    flags,
+                },
+            );
+            i += 1;
+            if hi < a.range.end {
+                areas.insert(
+                    i,
+                    AnonArea {
+                        range: hi..a.range.end,
+                        flags: a.flags,
+                    },
+                );
+                i += 1;
+            }
+        }
+        // 合并因权限变更而相邻同权的区间。
+        let mut j = 1;
+        while j < areas.len() {
+            if areas[j - 1].range.end == areas[j].range.start
+                && areas[j - 1].flags == areas[j].flags
+            {
+                areas[j - 1].range.end = areas[j].range.end;
+                areas.remove(j);
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    fn materialize_anon_page(&self, vpn: VirtPageNum, required: Flags) -> Result<bool> {
+        let Some(flags) = self.anon_flags(vpn) else {
+            return Ok(false);
+        };
+        if flags.is_empty() || (!required.is_empty() && !flags.contains(required)) {
+            return Ok(false);
+        }
+        self.lazy_anon
+            .borrow_mut()
+            .try_reserve(1)
+            .map_err(|_| ENOMEM)?;
+        let frame = PageFrame::zeroed()?;
+        if !self
+            .table
+            .borrow_mut()
+            .map(vpn, frame.ppn(), frame.pte_flags(flags) | Flags::U)
+        {
+            return Err(ENOMEM);
+        }
+        let va = vpn.start_addr().0;
+        self.remove_anon_range_reserved(va..va + PAGE_SIZE);
+        let prev = self.pages.borrow_mut().insert(
+            vpn,
+            Page {
+                frame,
+                flags,
+                text_reloc: false,
+            },
+        );
+        assert!(prev.is_none(), "lazy anon overlaps materialized page");
+        if flags.contains(Flags::X) {
+            crate::hal::sync_instruction_cache();
+        }
+        Ok(true)
     }
 
     fn insert(&mut self, vpn: VirtPageNum, flags: Flags) -> Result<()> {
@@ -212,11 +417,12 @@ impl Memory {
 
     fn insert_frame(&mut self, vpn: VirtPageNum, flags: Flags, frame: PageFrame) -> Result<()> {
         let address = vpn.start_addr().0;
-        if !(USER_MIN..USER_END).contains(&address) {
+        if !(USER_MIN..USER_END).contains(&address)
+            || self.anon_flags(vpn).is_some()
+            || self.has_page(vpn)
+        {
             return Err(EINVAL);
         }
-        let at = self.index(vpn).err().ok_or(EINVAL)?;
-        self.pages.get_mut().try_reserve(1).map_err(|_| ENOMEM)?;
         let pte_flags = if flags.is_empty() { Flags::R } else { flags };
         if !self
             .table
@@ -229,9 +435,8 @@ impl Memory {
             assert!(self.table.get_mut().unmap(vpn));
         }
         self.pages.get_mut().insert(
-            at,
+            vpn,
             Page {
-                vpn,
                 frame,
                 flags,
                 text_reloc: false,
@@ -247,22 +452,25 @@ impl Memory {
         new.stack_limit = Rc::new(Cell::new(self.stack_limit.get()));
         new.relocation_pages = self.relocation_pages.clone();
         new.shm_attachments = self.shm_attachments.clone();
-        let pages = self.pages.borrow();
-        new.pages
+        let anon = self.lazy_anon.borrow();
+        new.lazy_anon
             .get_mut()
-            .try_reserve_exact(pages.len())
+            .try_reserve_exact(anon.len())
             .map_err(|_| ENOMEM)?;
+        new.lazy_anon.get_mut().extend(anon.iter().cloned());
+        drop(anon);
+        let pages = self.pages.borrow();
         new.file_revision = self.file_revision;
-        for p in pages.iter() {
-            new.insert_frame(p.vpn, p.flags, p.frame.clone())?;
+        for (&vpn, p) in pages.iter() {
+            new.insert_frame(vpn, p.flags, p.frame.clone())?;
             new.pages
                 .get_mut()
-                .last_mut()
-                .expect("fork inserts in VPN order")
+                .get_mut(&vpn)
+                .expect("just inserted")
                 .text_reloc = p.text_reloc;
             if p.flags.contains(Flags::W) && p.frame.present() && p.frame.needs_copy() {
                 assert!(self.table.borrow_mut().map(
-                    p.vpn,
+                    vpn,
                     p.frame.ppn(),
                     p.frame.pte_flags(p.flags) | Flags::U
                 ));
@@ -303,8 +511,8 @@ impl Memory {
                 .ok_or(ENOEXEC)
         };
         let mut base = bias(MMAP_END)?;
-        for p in self.pages.borrow().iter().rev() {
-            let at = p.vpn.start_addr().0;
+        for (&vpn, _) in self.pages.borrow().iter().rev() {
+            let at = vpn.start_addr().0;
             if at + PAGE_SIZE <= base + low {
                 break;
             }
@@ -333,7 +541,7 @@ impl Memory {
         let mut image_end = 0;
         let mut interpreter = None;
         // 同一 ELF 的段可以共享一页，解释器不能覆盖主程序已发布的页。
-        let occupied: Vec<_> = space.pages.borrow().iter().map(|p| p.vpn).collect();
+        let occupied: Vec<_> = space.pages.borrow().keys().copied().collect();
         let mut phdr = 0;
         let mut has_entry = false;
         for segment in headers.iter() {
@@ -404,8 +612,8 @@ impl Memory {
                     return Err(ENOEXEC);
                 }
                 let mut flags = elf_page_flags(&elf, (n * PAGE_SIZE - base) as u64, flags)?;
-                if let Ok(i) = space.index(vpn) {
-                    flags |= space.pages.get_mut()[i].flags;
+                if let Some(p) = space.pages.get_mut().get(&vpn) {
+                    flags |= p.flags;
                 }
                 let staged = space.relocation_pages.contains(&vpn);
                 if staged || flags.contains(Flags::W | Flags::X) {
@@ -415,8 +623,7 @@ impl Memory {
                         space.relocation_pages.push(vpn);
                     }
                 }
-                if let Ok(i) = space.index(vpn) {
-                    let p = &mut space.pages.get_mut()[i];
+                if let Some(p) = space.pages.get_mut().get_mut(&vpn) {
                     p.flags = flags;
                     if !space
                         .table
@@ -428,8 +635,7 @@ impl Memory {
                 } else {
                     space.insert(vpn, flags)?;
                 }
-                let at = space.index(vpn).map_err(|_| ENOEXEC)?;
-                let page = &mut space.pages.get_mut()[at];
+                let page = space.pages.get_mut().get_mut(&vpn).ok_or(ENOEXEC)?;
                 page.text_reloc |= text_relocations && segment.p_flags & abi::PF_X != 0;
                 let addr = n * PAGE_SIZE;
                 let lo = begin.max(addr);
@@ -447,10 +653,10 @@ impl Memory {
             }
             image_end = image_end.max(end.next_multiple_of(PAGE_SIZE));
         }
+        let entry_vpn = VirtAddr(entry).floor();
         if !has_entry
-            || !space.index(VirtAddr(entry).floor()).is_ok_and(|i| {
-                let pages = space.pages.borrow();
-                pages[i].flags.contains(Flags::X) || space.relocation_pages.contains(&pages[i].vpn)
+            || !space.pages.borrow().get(&entry_vpn).is_some_and(|p| {
+                p.flags.contains(Flags::X) || space.relocation_pages.contains(&entry_vpn)
             })
         {
             return Err(ENOEXEC);
@@ -520,10 +726,12 @@ impl Memory {
         let trampoline = VirtAddr(SIGNAL_RETURN).floor();
         space.insert(trampoline, Flags::R | Flags::X)?;
         let code = crate::hal::SIGNAL_RETURN_CODE.map(u32::to_le_bytes);
-        let tramp_idx = space.index(trampoline).unwrap();
         // SAFETY: 装载阶段的私有页，尚未进入用户态。
         unsafe {
-            space.pages.get_mut()[tramp_idx].frame.ppn().as_bytes_mut()[..8]
+            space.pages.get_mut()[&trampoline]
+                .frame
+                .ppn()
+                .as_bytes_mut()[..8]
                 .copy_from_slice(code.as_flattened());
         }
         space.allocate(stack_base..STACK_TOP, Flags::R | Flags::W)?;
@@ -597,24 +805,20 @@ impl Memory {
         let address = vpn.start_addr().0;
         let max_bytes = limit.min(STACK_CAPACITY).next_multiple_of(PAGE_SIZE);
         let floor = STACK_TOP.saturating_sub(max_bytes);
-        address >= floor && address < STACK_TOP && self.index(vpn).is_err()
+        address >= floor
+            && address < STACK_TOP
+            && !self.has_page(vpn)
+            && self.anon_flags(vpn).is_none()
     }
 
     fn ensure_stack_page_with_limit(&self, vpn: VirtPageNum, limit: usize) -> bool {
         if !self.is_growable_stack_page(vpn, limit) {
             return false;
         }
-        let Err(at) = self.index(vpn) else {
-            return false;
-        };
         let Ok(frame) = PageFrame::zeroed() else {
             return false;
         };
         let flags = Flags::R | Flags::W;
-        let mut pages = self.pages.borrow_mut();
-        if pages.try_reserve(1).is_err() {
-            return false;
-        }
         if !self
             .table
             .borrow_mut()
@@ -622,10 +826,9 @@ impl Memory {
         {
             return false;
         }
-        pages.insert(
-            at,
+        self.pages.borrow_mut().insert(
+            vpn,
             Page {
-                vpn,
                 frame,
                 flags,
                 text_reloc: false,
@@ -645,27 +848,46 @@ impl Memory {
         let flags = if writable { Flags::W } else { Flags::R };
         let limit = self.stack_limit.get()[0];
         let pages = addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
-        // 第一阶段：只读预检整段区间，确认非栈页均合法后才按需补栈页，避免跨界非法区间产生副作用。
+        // 第一阶段：只读预检整段区间，确认所有页均合法后才按需补懒匿名页/栈页，避免跨界非法区间产生副作用。
+        let mut need_anon = false;
         let mut need_stack_growth = false;
         for n in pages.clone() {
             let vpn = VirtPageNum(n);
-            match self.index(vpn) {
-                Ok(i) => {
-                    let list = self.pages.borrow();
-                    if !list[i].flags.contains(flags) || !list[i].frame.present() {
+            let hit = {
+                let map = self.pages.borrow();
+                map.get(&vpn)
+                    .map(|p| p.flags.contains(flags) && p.frame.present())
+            };
+            match hit {
+                Some(true) => {}
+                Some(false) => return Err(EFAULT),
+                None if self.anon_flags(vpn).is_some() => {
+                    let Some(af) = self.anon_flags(vpn) else {
+                        return Err(EFAULT);
+                    };
+                    if !af.contains(flags) {
                         return Err(EFAULT);
                     }
+                    need_anon = true;
                 }
-                Err(_) if self.is_growable_stack_page(vpn, limit) => {
+                None if self.is_growable_stack_page(vpn, limit) => {
                     need_stack_growth = true;
                 }
-                Err(_) => return Err(EFAULT),
+                None => return Err(EFAULT),
+            }
+        }
+        if need_anon {
+            for n in pages.clone() {
+                let vpn = VirtPageNum(n);
+                if self.anon_flags(vpn).is_some() && !self.materialize_anon_page(vpn, flags)? {
+                    return Err(EFAULT);
+                }
             }
         }
         if need_stack_growth {
             for n in pages.clone() {
                 let vpn = VirtPageNum(n);
-                if self.index(vpn).is_err() && !self.ensure_stack_page_with_limit(vpn, limit) {
+                if !self.has_page(vpn) && !self.ensure_stack_page_with_limit(vpn, limit) {
                     return Err(EFAULT);
                 }
             }
@@ -679,7 +901,7 @@ impl Memory {
         Ok(())
     }
 
-    /// 校验 `[addr, addr + len)` 内所有页均已映射（含 `PROT_NONE`），不触发扩栈，用于 `mlock`/`munlock`。
+    /// 校验 `[addr, addr + len)` 内所有页均已映射（含 `PROT_NONE` 与未触碰匿名页），不触发扩栈，用于 `mlock`/`munlock`。
     pub fn check_mapped(&self, addr: usize, len: usize) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -689,10 +911,9 @@ impl Memory {
             .filter(|v| *v <= USER_END)
             .ok_or(ENOMEM)?;
         let start = addr & !(PAGE_SIZE - 1);
-        for n in start / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
-            if self.index(VirtPageNum(n)).is_err() {
-                return Err(ENOMEM);
-            }
+        let end_aligned = end.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
+        if !self.is_range_covered(start, end_aligned) {
+            return Err(ENOMEM);
         }
         Ok(())
     }
@@ -703,8 +924,11 @@ impl Memory {
             return false;
         };
         self.relocation_pages.swap_remove(at);
-        let i = self.index(vpn).expect("staged ELF page missing");
-        let page = &mut self.pages.get_mut()[i];
+        let page = self
+            .pages
+            .get_mut()
+            .get_mut(&vpn)
+            .expect("staged ELF page missing");
         page.flags = Flags::R | Flags::X;
         assert!(
             self.table
@@ -739,9 +963,8 @@ impl Memory {
         if flags.contains(Flags::W) {
             return Ok(false);
         }
-        let idx = self.index(vpn).map_err(|_| EFAULT)?;
         let pages = self.pages.borrow();
-        let p = &pages[idx];
+        let p = pages.get(&vpn).ok_or(EFAULT)?;
         if !p.flags.contains(Flags::W) || !p.frame.present() {
             return Ok(false);
         }
@@ -761,9 +984,8 @@ impl Memory {
         }
         self.check(addr, 4, false)?;
         let va = VirtAddr(addr);
-        let idx = self.index(va.floor()).map_err(|_| EFAULT)?;
         let pages = self.pages.borrow();
-        let page = &pages[idx];
+        let page = pages.get(&va.floor()).ok_or(EFAULT)?;
         if !private {
             match &page.frame {
                 PageFrame::Shared { page, .. } => {
@@ -783,6 +1005,23 @@ impl Memory {
             && self
                 .resolve_write(VirtAddr(address).floor())
                 .unwrap_or(false)
+    }
+
+    pub fn anon_fault(&self, address: usize, instruction: bool, load: bool, store: bool) -> bool {
+        if address >= USER_END {
+            return false;
+        }
+        let required = if instruction {
+            Flags::X
+        } else if store {
+            Flags::W
+        } else if load {
+            Flags::R
+        } else {
+            return false;
+        };
+        self.materialize_anon_page(VirtAddr(address).floor(), required)
+            .unwrap_or(false)
     }
 
     pub fn grow_stack(&mut self, address: usize, limit: usize) -> bool {
@@ -805,10 +1044,6 @@ impl Memory {
         };
         let (range, flags) = self.mapping_range(hint, len, prot, options)?;
         let start = range.start;
-        self.pages
-            .get_mut()
-            .try_reserve(frames.len())
-            .map_err(|_| ENOMEM)?;
         for (i, frame) in frames.iter().enumerate() {
             let vpn = VirtAddr(start + i * PAGE_SIZE).floor();
             if let Err(e) = self.insert_frame(vpn, flags, PageFrame::SharedAnon(frame.clone())) {
@@ -907,15 +1142,14 @@ impl Memory {
     }
 
     fn allocate(&mut self, range: Range<usize>, flags: Flags) -> Result<()> {
+        if self.range_overlaps_anon(range.start, range.end) {
+            return Err(EINVAL);
+        }
         let first = range.start / PAGE_SIZE;
         let end = range.end.div_ceil(PAGE_SIZE);
         if end - first > mm::available_frames() {
             return Err(ENOMEM);
         }
-        self.pages
-            .get_mut()
-            .try_reserve(end - first)
-            .map_err(|_| ENOMEM)?;
         for n in first..end {
             if let Err(e) = self.insert(VirtPageNum(n), flags) {
                 self.release(first * PAGE_SIZE..n * PAGE_SIZE);
@@ -936,8 +1170,11 @@ impl Memory {
         {
             let first = block * 512;
             let pages = self.pages.get_mut();
-            let at = pages.partition_point(|p| p.vpn.0 < first);
-            if pages.get(at).is_none_or(|p| p.vpn.0 >= first + 512) {
+            if pages
+                .range(VirtPageNum(first)..VirtPageNum(first + 512))
+                .next()
+                .is_none()
+            {
                 self.table.get_mut().prune_user_path(VirtPageNum(first));
             }
         }
@@ -974,17 +1211,20 @@ impl Memory {
         self.relocation_pages
             .retain(|vpn| !range.contains(&vpn.start_addr().0));
         self.trim_shm_attachments(range.clone());
-        let pages = self.pages.get_mut();
-        let lo = pages.partition_point(|p| p.vpn.0 < range.start / PAGE_SIZE);
-        let hi = pages.partition_point(|p| p.vpn.0 < range.end.div_ceil(PAGE_SIZE));
-        for p in pages.drain(lo..hi) {
+        let aligned_start = range.start & !(PAGE_SIZE - 1);
+        let aligned_end = range.end.next_multiple_of(PAGE_SIZE);
+        self.remove_anon_range_reserved(aligned_start..aligned_end);
+        let lo = VirtPageNum(range.start / PAGE_SIZE);
+        let hi = VirtPageNum(range.end.div_ceil(PAGE_SIZE));
+        while let Some(&vpn) = self.pages.get_mut().range(lo..hi).next().map(|(k, _)| k) {
+            self.pages.get_mut().remove(&vpn);
             if self
                 .table
                 .get_mut()
-                .translate_va(p.vpn.start_addr())
+                .translate_va(vpn.start_addr())
                 .is_some()
             {
-                assert!(self.table.get_mut().unmap(p.vpn));
+                assert!(self.table.get_mut().unmap(vpn));
             }
         }
     }
@@ -1020,11 +1260,13 @@ impl Memory {
         let len = len.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
         let floor = self.brk.next_multiple_of(PAGE_SIZE);
         let free = |lo: usize, hi: usize| {
-            !self
+            let page_hit = self
                 .pages
                 .borrow()
-                .iter()
-                .any(|p| (lo..hi).contains(&p.vpn.start_addr().0))
+                .range(VirtPageNum(lo / PAGE_SIZE)..VirtPageNum(hi.div_ceil(PAGE_SIZE)))
+                .next()
+                .is_some();
+            !page_hit && !self.range_overlaps_anon(lo, hi)
         };
         let fixed = options & (super::abi::MAP_FIXED | super::abi::MAP_FIXED_NOREPLACE) != 0;
         if fixed
@@ -1047,15 +1289,52 @@ impl Memory {
         {
             hint
         } else {
-            for p in self.pages.borrow().iter().rev() {
-                let at = p.vpn.start_addr().0;
-                if at >= top {
-                    continue;
-                }
-                if at < floor || top - (at + PAGE_SIZE) >= len {
+            let pages = self.pages.borrow();
+            let areas = self.lazy_anon.borrow();
+            let mut ai = areas.len();
+            loop {
+                let next_page =
+                    pages
+                        .range(..VirtPageNum(top / PAGE_SIZE))
+                        .next_back()
+                        .map(|(&vpn, _)| {
+                            let lo = vpn.start_addr().0;
+                            (lo, lo + PAGE_SIZE)
+                        });
+                let next_area = loop {
+                    if ai == 0 {
+                        break None;
+                    }
+                    let r = &areas[ai - 1].range;
+                    if r.start >= top {
+                        ai -= 1;
+                        continue;
+                    }
+                    break Some((r.start, r.end.min(top)));
+                };
+                let occ = match (next_page, next_area) {
+                    (Some(p), Some(a)) => {
+                        if p.1 >= a.1 {
+                            Some(p)
+                        } else {
+                            ai -= 1;
+                            Some(a)
+                        }
+                    }
+                    (Some(p), None) => Some(p),
+                    (None, Some(a)) => {
+                        ai -= 1;
+                        Some(a)
+                    }
+                    (None, None) => None,
+                };
+                let Some((occ_lo, occ_hi)) = occ else {
+                    break;
+                };
+                if occ_hi <= floor || top - occ_hi >= len {
                     break;
                 }
-                top = at;
+                top = occ_lo;
             }
             top.checked_sub(len)
                 .filter(|lo| *lo >= floor)
@@ -1117,15 +1396,27 @@ impl Memory {
             (0, false)
         };
         let start = range.start;
+        // 私有匿名映射采用按需缺页分配：仅登记区间元数据，首次触碰时逐页分配零页。
+        if file.is_none() && !shared {
+            self.lazy_anon
+                .get_mut()
+                .try_reserve(2)
+                .map_err(|_| ENOMEM)?;
+            self.sync_range(start, range.len(), true)?;
+            self.release(range.clone());
+            self.prune_range(range.clone());
+            self.insert_anon_area_reserved(range, flags);
+            return Ok(start);
+        }
         let count = range.len() / PAGE_SIZE;
         if count > mm::available_frames() && file.is_none() {
             return Err(ENOMEM);
         }
         let mut staged = Vec::new();
         staged.try_reserve_exact(count).map_err(|_| ENOMEM)?;
-        self.pages
+        self.lazy_anon
             .get_mut()
-            .try_reserve(count)
+            .try_reserve(1)
             .map_err(|_| ENOMEM)?;
         for addr in range.clone().step_by(PAGE_SIZE) {
             let vpn = VirtAddr(addr).floor();
@@ -1144,36 +1435,34 @@ impl Memory {
             } else {
                 PageFrame::zeroed()?
             };
-            staged.push(Page {
+            staged.push((
                 vpn,
-                flags,
-                frame,
-                text_reloc: false,
-            });
+                Page {
+                    flags,
+                    frame,
+                    text_reloc: false,
+                },
+            ));
         }
         // 页帧、Vec 容量和中间页表已经就绪。即使前面的分配或写回失败，旧映射仍在。
         self.sync_range(start, range.len(), true)?;
-        for page in &staged {
-            if !self.table.get_mut().prepare_user_leaf(page.vpn) {
-                self.prune_range(start..page.vpn.start_addr().0 + PAGE_SIZE);
+        for &(vpn, _) in &staged {
+            if !self.table.get_mut().prepare_user_leaf(vpn) {
+                self.prune_range(start..vpn.start_addr().0 + PAGE_SIZE);
                 return Err(ENOMEM);
             }
         }
         self.release(range);
-        let at = self
-            .pages
-            .get_mut()
-            .partition_point(|p| p.vpn.start_addr().0 < start);
-        for p in &staged {
+        for (vpn, p) in staged {
             if !flags.is_empty() && p.frame.present() {
                 assert!(self.table.get_mut().map(
-                    p.vpn,
+                    vpn,
                     p.frame.ppn(),
                     p.frame.pte_flags(flags) | Flags::U
                 ));
             }
+            self.pages.get_mut().insert(vpn, p);
         }
-        self.pages.get_mut().splice(at..at, staged);
         if flags.contains(Flags::X) {
             crate::hal::sync_instruction_cache();
         }
@@ -1185,23 +1474,23 @@ impl Memory {
         if revision == self.file_revision {
             return;
         }
-        for p in self.pages.get_mut().iter() {
+        for (&vpn, p) in self.pages.get_mut().iter() {
             if let PageFrame::Shared { page, .. } | PageFrame::FilePrivate { page, .. } = &p.frame {
                 let want = page.present() && !p.flags.is_empty();
                 let mapped = self
                     .table
                     .get_mut()
-                    .translate_va(p.vpn.start_addr())
+                    .translate_va(vpn.start_addr())
                     .is_some();
                 if want && !mapped {
                     assert!(self.table.get_mut().map(
-                        p.vpn,
+                        vpn,
                         p.frame.ppn(),
                         p.frame.pte_flags(p.flags) | Flags::U
                     ));
                 }
                 if !want && mapped {
-                    assert!(self.table.get_mut().unmap(p.vpn));
+                    assert!(self.table.get_mut().unmap(vpn));
                 }
             }
         }
@@ -1209,8 +1498,10 @@ impl Memory {
     }
 
     pub fn past_file_end(&self, address: usize) -> bool {
-        self.index(VirtAddr(address).floor())
-            .is_ok_and(|i| !self.pages.borrow()[i].frame.present())
+        self.pages
+            .borrow()
+            .get(&VirtAddr(address).floor())
+            .is_some_and(|p| !p.frame.present())
     }
 
     pub fn sync_range(&self, addr: usize, len: usize, holes_ok: bool) -> Result<()> {
@@ -1223,13 +1514,12 @@ impl Memory {
         }
         let first = addr / PAGE_SIZE;
         let last = end.div_ceil(PAGE_SIZE);
-        let pages = self.pages.borrow();
-        let lo = pages.partition_point(|p| p.vpn.0 < first);
-        let hi = pages.partition_point(|p| p.vpn.0 < last);
-        if !holes_ok && hi - lo != last - first {
+        let end_aligned = last * PAGE_SIZE;
+        if !holes_ok && !self.is_range_covered(addr, end_aligned) {
             return Err(ENOMEM);
         }
-        for p in &pages[lo..hi] {
+        let pages = self.pages.borrow();
+        for (_, p) in pages.range(VirtPageNum(first)..VirtPageNum(last)) {
             if let PageFrame::Shared { page, .. } = &p.frame {
                 page.flush()?;
             }
@@ -1245,6 +1535,10 @@ impl Memory {
         if !addr.is_multiple_of(PAGE_SIZE) || len == 0 {
             return Err(EINVAL);
         }
+        self.lazy_anon
+            .get_mut()
+            .try_reserve(1)
+            .map_err(|_| ENOMEM)?;
         self.sync_range(addr, len, true)?;
         self.release(addr..end);
         self.prune_range(addr..end);
@@ -1259,23 +1553,64 @@ impl Memory {
         let end = addr + len;
         let first = addr / PAGE_SIZE;
         let last = end.div_ceil(PAGE_SIZE);
-        for n in first..last {
-            let vpn = VirtPageNum(n);
-            let i = self.index(vpn).map_err(|_| ENOMEM)?;
-            let is_private = matches!(self.pages.get_mut()[i].frame, PageFrame::Private(_));
-            if is_private {
-                let fresh = PageFrame::zeroed()?;
-                let page = &mut self.pages.get_mut()[i];
-                page.frame = fresh;
-                if !page.flags.is_empty() {
+        let end_aligned = last * PAGE_SIZE;
+        let mut to_reclaim = Vec::new();
+        let mut to_zero_in_place = Vec::new();
+        {
+            let pages = self.pages.borrow();
+            for (&vpn, p) in pages.range(VirtPageNum(first)..VirtPageNum(last)) {
+                if matches!(p.frame, PageFrame::Private(_)) {
+                    if !p.text_reloc && !self.relocation_pages.contains(&vpn) {
+                        to_reclaim.try_reserve(1).map_err(|_| ENOMEM)?;
+                        to_reclaim.push((vpn, p.flags));
+                    } else {
+                        to_zero_in_place.try_reserve(1).map_err(|_| ENOMEM)?;
+                        to_zero_in_place.push(vpn);
+                    }
+                }
+            }
+        }
+        if !to_reclaim.is_empty() {
+            self.lazy_anon
+                .get_mut()
+                .try_reserve(to_reclaim.len())
+                .map_err(|_| ENOMEM)?;
+        }
+        let mut fresh_frames = Vec::new();
+        if !to_zero_in_place.is_empty() {
+            fresh_frames
+                .try_reserve_exact(to_zero_in_place.len())
+                .map_err(|_| ENOMEM)?;
+            for _ in 0..to_zero_in_place.len() {
+                fresh_frames.push(PageFrame::zeroed()?);
+            }
+        }
+        for (vpn, flags) in to_reclaim {
+            self.pages.get_mut().remove(&vpn);
+            if self
+                .table
+                .get_mut()
+                .translate_va(vpn.start_addr())
+                .is_some()
+            {
+                assert!(self.table.get_mut().unmap(vpn));
+            }
+            let va = vpn.start_addr().0;
+            self.insert_anon_area_reserved(va..va + PAGE_SIZE, flags);
+        }
+        for (vpn, fresh) in to_zero_in_place.into_iter().zip(fresh_frames) {
+            if let Some(p) = self.pages.get_mut().get_mut(&vpn) {
+                p.frame = fresh;
+                if !p.flags.is_empty() {
                     assert!(self.table.get_mut().map(
                         vpn,
-                        page.frame.ppn(),
-                        page.frame.pte_flags(page.flags) | Flags::U
+                        p.frame.ppn(),
+                        p.frame.pte_flags(p.flags) | Flags::U
                     ));
                 }
             }
         }
+        self.prune_range(addr..end_aligned);
         Ok(())
     }
 
@@ -1308,14 +1643,22 @@ impl Memory {
         let old_count = old_last - old_first;
         let new_count = new_len / PAGE_SIZE;
         // 校验旧区间完整映射并读取末尾页权限作为扩展页权限。
-        let mut tail_flags = Flags::R | Flags::W;
-        for n in old_first..old_last {
-            let i = self.index(VirtPageNum(n)).map_err(|_| EFAULT)?;
-            tail_flags = self.pages.borrow()[i].flags;
+        if !self.is_range_covered(old_addr, old_end) {
+            return Err(EFAULT);
         }
+        let last_vpn = VirtPageNum(old_last - 1);
+        let tail_flags = if let Some(p) = self.pages.borrow().get(&last_vpn) {
+            p.flags
+        } else {
+            self.anon_flags(last_vpn).ok_or(EFAULT)?
+        };
         let fixed = flags & MREMAP_FIXED != 0;
         if !fixed && new_len <= old_len {
             if new_len < old_len {
+                self.lazy_anon
+                    .get_mut()
+                    .try_reserve(1)
+                    .map_err(|_| ENOMEM)?;
                 self.sync_range(old_addr + new_len, old_len - new_len, true)?;
                 self.release(old_addr + new_len..old_end);
                 self.prune_range(old_addr + new_len..old_end);
@@ -1326,14 +1669,20 @@ impl Memory {
             let grow_end = old_addr.checked_add(new_len);
             let can_grow_in_place = grow_end.is_some_and(|ge| {
                 ge <= MMAP_END
-                    && !self
+                    && !self.range_overlaps_anon(old_end, ge)
+                    && self
                         .pages
                         .borrow()
-                        .iter()
-                        .any(|p| (old_end..ge).contains(&p.vpn.start_addr().0))
+                        .range(VirtPageNum(old_end / PAGE_SIZE)..VirtPageNum(ge / PAGE_SIZE))
+                        .next()
+                        .is_none()
             });
             if can_grow_in_place {
-                self.allocate(old_end..old_addr + new_len, tail_flags)?;
+                self.lazy_anon
+                    .get_mut()
+                    .try_reserve(1)
+                    .map_err(|_| ENOMEM)?;
+                self.insert_anon_area_reserved(old_end..old_addr + new_len, tail_flags);
                 return Ok(old_addr);
             }
             if flags & MREMAP_MAYMOVE == 0 {
@@ -1364,33 +1713,58 @@ impl Memory {
             range.start
         };
         let keep = old_count.min(new_count);
-        let extra = new_count.saturating_sub(old_count);
-        if extra > mm::available_frames() {
-            return Err(ENOMEM);
+        let keep_end = old_addr + keep * PAGE_SIZE;
+        // 预先收集需平移的懒匿名子区间与实体页目标 VPN，确保所有分配先于任何破坏性修改。
+        let mut moved_anon = Vec::new();
+        {
+            let areas = self.lazy_anon.borrow();
+            let mut ai = areas.partition_point(|a| a.range.end <= old_addr);
+            while ai < areas.len() && areas[ai].range.start < keep_end {
+                let lo = areas[ai].range.start.max(old_addr);
+                let hi = areas[ai].range.end.min(keep_end);
+                moved_anon.try_reserve(1).map_err(|_| ENOMEM)?;
+                moved_anon.push(AnonArea {
+                    range: dst_start + (lo - old_addr)..dst_start + (hi - old_addr),
+                    flags: areas[ai].flags,
+                });
+                ai += 1;
+            }
         }
-        let mut extra_frames = Vec::new();
-        extra_frames.try_reserve_exact(extra).map_err(|_| ENOMEM)?;
-        for _ in 0..extra {
-            extra_frames.push(PageFrame::zeroed()?);
+        let mut old_vpns = Vec::new();
+        let mut moved_vpns = Vec::new();
+        {
+            let pages = self.pages.borrow();
+            for (&vpn, _) in pages.range(VirtPageNum(old_first)..VirtPageNum(old_last)) {
+                old_vpns.try_reserve(1).map_err(|_| ENOMEM)?;
+                old_vpns.push(vpn);
+                let va = vpn.start_addr().0;
+                if va < keep_end {
+                    moved_vpns.try_reserve(1).map_err(|_| ENOMEM)?;
+                    moved_vpns.push(VirtAddr(dst_start + (va - old_addr)).floor());
+                }
+            }
         }
         let mut moved = Vec::new();
-        moved.try_reserve_exact(new_count).map_err(|_| ENOMEM)?;
-        self.pages
-            .get_mut()
-            .try_reserve(new_count)
+        moved
+            .try_reserve_exact(moved_vpns.len())
             .map_err(|_| ENOMEM)?;
-        // 参照 mmap 顺序：先完成旧尾部与固定目标区间的共享页写回，再分配目标叶表。
-        let keep_end = old_addr + keep * PAGE_SIZE;
+        self.lazy_anon
+            .get_mut()
+            .try_reserve(moved_anon.len() + 3)
+            .map_err(|_| ENOMEM)?;
+        // 参照 mmap 顺序：先完成旧尾部与固定目标区间的共享页写回，再为实体页分配目标叶表。
         if keep_end < old_end {
             self.sync_range(keep_end, old_end - keep_end, true)?;
         }
         if fixed {
             self.sync_range(dst_start, new_len, true)?;
         }
-        for i in 0..new_count {
-            let vpn = VirtAddr(dst_start + i * PAGE_SIZE).floor();
+        for (idx, &vpn) in moved_vpns.iter().enumerate() {
             if !self.table.get_mut().prepare_user_leaf(vpn) {
-                self.prune_range(dst_start..dst_start + (i + 1) * PAGE_SIZE);
+                for &prev in &moved_vpns[..=idx] {
+                    let va = prev.start_addr().0;
+                    self.prune_range(va..va + PAGE_SIZE);
+                }
                 return Err(ENOMEM);
             }
         }
@@ -1431,55 +1805,52 @@ impl Memory {
             }
             att.ranges = next;
         }
-        // 从旧区间无拷贝迁出页对象并解除旧 PTE 映射。
-        let lo = self
-            .pages
-            .get_mut()
-            .partition_point(|p| p.vpn.0 < old_first);
-        let hi = self.pages.get_mut().partition_point(|p| p.vpn.0 < old_last);
-        let drained: Vec<Page> = self.pages.get_mut().drain(lo..hi).collect();
+        // 从旧区间无拷贝迁出实体页并解除旧 PTE 映射。
         let mut any_exec = false;
-        for (i, mut p) in drained.into_iter().enumerate() {
+        for vpn in old_vpns {
+            let Some(p) = self.pages.get_mut().remove(&vpn) else {
+                continue;
+            };
+            let va = vpn.start_addr().0;
             if self
                 .table
                 .get_mut()
-                .translate_va(p.vpn.start_addr())
+                .translate_va(vpn.start_addr())
                 .is_some()
             {
-                assert!(self.table.get_mut().unmap(p.vpn));
+                assert!(self.table.get_mut().unmap(vpn));
             }
-            if i < keep {
-                let new_vpn = VirtAddr(dst_start + i * PAGE_SIZE).floor();
-                p.vpn = new_vpn;
+            if va < keep_end {
+                let new_vpn = VirtAddr(dst_start + (va - old_addr)).floor();
                 any_exec |= p.flags.contains(Flags::X);
-                moved.push(p);
+                moved.push((new_vpn, p));
             }
         }
-        for (j, frame) in extra_frames.into_iter().enumerate() {
-            let new_vpn = VirtAddr(dst_start + (keep + j) * PAGE_SIZE).floor();
-            any_exec |= tail_flags.contains(Flags::X);
-            moved.push(Page {
-                vpn: new_vpn,
-                frame,
-                flags: tail_flags,
-                text_reloc: false,
-            });
-        }
-        for p in &moved {
+        for (new_vpn, p) in moved {
             if !p.flags.is_empty() && p.frame.present() {
                 assert!(self.table.get_mut().map(
-                    p.vpn,
+                    new_vpn,
                     p.frame.ppn(),
                     p.frame.pte_flags(p.flags) | Flags::U
                 ));
             }
+            self.pages.get_mut().insert(new_vpn, p);
         }
-        let at = self
-            .pages
-            .get_mut()
-            .partition_point(|p| p.vpn.start_addr().0 < dst_start);
-        self.pages.get_mut().splice(at..at, moved);
+        // 平移懒匿名区间，并将扩展尾部按需登记为懒匿名区间。
+        self.remove_anon_range_reserved(old_addr..old_end);
+        for area in moved_anon {
+            self.insert_anon_area_reserved(area.range, area.flags);
+        }
+        if new_len > keep * PAGE_SIZE {
+            self.insert_anon_area_reserved(
+                dst_start + keep * PAGE_SIZE..dst_start + new_len,
+                tail_flags,
+            );
+        }
         self.prune_range(old_addr..old_end);
+        if fixed {
+            self.prune_range(dst_start..dst_start + new_len);
+        }
         if any_exec {
             crate::hal::sync_instruction_cache();
         }
@@ -1495,31 +1866,53 @@ impl Memory {
             .checked_add(len)
             .filter(|v| *v <= USER_END)
             .ok_or(ENOMEM)?;
-        let range = addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
-        for n in range.clone() {
-            let i = self.index(VirtPageNum(n)).map_err(|_| ENOMEM)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let first = addr / PAGE_SIZE;
+        let last = end.div_ceil(PAGE_SIZE);
+        let end_aligned = last * PAGE_SIZE;
+        if !self.is_range_covered(addr, end_aligned) {
+            return Err(ENOMEM);
+        }
+        let has_anon = self.range_overlaps_anon(addr, end_aligned);
+        if text_reloc && has_anon {
+            return Err(EACCES);
+        }
+        let mut page_count = 0usize;
+        {
             let pages = self.pages.borrow();
-            if text_reloc && !pages[i].text_reloc {
-                return Err(EACCES);
-            }
-            if prot & 2 != 0
-                && matches!(
-                    pages[i].frame,
-                    PageFrame::Shared {
-                        may_write: false,
-                        ..
-                    }
-                )
-            {
-                return Err(EACCES);
+            for (_, p) in pages.range(VirtPageNum(first)..VirtPageNum(last)) {
+                page_count += 1;
+                if text_reloc && !p.text_reloc {
+                    return Err(EACCES);
+                }
+                if prot & 2 != 0
+                    && matches!(
+                        p.frame,
+                        PageFrame::Shared {
+                            may_write: false,
+                            ..
+                        }
+                    )
+                {
+                    return Err(EACCES);
+                }
             }
         }
         if text_reloc {
             self.relocation_pages
-                .try_reserve(range.len())
+                .try_reserve(page_count)
                 .map_err(|_| ENOMEM)?;
         }
-        self.relocation_pages.retain(|vpn| !range.contains(&vpn.0));
+        if has_anon {
+            self.lazy_anon
+                .get_mut()
+                .try_reserve(2)
+                .map_err(|_| ENOMEM)?;
+        }
+        self.relocation_pages
+            .retain(|vpn| !(first..last).contains(&vpn.0));
         let mut flags = Flags::empty();
         if prot & 3 != 0 {
             flags |= Flags::R;
@@ -1530,29 +1923,30 @@ impl Memory {
         if prot & 4 != 0 && !text_reloc {
             flags |= Flags::X;
         }
-        for n in range {
+        let table = self.table.get_mut();
+        for (&vpn, page) in self
+            .pages
+            .get_mut()
+            .range_mut(VirtPageNum(first)..VirtPageNum(last))
+        {
             if text_reloc {
-                self.relocation_pages.push(VirtPageNum(n));
+                self.relocation_pages.push(vpn);
             }
-            let i = self.index(VirtPageNum(n)).map_err(|_| ENOMEM)?;
-            let page = &mut self.pages.get_mut()[i];
             if flags.is_empty() || !page.frame.present() {
-                if self
-                    .table
-                    .get_mut()
-                    .translate_va(page.vpn.start_addr())
-                    .is_some()
-                {
-                    assert!(self.table.get_mut().unmap(page.vpn));
+                if table.translate_va(vpn.start_addr()).is_some() {
+                    assert!(table.unmap(vpn));
                 }
             } else {
-                assert!(self.table.get_mut().map(
-                    page.vpn,
+                assert!(table.map(
+                    vpn,
                     page.frame.ppn(),
                     page.frame.pte_flags(flags) | Flags::U
                 ));
             }
             page.flags = flags;
+        }
+        if has_anon {
+            self.protect_anon_range_reserved(addr..end_aligned, flags);
         }
         if flags.contains(Flags::X) {
             crate::hal::sync_instruction_cache();
@@ -1615,6 +2009,31 @@ pub(super) fn check_user_memory() -> Result<()> {
         parent.write(start, &[17])?;
         assert_eq!(leaf(&parent, start).0, source);
         parent.munmap(start, end - start)?;
+        assert_eq!(mm::available_frames(), empty);
+
+        // 验证 128 MiB 私有匿名 mmap 按需缺页分配：登记零页帧、按需具象化、madvise 回收与完整归还。
+        let maps = FileMappings::default();
+        let big_len = 128 * 1024 * 1024;
+        let big_base = parent.mmap(
+            &maps,
+            None,
+            [
+                0,
+                big_len,
+                3,
+                super::abi::MAP_PRIVATE | super::abi::MAP_ANONYMOUS,
+                usize::MAX,
+                0,
+            ],
+        )?;
+        assert_eq!(mm::available_frames(), empty);
+        assert!(parent.anon_fault(big_base, false, true, false));
+        assert!(parent.anon_fault(big_base + 64 * 1024 * 1024, false, false, true));
+        assert_eq!(parent.pages.borrow().len(), 2);
+        parent.madvise_dontneed(big_base, big_len)?;
+        assert_eq!(parent.pages.borrow().len(), 0);
+        assert_eq!(mm::available_frames(), empty);
+        parent.munmap(big_base, big_len)?;
         assert_eq!(mm::available_frames(), empty);
     }
     assert_eq!(mm::available_frames(), before);

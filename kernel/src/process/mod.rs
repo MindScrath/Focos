@@ -1313,9 +1313,21 @@ impl Scheduler {
                         cause,
                         address,
                         instruction_page_fault,
+                        load_page_fault,
                         store_page_fault,
                     } => {
                         if store_page_fault && task.memory.borrow().write_fault(address) {
+                            task.usage.minor_faults += 1;
+                            continue;
+                        }
+                        if (instruction_page_fault || load_page_fault || store_page_fault)
+                            && task.memory.borrow().anon_fault(
+                                address,
+                                instruction_page_fault,
+                                load_page_fault,
+                                store_page_fault,
+                            )
+                        {
                             task.usage.minor_faults += 1;
                             continue;
                         }
@@ -1331,7 +1343,7 @@ impl Scheduler {
                             task.usage.minor_faults += 1;
                             continue;
                         }
-                        if !instruction_page_fault
+                        if (load_page_fault || store_page_fault)
                             && task
                                 .memory
                                 .borrow_mut()

@@ -170,6 +170,7 @@ pub enum UserEvent {
         cause: usize,
         address: usize,
         instruction_page_fault: bool,
+        load_page_fault: bool,
         store_page_fault: bool,
     },
 }
@@ -214,6 +215,7 @@ pub unsafe fn enter_user(ctx: &mut UserContext, satp: usize) -> UserEvent {
             cause,
             address: event.value,
             instruction_page_fault: cause == 12,
+            load_page_fault: cause == 13,
             store_page_fault: cause == 15,
         },
     }
