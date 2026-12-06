@@ -334,8 +334,13 @@ impl Fds {
         }
         Ok(closed)
     }
-    pub fn on_exec(&mut self) {
-        self.table.borrow_mut().close_cloexec();
+    pub fn on_exec(&mut self) -> alloc::vec::Vec<(usize, u64)> {
+        self.table
+            .borrow_mut()
+            .take_cloexec()
+            .into_iter()
+            .filter_map(|file| file.node().ok().map(|n| n.identity()))
+            .collect()
     }
     pub fn dup(&mut self, old: usize) -> Result<usize> {
         let file = self.get(old)?;

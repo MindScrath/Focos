@@ -355,7 +355,7 @@ impl Task {
             .next_signal()
             .is_some_and(|s| self.signal_action(s).flags & abi::SA_RESTART != 0);
         match wait {
-            Wait::Child(_) | Wait::Read(_) if restart => return,
+            Wait::Child(_) | Wait::Read(_) | Wait::FileLock { .. } if restart => return,
             Wait::Futex(f) if restart && f.deadline.is_none() => return,
             Wait::Pending(Pending::Write(w)) if w.written() > 0 => {
                 self.finish(w.written() as isize);

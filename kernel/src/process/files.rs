@@ -36,6 +36,32 @@ impl FileLocks {
             .find(|l| l.pid != pid && (write || l.write) && l.start <= end && start <= l.end)
     }
 
+    pub fn conflict_pids(
+        &self,
+        key: (usize, u64),
+        pid: usize,
+        write: bool,
+        start: u64,
+        end: u64,
+    ) -> Vec<usize> {
+        let map = self.entries.borrow();
+        let Some(list) = map.get(&key) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for l in list {
+            if l.pid != pid
+                && (write || l.write)
+                && l.start <= end
+                && start <= l.end
+                && !out.contains(&l.pid)
+            {
+                out.push(l.pid);
+            }
+        }
+        out
+    }
+
     pub fn set_lock(
         &self,
         key: (usize, u64),

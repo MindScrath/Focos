@@ -239,6 +239,10 @@ impl OpenFileDescription {
         self.fs.set_owner(self.ino, uid, gid)
     }
 
+    pub fn init_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        self.fs.init_owner(self.ino, uid, gid)
+    }
+
     pub fn stat(&self) -> Result<Metadata, FsError> {
         self.fs.stat(self.ino)
     }
@@ -379,6 +383,22 @@ impl<F: Clone> FdTable<F> {
         Self {
             slots: self.slots.clone(),
         }
+    }
+
+    /// 对应 `execve`：关闭所有带 `FD_CLOEXEC` 标志的描述符并返回被关闭的文件句柄。
+    pub fn take_cloexec(&mut self) -> Vec<F> {
+        let keys: Vec<usize> = self
+            .slots
+            .iter()
+            .filter_map(|(&fd, slot)| slot.cloexec.then_some(fd))
+            .collect();
+        let mut closed = Vec::with_capacity(keys.len());
+        for fd in keys {
+            if let Some(slot) = self.slots.remove(&fd) {
+                closed.push(slot.file);
+            }
+        }
+        closed
     }
 
     /// 对应 `execve`：关闭所有带 `FD_CLOEXEC` 标志的描述符。

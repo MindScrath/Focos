@@ -62,7 +62,7 @@ impl Scheduler {
             }
             nr::FCNTL => {
                 if matches!(b, 5..=7) {
-                    fcntl_record_lock(task, a, b, c)?
+                    return self.fcntl_record_lock(task, a, b, c);
                 } else {
                     task.fds.fcntl(a, b, c)?
                 }
@@ -106,12 +106,12 @@ impl Scheduler {
                     )
                     .map_err(FsError::to_errno)?;
                 if task.creds.euid != 0 || task.creds.egid != 0 {
-                    let _ = task.files.vfs.set_owner(
+                    let _ = task.files.vfs.init_owner(
                         "/",
                         &path,
                         false,
-                        Some(task.creds.euid),
-                        Some(task.creds.egid),
+                        task.creds.euid,
+                        task.creds.egid,
                     );
                 }
                 0
@@ -157,12 +157,12 @@ impl Scheduler {
                     .symlink("/", &target, &name)
                     .map_err(FsError::to_errno)?;
                 if task.creds.euid != 0 || task.creds.egid != 0 {
-                    let _ = task.files.vfs.set_owner(
+                    let _ = task.files.vfs.init_owner(
                         "/",
                         &name,
                         false,
-                        Some(task.creds.euid),
-                        Some(task.creds.egid),
+                        task.creds.euid,
+                        task.creds.egid,
                     );
                 }
                 0
@@ -594,7 +594,7 @@ impl Scheduler {
                     && let Ok(file) = task.fds.get(fd)
                     && let Ok(node) = file.node()
                 {
-                    let _ = node.set_owner(Some(task.creds.euid), Some(task.creds.egid));
+                    let _ = node.init_owner(task.creds.euid, task.creds.egid);
                 }
                 fd
             }
@@ -1424,7 +1424,9 @@ impl Scheduler {
                     action.handler == 1
                 });
                 task.fds = task.fds.fork_copy();
-                task.fds.on_exec();
+                for key in task.fds.on_exec() {
+                    task.files.locks.release_inode(task.tgid, key);
+                }
                 return Ok(Action::Exec);
             }
             nr::MMAP => {
@@ -2541,78 +2543,152 @@ fn check_chown_perm(
     Ok(())
 }
 
-fn fcntl_record_lock(task: &Task, fd: usize, cmd: usize, arg: usize) -> Result<usize> {
-    let file = task.fds.get(fd)?;
-    if file.is_path_only() {
-        return Err(EBADF);
+impl Scheduler {
+    fn file_lock_deadlocks(
+        &self,
+        locks: &super::files::FileLocks,
+        requester: usize,
+        key: (usize, u64),
+        write: bool,
+        start: u64,
+        end: u64,
+    ) -> bool {
+        let mut visited = alloc::collections::BTreeSet::new();
+        let mut stack = Vec::new();
+        for pid in locks.conflict_pids(key, requester, write, start, end) {
+            if visited.insert(pid) {
+                stack.push(pid);
+            }
+        }
+        while let Some(holder) = stack.pop() {
+            for (task, wait) in &self.blocked {
+                if task.tgid != holder {
+                    continue;
+                }
+                if let Wait::FileLock {
+                    key: wk,
+                    l_type,
+                    start: ws,
+                    end: we,
+                } = *wait
+                {
+                    for next in locks.conflict_pids(wk, holder, l_type == 1, ws, we) {
+                        if next == requester {
+                            return true;
+                        }
+                        if visited.insert(next) {
+                            stack.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
-    let node = file.node().map_err(|_| EINVAL)?;
-    let meta = node.stat().map_err(FsError::to_errno)?;
-    let mut buf = [0u8; 32];
-    task.memory.borrow().read(arg, &mut buf)?;
-    let l_type = i16::from_le_bytes(buf[0..2].try_into().unwrap());
-    let l_whence = i16::from_le_bytes(buf[2..4].try_into().unwrap());
-    let l_start = i64::from_le_bytes(buf[8..16].try_into().unwrap());
-    let l_len = i64::from_le_bytes(buf[16..24].try_into().unwrap());
-    if !matches!(l_type, 0..=2) || !matches!(l_whence, 0..=2) {
-        return Err(EINVAL);
-    }
-    let base: i128 = match l_whence {
-        0 => 0,
-        1 => i128::from(node.offset()),
-        2 => i128::from(meta.size),
-        _ => unreachable!(),
-    };
-    let mut start = base + i128::from(l_start);
-    let end = if l_len < 0 {
-        let e = start - 1;
-        start += i128::from(l_len);
-        e
-    } else if l_len == 0 {
-        i128::from(u64::MAX)
-    } else {
-        start + i128::from(l_len) - 1
-    };
-    if start < 0 || start > i128::from(i64::MAX) || end < start {
-        return Err(EINVAL);
-    }
-    if l_len != 0 && end > i128::from(i64::MAX) {
-        return Err(EOVERFLOW);
-    }
-    let key = node.identity();
-    if cmd == 5 {
-        // F_GETLK
-        if l_type == 2 {
+
+    fn fcntl_record_lock(&self, task: &Task, fd: usize, cmd: usize, arg: usize) -> Result<Action> {
+        let file = task.fds.get(fd)?;
+        if file.is_path_only() {
+            return Err(EBADF);
+        }
+        let node = file.node().map_err(|_| EINVAL)?;
+        let meta = node.stat().map_err(FsError::to_errno)?;
+        let mut buf = [0u8; 32];
+        task.memory.borrow().read(arg, &mut buf)?;
+        let l_type = i16::from_le_bytes(buf[0..2].try_into().unwrap());
+        let l_whence = i16::from_le_bytes(buf[2..4].try_into().unwrap());
+        let l_start = i64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let l_len = i64::from_le_bytes(buf[16..24].try_into().unwrap());
+        if !matches!(l_type, 0..=2) || !matches!(l_whence, 0..=2) {
             return Err(EINVAL);
         }
-        if let Some(c) =
-            task.files
-                .locks
-                .find_conflict(key, task.tgid, l_type == 1, start as u64, end as u64)
-        {
-            let c_type: i16 = if c.write { 1 } else { 0 };
-            let c_len: i64 = if c.end == u64::MAX {
-                0
-            } else {
-                (c.end - c.start + 1) as i64
-            };
-            buf[0..2].copy_from_slice(&c_type.to_le_bytes());
-            buf[2..4].copy_from_slice(&0i16.to_le_bytes());
-            buf[8..16].copy_from_slice(&(c.start as i64).to_le_bytes());
-            buf[16..24].copy_from_slice(&c_len.to_le_bytes());
-            buf[24..28].copy_from_slice(&(c.pid as i32).to_le_bytes());
+        let base: i128 = match l_whence {
+            0 => 0,
+            1 => i128::from(node.offset()),
+            2 => i128::from(meta.size),
+            _ => unreachable!(),
+        };
+        let mut start = base + i128::from(l_start);
+        let end = if l_len < 0 {
+            let e = start - 1;
+            start += i128::from(l_len);
+            e
+        } else if l_len == 0 {
+            i128::from(u64::MAX)
         } else {
-            buf[0..2].copy_from_slice(&2i16.to_le_bytes()); // F_UNLCK
+            start + i128::from(l_len) - 1
+        };
+        if start < 0 || start > i128::from(i64::MAX) || end < start {
+            return Err(EINVAL);
         }
-        task.memory.borrow().write(arg, &buf)?;
-        return Ok(0);
+        if l_len != 0 && end > i128::from(i64::MAX) {
+            return Err(EOVERFLOW);
+        }
+        let key = node.identity();
+        if cmd == 5 {
+            // F_GETLK
+            if l_type == 2 {
+                return Err(EINVAL);
+            }
+            if let Some(c) = task.files.locks.find_conflict(
+                key,
+                task.tgid,
+                l_type == 1,
+                start as u64,
+                end as u64,
+            ) {
+                let c_type: i16 = if c.write { 1 } else { 0 };
+                let c_len: i64 = if c.end == u64::MAX {
+                    0
+                } else {
+                    (c.end - c.start + 1) as i64
+                };
+                buf[0..2].copy_from_slice(&c_type.to_le_bytes());
+                buf[2..4].copy_from_slice(&0i16.to_le_bytes());
+                buf[8..16].copy_from_slice(&(c.start as i64).to_le_bytes());
+                buf[16..24].copy_from_slice(&c_len.to_le_bytes());
+                buf[24..28].copy_from_slice(&(c.pid as i32).to_le_bytes());
+            } else {
+                buf[0..2].copy_from_slice(&2i16.to_le_bytes()); // F_UNLCK
+            }
+            task.memory.borrow().write(arg, &buf)?;
+            return Ok(Action::Return(0));
+        }
+        if (l_type == 0 && !file.can_read()) || (l_type == 1 && !file.can_write()) {
+            return Err(EBADF);
+        }
+        if cmd == 7 {
+            // F_SETLKW: 遇冲突检测死锁环（EDEADLK），否则阻塞直到锁释放或信号中断（EINTR）。
+            match task
+                .files
+                .locks
+                .set_lock(key, task.tgid, l_type, start as u64, end as u64)
+            {
+                Ok(()) => return Ok(Action::Return(0)),
+                Err(EAGAIN) => {
+                    if self.file_lock_deadlocks(
+                        &task.files.locks,
+                        task.tgid,
+                        key,
+                        l_type == 1,
+                        start as u64,
+                        end as u64,
+                    ) {
+                        return Err(EDEADLK);
+                    }
+                    return Ok(Action::Block(Wait::FileLock {
+                        key,
+                        l_type,
+                        start: start as u64,
+                        end: end as u64,
+                    }));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        task.files
+            .locks
+            .set_lock(key, task.tgid, l_type, start as u64, end as u64)?;
+        Ok(Action::Return(0))
     }
-    if (l_type == 0 && !file.can_read()) || (l_type == 1 && !file.can_write()) {
-        return Err(EBADF);
-    }
-    // F_SETLKW（cmd == 7）当前单核实现与 F_SETLK 相同，冲突时返回 EAGAIN 避免阻塞死锁。
-    task.files
-        .locks
-        .set_lock(key, task.tgid, l_type, start as u64, end as u64)?;
-    Ok(0)
 }

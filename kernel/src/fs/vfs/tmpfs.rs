@@ -316,21 +316,35 @@ impl Filesystem for TmpFs {
         let mut inner = self.inner.lock();
         let now = inner.now_sec();
         let node = inner.node_mut(ino)?;
-        let changed = uid.is_some() || gid.is_some();
+        if uid.is_none() && gid.is_none() {
+            return Ok(());
+        }
         if let Some(u) = uid {
             node.uid = u;
         }
         if let Some(g) = gid {
             node.gid = g;
         }
-        // Linux chown(2): 修改普通文件属主/属组时清除 S_ISUID；若含组执行位则同时清除 S_ISGID。
-        if changed && node.kind() == NodeKind::RegularFile && node.mode & 0o111 != 0 {
+        // Linux chown(2): 修改普通文件属主/属组时始终清除 S_ISUID；
+        // 仅当存在组执行位（S_IXGRP）时才清除 S_ISGID。
+        if node.kind() == NodeKind::RegularFile {
             node.mode &= !0o4000;
             if node.mode & 0o010 != 0 {
                 node.mode &= !0o2000;
             }
         }
         node.ctime = now;
+        Ok(())
+    }
+
+    fn init_owner(&self, ino: u64, uid: u32, gid: u32) -> Result<(), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let mut inner = self.inner.lock();
+        let node = inner.node_mut(ino)?;
+        node.uid = uid;
+        node.gid = gid;
         Ok(())
     }
 
@@ -826,5 +840,48 @@ impl Filesystem for TmpFs {
 
     fn sync(&self) -> Result<(), FsError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicI64, Ordering};
+
+    #[test]
+    fn tmpfs_set_owner_and_init_owner_semantics() {
+        static CLOCK_SEC: AtomicI64 = AtomicI64::new(100);
+        CLOCK_SEC.store(100, Ordering::SeqCst);
+        let fs = TmpFs::with_clock(50, FsClock::new(|| (CLOCK_SEC.load(Ordering::SeqCst), 0)));
+        let root = fs.root_inode();
+
+        // 无执行位的 S_ISUID（0o4644）：(-1, -1) 不改 ctime/mode，chown 后清 S_ISUID。
+        let f = fs.create_file(root, "f", 0o4644).unwrap();
+        assert_eq!(f.ctime, 100);
+        CLOCK_SEC.store(200, Ordering::SeqCst);
+        fs.set_owner(f.ino, None, None).unwrap();
+        let st0 = fs.stat(f.ino).unwrap();
+        assert_eq!((st0.mode & 0o7777, st0.ctime), (0o4644, 100));
+
+        fs.set_owner(f.ino, Some(500), Some(501)).unwrap();
+        let st1 = fs.stat(f.ino).unwrap();
+        assert_eq!(
+            (st1.mode & 0o7777, st1.uid, st1.gid, st1.ctime),
+            (0o0644, 500, 501, 200)
+        );
+
+        // S_ISGID 仅在含组执行位（0o010）时清除。
+        fs.set_mode(f.ino, 0o2644).unwrap();
+        fs.set_owner(f.ino, Some(500), Some(502)).unwrap();
+        assert_eq!(fs.stat(f.ino).unwrap().mode & 0o7777, 0o2644);
+        fs.set_mode(f.ino, 0o2654).unwrap();
+        fs.set_owner(f.ino, Some(500), Some(503)).unwrap();
+        assert_eq!(fs.stat(f.ino).unwrap().mode & 0o7777, 0o0654);
+
+        // init_owner 保留新建文件的 S_ISUID/S_ISGID。
+        let f2 = fs.create_file(root, "f2", 0o6755).unwrap();
+        fs.init_owner(f2.ino, 600, 601).unwrap();
+        let st2 = fs.stat(f2.ino).unwrap();
+        assert_eq!((st2.mode & 0o7777, st2.uid, st2.gid), (0o6755, 600, 601));
     }
 }

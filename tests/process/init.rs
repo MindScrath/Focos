@@ -952,6 +952,8 @@ fn check_vfat_mount() {
     );
     assert!(fd >= 0);
     let fd = fd as usize;
+    // 可写 FAT32 不支持属主更新，fchown 应返回 ENOSYS (-38) 而非静默成功。
+    assert_eq!(call(55, fd, 1000, 1000), -38);
     let payload = [0x4bu8; 1200];
     assert_eq!(write(fd, &payload), 1200);
     let map = syscall(222, [0, 4096, 3, 1, fd, 0]);
@@ -996,6 +998,8 @@ fn check_vfat_mount() {
         ],
     );
     assert!(rfd >= 0);
+    // 只读 FAT32 上 fchown 优先返回 EROFS (-30)。
+    assert_eq!(call(55, rfd as usize, 1000, 1000), -30);
     let mut readback = [0u8; 1200];
     assert_eq!(read(rfd as usize, &mut readback), 1200);
     assert_eq!(readback[0], b'V');
@@ -1713,7 +1717,7 @@ fn check_m2_runtime_extras() {
     assert_eq!(call(57, mfd_a as usize, 0, 0), 0);
     assert_eq!(call(57, mfd_b as usize, 0, 0), 0);
 
-    // 9. TmpFs fchown 持久化 uid/gid 与清除 SUID/SGID、非 root access 权限、fcntl 记录锁。
+    // 9. TmpFs 内存属主更新与 SUID/SGID 清除边界、非 root 新建保留特权位、fcntl 记录锁与 F_SETLKW 阻塞唤醒。
     let chfd = syscall(
         56,
         [
@@ -1726,14 +1730,39 @@ fn check_m2_runtime_extras() {
         ],
     );
     assert!(chfd >= 0);
-    assert_eq!(call(52, chfd as usize, 0o6770, 0), 0); // fchmod 06770
-    assert_eq!(call(55, chfd as usize, 700, 701), 0); // fchown(700, 701)
+    // 无执行位 0o4644：fchown(-1, -1) 不清除 S_ISUID；修改属主后应清除 S_ISUID。
+    assert_eq!(call(52, chfd as usize, 0o4644, 0), 0);
+    assert_eq!(
+        call(55, chfd as usize, u32::MAX as usize, u32::MAX as usize),
+        0
+    );
     let mut cst = [0u8; 128];
+    assert_eq!(call(80, chfd as usize, cst.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(
+        u32::from_le_bytes(cst[16..20].try_into().unwrap()) & 0o7777,
+        0o4644
+    );
+    assert_eq!(call(55, chfd as usize, 700, 701), 0); // fchown(700, 701)
     assert_eq!(call(80, chfd as usize, cst.as_mut_ptr() as usize, 0), 0);
     let cmode = u32::from_le_bytes(cst[16..20].try_into().unwrap());
     let cuid = u32::from_le_bytes(cst[24..28].try_into().unwrap());
     let cgid = u32::from_le_bytes(cst[28..32].try_into().unwrap());
-    assert_eq!((cmode & 0o7777, cuid, cgid), (0o0770, 700, 701));
+    assert_eq!((cmode & 0o7777, cuid, cgid), (0o0644, 700, 701));
+    // 0o2644 无组执行位保留 S_ISGID；0o6770 含组执行位同时清除 S_ISUID 与 S_ISGID。
+    assert_eq!(call(52, chfd as usize, 0o2644, 0), 0);
+    assert_eq!(call(55, chfd as usize, 700, 702), 0);
+    assert_eq!(call(80, chfd as usize, cst.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(
+        u32::from_le_bytes(cst[16..20].try_into().unwrap()) & 0o7777,
+        0o2644
+    );
+    assert_eq!(call(52, chfd as usize, 0o6770, 0), 0);
+    assert_eq!(call(55, chfd as usize, 700, 701), 0);
+    assert_eq!(call(80, chfd as usize, cst.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(
+        u32::from_le_bytes(cst[16..20].try_into().unwrap()) & 0o7777,
+        0o0770
+    );
     // fcntl(F_SETLK) 跨进程锁冲突检测与释放
     let mut flk = [0u8; 32];
     flk[0..2].copy_from_slice(&1i16.to_le_bytes()); // F_WRLCK
@@ -1751,6 +1780,7 @@ fn check_m2_runtime_extras() {
         assert_eq!(i32::from_le_bytes(q[24..28].try_into().unwrap()), me_pid);
         // 降权后对 0o444 文件检查 W_OK 应返回 EACCES
         assert_eq!(call(52, chfd as usize, 0o444, 0), 0);
+        assert_eq!(call(149, 65534, 65534, 65534), 0);
         assert_eq!(call(147, 65534, 65534, 65534), 0);
         assert_eq!(
             syscall(
@@ -1759,6 +1789,31 @@ fn check_m2_runtime_extras() {
             ),
             -13
         );
+        // 非 root openat(O_CREAT, 0o4755) 应继承 euid/egid 且保留 S_ISUID 位
+        let sfd = syscall(
+            56,
+            [
+                CWD,
+                c"/tmp/nobody-suid".as_ptr() as usize,
+                0o102,
+                0o4755,
+                0,
+                0,
+            ],
+        );
+        assert!(sfd >= 0);
+        let mut sst = [0u8; 128];
+        assert_eq!(call(80, sfd as usize, sst.as_mut_ptr() as usize, 0), 0);
+        assert_eq!(
+            (
+                u32::from_le_bytes(sst[16..20].try_into().unwrap()) & 0o7777,
+                u32::from_le_bytes(sst[24..28].try_into().unwrap()),
+                u32::from_le_bytes(sst[28..32].try_into().unwrap()),
+            ),
+            (0o4755, 65534, 65534)
+        );
+        assert_eq!(call(57, sfd as usize, 0, 0), 0);
+        assert_eq!(call(35, CWD, c"/tmp/nobody-suid".as_ptr() as usize, 0), 0);
         // 非 root mkdir 应继承 euid/egid，本人可 fchmodat
         assert_eq!(
             call(34, CWD, c"/tmp/nobody-dir".as_ptr() as usize, 0o700),
@@ -1775,6 +1830,46 @@ fn check_m2_runtime_extras() {
         exit(0);
     }
     assert_eq!(wait(lk_child), 0);
+    // F_SETLKW 阻塞等待：先测信号中断返回 EINTR (-4)，再测父进程释放锁后唤醒成功。
+    let mut sync_pipe = [0i32; 2];
+    assert_eq!(call(59, sync_pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let lkw_child = fork();
+    if lkw_child == 0 {
+        assert_eq!(call(57, sync_pipe[0] as usize, 0, 0), 0);
+        // 安装不带 SA_RESTART 的 SIGUSR1 处理函数，验证 F_SETLKW 返回 EINTR。
+        let act = [record_signal as *const () as usize, 4, 0];
+        assert_eq!(syscall(134, [10, act.as_ptr() as usize, 0, 8, 0, 0]), 0);
+        assert_eq!(write(sync_pipe[1] as usize, b"1"), 1);
+        let mut q = [0u8; 32];
+        q[0..2].copy_from_slice(&1i16.to_le_bytes()); // F_WRLCK
+        q[16..24].copy_from_slice(&16i64.to_le_bytes());
+        assert_eq!(call(25, chfd as usize, 7, q.as_ptr() as usize), -4); // EINTR
+        assert_eq!(write(sync_pipe[1] as usize, b"2"), 1);
+        // 再次阻塞等待，父进程释放锁后应成功获取并返回 0。
+        assert_eq!(call(25, chfd as usize, 7, q.as_ptr() as usize), 0);
+        assert_eq!(call(57, sync_pipe[1] as usize, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(call(57, sync_pipe[1] as usize, 0, 0), 0);
+    let mut tok = [0u8; 1];
+    assert_eq!(read(sync_pipe[0] as usize, &mut tok), 1);
+    assert_eq!(tok, [b'1']);
+    // 稍作等待确保子进程进入 Wait::FileLock 后发送 SIGUSR1 中断。
+    let ts = [0i64, 20_000_000i64];
+    assert_eq!(call(101, ts.as_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(129, lkw_child as usize, 10, 0), 0);
+    assert_eq!(read(sync_pipe[0] as usize, &mut tok), 1);
+    assert_eq!(tok, [b'2']);
+    assert_eq!(call(101, ts.as_ptr() as usize, 0, 0), 0);
+    // 释放父进程持有的锁，唤醒子进程的 F_SETLKW。
+    let mut unlk = [0u8; 32];
+    unlk[0..2].copy_from_slice(&2i16.to_le_bytes()); // F_UNLCK
+    unlk[16..24].copy_from_slice(&16i64.to_le_bytes());
+    assert_eq!(call(25, chfd as usize, 6, unlk.as_ptr() as usize), 0);
+    assert_eq!(wait(lkw_child), 0);
+    assert_eq!(call(57, sync_pipe[0] as usize, 0, 0), 0);
+    // 重新加锁以测试后续 EOVERFLOW 与 close_range 释放。
+    assert_eq!(call(25, chfd as usize, 6, flk.as_ptr() as usize), 0);
     // fcntl(F_SETLK) 结束偏移溢出 i64::MAX 应返回 EOVERFLOW (-75)
     let mut ovf = [0u8; 32];
     ovf[0..2].copy_from_slice(&1i16.to_le_bytes());
@@ -1785,15 +1880,86 @@ fn check_m2_runtime_extras() {
     assert_eq!(call(436, chfd as usize, chfd as usize, 0), 0);
     let chfd2 = syscall(56, [CWD, c"/tmp/chown-test".as_ptr() as usize, 2, 0, 0, 0]);
     assert!(chfd2 >= 0);
-    let lk_after = fork();
-    if lk_after == 0 {
-        let mut q = [0u8; 32];
-        q[0..2].copy_from_slice(&1i16.to_le_bytes());
-        q[16..24].copy_from_slice(&16i64.to_le_bytes());
-        assert_eq!(call(25, chfd2 as usize, 6, q.as_ptr() as usize), 0);
+    // execve 关闭带 FD_CLOEXEC 的持锁 fd 时，子进程尚未退出即应释放记录锁。
+    let mut p_up = [0i32; 2];
+    let mut p_dn = [0i32; 2];
+    assert_eq!(call(59, p_up.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(59, p_dn.as_mut_ptr() as usize, 0, 0), 0);
+    let exec_lk = fork();
+    if exec_lk == 0 {
+        assert_eq!(call(57, p_up[0] as usize, 0, 0), 0);
+        assert_eq!(call(57, p_dn[1] as usize, 0, 0), 0);
+        assert_eq!(call(24, p_dn[0] as usize, 0, 0), 0);
+        assert_eq!(call(24, p_up[1] as usize, 1, 0), 1);
+        assert_eq!(call(57, p_dn[0] as usize, 0, 0), 0);
+        assert_eq!(call(57, p_up[1] as usize, 0, 0), 0);
+        let cfd = syscall(
+            56,
+            [
+                CWD,
+                c"/tmp/chown-test".as_ptr() as usize,
+                2 | 0x80000, // O_RDWR | O_CLOEXEC
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(cfd >= 0);
+        assert_eq!(call(25, cfd as usize, 6, flk.as_ptr() as usize), 0);
+        let name = c"/init".as_ptr() as usize;
+        let argv = [name, c"exec-lock".as_ptr() as usize, 0];
+        call(221, name, argv.as_ptr() as usize, 0);
+        exit(115);
+    }
+    assert_eq!(call(57, p_up[1] as usize, 0, 0), 0);
+    assert_eq!(call(57, p_dn[0] as usize, 0, 0), 0);
+    let mut ready = [0u8; 1];
+    assert_eq!(read(p_up[0] as usize, &mut ready), 1);
+    assert_eq!(ready, [b'R']);
+    // 此时 exec_lk 仍在运行，但 FD_CLOEXEC 已在 execve 时关闭，父进程应可立即获锁。
+    assert_eq!(call(25, chfd2 as usize, 6, flk.as_ptr() as usize), 0);
+    assert_eq!(call(25, chfd2 as usize, 6, unlk.as_ptr() as usize), 0);
+    assert_eq!(write(p_dn[1] as usize, b"G"), 1);
+    assert_eq!(wait(exec_lk), 0);
+    assert_eq!(call(57, p_up[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, p_dn[1] as usize, 0, 0), 0);
+    // F_SETLKW 跨进程死锁环检测应返回 EDEADLK (-35)。
+    let chfd3 = syscall(
+        56,
+        [
+            CWD,
+            c"/tmp/chown-test-2".as_ptr() as usize,
+            0o102,
+            0o660,
+            0,
+            0,
+        ],
+    );
+    assert!(chfd3 >= 0);
+    assert_eq!(call(25, chfd2 as usize, 6, flk.as_ptr() as usize), 0);
+    let mut dl_p = [0i32; 2];
+    assert_eq!(call(59, dl_p.as_mut_ptr() as usize, 0, 0), 0);
+    let dl_child = fork();
+    if dl_child == 0 {
+        assert_eq!(call(57, dl_p[0] as usize, 0, 0), 0);
+        assert_eq!(call(25, chfd3 as usize, 6, flk.as_ptr() as usize), 0);
+        assert_eq!(write(dl_p[1] as usize, b"L"), 1);
+        // 阻塞等待父进程持有的 chfd2 锁。
+        assert_eq!(call(25, chfd2 as usize, 7, flk.as_ptr() as usize), 0);
+        assert_eq!(call(57, dl_p[1] as usize, 0, 0), 0);
         exit(0);
     }
-    assert_eq!(wait(lk_after), 0);
+    assert_eq!(call(57, dl_p[1] as usize, 0, 0), 0);
+    let mut dl_tok = [0u8; 1];
+    assert_eq!(read(dl_p[0] as usize, &mut dl_tok), 1);
+    assert_eq!(dl_tok, [b'L']);
+    assert_eq!(call(101, ts.as_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(25, chfd3 as usize, 7, flk.as_ptr() as usize), -35); // EDEADLK
+    assert_eq!(call(25, chfd2 as usize, 6, unlk.as_ptr() as usize), 0);
+    assert_eq!(wait(dl_child), 0);
+    assert_eq!(call(57, dl_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, chfd3 as usize, 0, 0), 0);
+    assert_eq!(call(35, CWD, c"/tmp/chown-test-2".as_ptr() as usize, 0), 0);
     assert_eq!(call(57, chfd2 as usize, 0, 0), 0);
     assert_eq!(call(35, CWD, c"/tmp/chown-test".as_ptr() as usize, 0), 0);
 }
@@ -2359,6 +2525,12 @@ extern "C" fn start(stack: *const usize) -> ! {
                 assert_eq!(call(278, bytes.as_mut_ptr() as usize, 8, 0), -38);
                 assert_eq!(bytes, [0xa5; 8]);
                 write(1, b"user: seedless auxv and getrandom PASS\n");
+                exit(0);
+            }
+            b"exec-lock" => {
+                assert_eq!(write(1, b"R"), 1);
+                let mut ack = [0u8; 1];
+                assert_eq!(read(0, &mut ack), 1);
                 exit(0);
             }
             _ => {}

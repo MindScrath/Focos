@@ -394,6 +394,63 @@ impl<D: BlockDevice> Ext4Fs<D> {
         Ok(())
     }
 
+    pub fn set_owner(
+        &mut self,
+        ino: u32,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let num = inode_num(ino)?;
+        let current = self.inner.inode(num)?;
+        if uid.is_none() && gid.is_none() {
+            return Ok(());
+        }
+        let new_uid = uid.unwrap_or(current.uid);
+        let new_gid = gid.unwrap_or(current.gid);
+        let orig_mode = current.mode & 0o7777;
+        let mut target_mode = orig_mode;
+        if Ext4NodeKind::from(current.file_type()) == Ext4NodeKind::RegularFile {
+            target_mode &= !0o4000;
+            if target_mode & 0o010 != 0 {
+                target_mode &= !0o2000;
+            }
+        }
+        let updated = self.inner.update_inode_metadata(
+            num,
+            InodeMetadataUpdate {
+                owner: Some((new_uid, new_gid)),
+                ..Default::default()
+            },
+        )?;
+        // rsext4 在更新 owner 时会无条件清除 S_ISUID|S_ISGID；若按 POSIX 应保留（如无组执行位或目录），恢复目标 mode。
+        if updated.mode & 0o7777 != target_mode {
+            self.set_mode(ino, target_mode)?;
+        }
+        Ok(())
+    }
+
+    pub fn init_owner(&mut self, ino: u32, uid: u32, gid: u32) -> Result<(), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let num = inode_num(ino)?;
+        let orig_mode = self.inner.inode(num)?.mode & 0o7777;
+        let updated = self.inner.update_inode_metadata(
+            num,
+            InodeMetadataUpdate {
+                owner: Some((uid, gid)),
+                ..Default::default()
+            },
+        )?;
+        if updated.mode & 0o7777 != orig_mode {
+            self.set_mode(ino, orig_mode)?;
+        }
+        Ok(())
+    }
+
     pub fn sectors_read(&self) -> u64 {
         self.counters.sectors_read.load(Ordering::Relaxed)
     }
@@ -898,5 +955,71 @@ mod tests {
 
         let blank = OwnedDisk::new(4 * 1024 * 1024);
         assert_eq!(Ext4Fs::mount(blank).err(), Some(FsError::Corrupted));
+    }
+
+    #[test]
+    fn ext4_set_owner_and_init_owner() {
+        use core::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
+        static NOW_SEC: AtomicI64 = AtomicI64::new(1_700_000_100);
+        NOW_SEC.store(1_700_000_100, AtomicOrdering::SeqCst);
+        let clock = FsClock::new(|| (NOW_SEC.load(AtomicOrdering::SeqCst), 0));
+
+        let mut backing = vec![0u8; 32 * 1024 * 1024];
+        let ino;
+        let init_ino;
+        {
+            let disk = MemoryDisk::new(&mut backing).unwrap();
+            let disk = Ext4Fs::format(disk).unwrap();
+            let mut fs = Ext4Fs::mount_with_clock(disk, clock, false).unwrap();
+            let root = fs.root_inode();
+
+            // 1. 普通文件无执行位 0o4644：(-1, -1) 不改 ctime/mode；修改属主时应清除 S_ISUID。
+            let f = fs.create_file(root, "suid_noexec", 0o4644).unwrap();
+            ino = f.ino;
+            let ctime0 = fs.stat(ino).unwrap().ctime;
+            NOW_SEC.store(1_700_000_200, AtomicOrdering::SeqCst);
+            fs.set_owner(ino, None, None).unwrap();
+            let st0 = fs.stat(ino).unwrap();
+            assert_eq!(
+                (st0.mode & 0o7777, st0.uid, st0.gid, st0.ctime),
+                (0o4644, 0, 0, ctime0)
+            );
+
+            fs.set_owner(ino, Some(1000), Some(1001)).unwrap();
+            let st1 = fs.stat(ino).unwrap();
+            assert_eq!((st1.mode & 0o7777, st1.uid, st1.gid), (0o0644, 1000, 1001));
+            assert!(st1.ctime >= 1_700_000_200);
+
+            // 2. S_ISGID 在无组执行位（0o2644）时保留，含组执行位（0o2654）时清除。
+            fs.set_mode(ino, 0o2644).unwrap();
+            fs.set_owner(ino, Some(1000), Some(1002)).unwrap();
+            assert_eq!(fs.stat(ino).unwrap().mode & 0o7777, 0o2644);
+            fs.set_mode(ino, 0o2654).unwrap();
+            fs.set_owner(ino, Some(1000), Some(1003)).unwrap();
+            assert_eq!(fs.stat(ino).unwrap().mode & 0o7777, 0o0654);
+
+            // 3. init_owner 初始化新建 0o4755 文件属主时不清除 S_ISUID/S_ISGID。
+            let f2 = fs.create_file(root, "created_suid", 0o4755).unwrap();
+            init_ino = f2.ino;
+            fs.init_owner(init_ino, 2000, 2001).unwrap();
+            let st2 = fs.stat(init_ino).unwrap();
+            assert_eq!((st2.mode & 0o7777, st2.uid, st2.gid), (0o4755, 2000, 2001));
+
+            fs.sync().unwrap();
+            fs.unmount().unwrap();
+        }
+
+        // 4. 只读重挂载校验落盘持久化与只读拒绝。
+        {
+            let disk = MemoryDisk::new(&mut backing).unwrap();
+            let mut fs = Ext4Fs::mount_readonly(disk).unwrap();
+            let st1 = fs.stat(ino).unwrap();
+            assert_eq!((st1.mode & 0o7777, st1.uid, st1.gid), (0o0654, 1000, 1003));
+            let st2 = fs.stat(init_ino).unwrap();
+            assert_eq!((st2.mode & 0o7777, st2.uid, st2.gid), (0o4755, 2000, 2001));
+            assert_eq!(fs.set_owner(ino, Some(0), Some(0)), Err(FsError::ReadOnly));
+            assert_eq!(fs.init_owner(ino, 0, 0), Err(FsError::ReadOnly));
+            fs.unmount().unwrap();
+        }
     }
 }

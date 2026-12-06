@@ -84,6 +84,14 @@ impl<D: BlockDevice + Send + 'static> Filesystem for Ext4Filesystem<D> {
         self.inner.lock().set_mode(ino_u32(ino)?, mode)
     }
 
+    fn set_owner(&self, ino: u64, uid: Option<u32>, gid: Option<u32>) -> Result<(), FsError> {
+        self.inner.lock().set_owner(ino_u32(ino)?, uid, gid)
+    }
+
+    fn init_owner(&self, ino: u64, uid: u32, gid: u32) -> Result<(), FsError> {
+        self.inner.lock().init_owner(ino_u32(ino)?, uid, gid)
+    }
+
     fn name(&self) -> &'static str {
         "ext4"
     }
