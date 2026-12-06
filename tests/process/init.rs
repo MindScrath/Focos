@@ -1150,8 +1150,21 @@ fn check_m2_runtime_extras() {
     );
     assert_eq!(call(230, 1, 0, 0), 0);
     assert_eq!(call(231, 0, 0, 0), 0);
-    let mut logbuf = [0u8; 32];
-    assert!(call(116, 3, logbuf.as_mut_ptr() as usize, logbuf.len()) > 0);
+    let user_marker = b"user: syslog stdout isolation probe\n";
+    assert_eq!(write(1, user_marker), user_marker.len() as isize);
+    let mut logbuf = [0u8; 16 * 1024];
+    let loglen = call(116, 3, logbuf.as_mut_ptr() as usize, logbuf.len());
+    assert!(loglen > 0);
+    let log = &logbuf[..loglen as usize];
+    let boot_marker = b"FocOS RAM: ";
+    assert!(
+        log.windows(boot_marker.len())
+            .any(|line| line == boot_marker)
+    );
+    assert!(
+        !log.windows(user_marker.len())
+            .any(|line| line == user_marker)
+    );
     let mut sv = [0i32; 2];
     assert_eq!(syscall(199, [1, 1, 0, sv.as_mut_ptr() as usize, 0, 0]), 0);
     assert_eq!(write(sv[0] as usize, b"ping"), 4);
@@ -1850,6 +1863,14 @@ fn check_runtime_signals() {
         assert_eq!(syscall(number, args), -4);
         assert!(timeout[0] == 0 && timeout[1] > 0 && timeout[1] < 1_000_000_000);
     }
+
+    // 清空消费游标后，验证阻塞读取能被定时信号中断。
+    let mut log = [0u8; 256];
+    while call(116, 9, 0, 0) > 0 {
+        assert!(call(116, 2, log.as_mut_ptr() as usize, log.len()) > 0);
+    }
+    assert_eq!(call(103, 0, timer.as_ptr() as usize, 0), 0);
+    assert_eq!(call(116, 2, log.as_mut_ptr() as usize, log.len()), -4);
 }
 
 fn check_job_control() {

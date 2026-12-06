@@ -70,6 +70,15 @@
 | 12/2 M2 凭据、`/dev/rtc0`、`/dev/urandom`、`/proc/self/exe` 与文件传输补齐 | Antigravity（Gemini）辅助实现真实进程 `Creds`、`/etc/passwd` 与 `/etc/group` 兜底、`/dev/rtc0`/`/dev/misc/rtc`（`RTC_RD_TIME`）、`/dev/urandom`/`/dev/random`、`O_PATH` + `/proc/self/fd/<n>` + `/proc/self/exe`、`prctl`、`sysinfo`、`flock`、`fadvise64`、`memfd_create`、`sendfile`、`copy_file_range` 与 `sched_setattr(SCHED_DEADLINE)` 参数校验，补充用户态回归并同步 [CORE-001](../specs/CORE-001.md) | 单核 QEMU 8.2.2 通过完整 `make check`；2025 冻结比赛盘未修改官方脚本实测 `basic`（musl/glibc 均 32/32）、`busybox`（musl/glibc 均 **55/55**，0 失败）、`lua`（musl/glibc 均 9/9）、`libctest`（`musl` 原脚本从 0/220 提升至 **215 Pass!**，仅余归属 #24 的 `socket`）。VisionFive2 真板未运行。 |
 | 12/6 M2 权限语义、`TmpFs` 属主与 `fcntl` 记录锁补齐 | Antigravity（Gemini）辅助实现 `Filesystem::set_owner` 与 `TmpFs` 真实 `uid`/`gid` 持久化及 SUID/SGID 清除、非 root 文件/目录/符号链接属主继承与 `faccessat`/`fchmod*`/`fchown*`/`chdir`/`fchdir`/`execve` 权限校验（含只读优先 `EROFS`）、`/proc/passwd` 与 `/proc/group` 扩展用户组、Linux 5.18+ `execve` 空 `argv` 兜底、以及按 `OpenFileDescription::identity()` 索引的跨进程 `fcntl(F_GETLK/F_SETLK/F_SETLKW)` 字节范围锁（随 `close`/`close_range`/`dup3`/进程退出自动释放），补充用户态回归并同步 [CORE-001](../specs/CORE-001.md) | 单核 QEMU 8.2.2 通过完整 `make check`（33 项 Rust 单测、41 项 Python 单测、`smoke.py`、`process_smoke.py` 及 `e2fsck clean`）；2025 冻结比赛盘 160 项 musl LTP 抽样从 67/160 提升至 84/160 PASS（+17，0 超时），`basic`/`busybox`/`lua` 无退化。VisionFive2 真板未运行。 |
 
+## 核心整改与复核台账
+
+以下台账严格区分 **AI 建议/审查**、**AI 实现**、**人工确认/修改决策** 与 **验证状态**，不将 AI 审查意见记为人工贡献：
+
+| 日期 / 关联 | AI 建议与审查输入 | AI 实现范围 | 人工确认、修改与决策 | 验证状态与待人工独立复核 |
+| --- | --- | --- | --- | --- |
+| 12/6 [#95](https://github.com/MindScrath/Focos/issues/95) 总体方案 | GPT 仓库审查指出空壳系统调用与路径重写合规风险，并对 Antigravity 起草的 #95 初稿提出 12 项架构质疑（`MountNamespace` 隔离、禁止 `execve` 路径触发挂载切换、禁止 `/bin/bash -> busybox` 伪链接、用户态 `init/runner` 解耦、补全调度/凭据/`set_owner`/`mlock`/`RLIMIT` 规格、`syslog` 独立先行及 Linux 差分测试）；Antigravity 据此重拟四阶段草案。 | 仅规格与路线规划，本条无代码实现。 | `@ApolloMonasa` 确认采用四阶段方案，并下达发布前修订要求：纠正 `TmpFs` 内存 inode 更新与 `Ext4` 磁盘持久化的混淆表述；允许第 3 阶段将实时调度、VMA `mlock` 与 `RLIMIT` 拆分为独立实现批次；新增反特化、非比赛 rootfs、无关功能不退化与独立人工复核四项验收门槛；要求台账严格区分 AI 审查与人工贡献。 | AI 已用参考 RISC-V Linux 实测核对 `do_syslog` 权限优先级与双游标行为；各阶段代码待后续 PR 独立人工审阅后合入。 |
+| 12/6 #95 PR 0（`syslog` 环形日志与 37 项差分契约） | Antigravity 设计 `klog` 静态环形缓冲、双游标与 `euid` 权限检查顺序，起草 Codex 实现指令并复查 diff。 | Codex（`gpt-6.2-sol`）实现 `kernel/src/klog.rs`（16 KiB `.bss` 环形缓冲）、`hal.rs`、`nr::SYSLOG`（含 `Wait::SyslogRead` 阻塞唤醒）、`tests/process/syslog_diff.rs` 与 `scripts/syslog_diff_smoke.py`。 | `@ApolloMonasa` 要求发布前明确边界与安全不变量：限定权限说明为基于 `euid` 的简化模型（对齐 `dmesg_restrict=0`，不宣称 `CAP_SYSLOG`/LSM 兼容）；将 `37/37` 零差异严格限定在已定义的 37 项差分契约内；补齐参考 Linux 镜像哈希、启动参数、归一化规则与 `try_lock` 丢弃/panic 输出/双游标错误路径/防 lost wakeup 说明；暂不批准合并，转入正式人工源码审核。 | AI 执行 `make check`（38 Rust 单测、44 Python 单测、QEMU 冒烟）通过；同一静态 ELF 在 FocOS 与参考 Linux `6.18.63-0-lts`（Image SHA-256 `7745b858...`）运行已定义的 37 项契约零差异，证据存于本地 `target/evidence/syslog-diff/`。VisionFive2 真板未运行；**正式人工源码审核与人工独立复验待完成**。 |
+
 ## 后续怎样记
 
-在上方表格末尾追加一行即可，写清“日期、辅助内容、实际验证与边界”。来源指向固定版本，证据指向对应提交或 PR；无需公开私人账户设置、完整聊天或无关个人资料。
+历史阶段保留上方三列表；核心整改阶段按五列表分别记录 AI 建议/审查、AI 实现、人工确认/修改决策与验证边界，不将 AI 审查结果混记为人工贡献。来源指向固定版本，证据指向对应提交或 PR；无需公开私人账户设置、完整聊天或无关个人资料。

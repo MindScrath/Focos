@@ -209,6 +209,7 @@ impl Task {
 
 enum Wait {
     Read(usize),
+    SyslogRead(usize, usize),
     Pending(Pending),
     Child(ChildWait),
     Vfork(usize),
@@ -379,6 +380,28 @@ impl Scheduler {
             } else {
                 match wait {
                     Wait::Read(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()),
+                    Wait::SyslogRead(buf, len) => {
+                        if crate::klog::size_unread() == 0 {
+                            false
+                        } else {
+                            match syscall::read_syslog(
+                                task,
+                                *buf,
+                                *len,
+                                crate::klog::SYSLOG_ACTION_READ,
+                            ) {
+                                Ok(0) => false,
+                                Ok(n) => {
+                                    task.finish(n as isize);
+                                    true
+                                }
+                                Err(e) => {
+                                    task.finish(-e);
+                                    true
+                                }
+                            }
+                        }
+                    }
                     Wait::Until(until, _) => {
                         if hal::read_time() >= *until {
                             task.finish(0);

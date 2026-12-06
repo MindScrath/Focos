@@ -10,7 +10,7 @@ build:
 
 fmt:
 	cargo fmt --all -- --check
-	rustfmt --edition 2024 --check tests/process/init.rs
+	rustfmt --edition 2024 --check tests/process/init.rs tests/process/syslog_diff.rs
 
 lint:
 	cargo clippy --locked --release --target $(TARGET) -- -D warnings
@@ -25,6 +25,7 @@ smoke: build
 
 process-smoke: build
 	python3 -B scripts/process_smoke.py
+	python3 -B scripts/syslog_diff_smoke.py
 
 check: fmt lint test smoke process-smoke
 

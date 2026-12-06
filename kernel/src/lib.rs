@@ -9,6 +9,7 @@ pub mod block;
 pub mod drivers;
 pub mod fs;
 pub mod hal;
+pub mod klog;
 pub mod mm;
 pub mod platform;
 #[cfg(target_arch = "riscv64")]

@@ -12,6 +12,12 @@ use crate::fs::{
     SeekFrom, TmpFs,
 };
 use crate::hal;
+use crate::klog::{
+    self, SYSLOG_ACTION_CLEAR, SYSLOG_ACTION_CLOSE, SYSLOG_ACTION_CONSOLE_LEVEL,
+    SYSLOG_ACTION_CONSOLE_OFF, SYSLOG_ACTION_CONSOLE_ON, SYSLOG_ACTION_OPEN, SYSLOG_ACTION_READ,
+    SYSLOG_ACTION_READ_ALL, SYSLOG_ACTION_READ_CLEAR, SYSLOG_ACTION_SIZE_BUFFER,
+    SYSLOG_ACTION_SIZE_UNREAD,
+};
 use alloc::{borrow::Cow, rc::Rc, sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
@@ -750,23 +756,7 @@ impl Scheduler {
                     hal::read_time().saturating_add(u64::try_from(ticks).map_err(|_| EINVAL)?);
                 return Ok(Action::Block(Wait::Until(until, d)));
             }
-            nr::SYSLOG => {
-                const KERNEL_LOG: &[u8] = b"[    0.000000] FocOS kernel\n";
-                match a {
-                    0 | 1 | 5 | 6 | 7 | 8 => 0,
-                    9 => KERNEL_LOG.len(),
-                    10 => 4096,
-                    2..=4 => {
-                        let len = (c as i32).max(0) as usize;
-                        let n = len.min(KERNEL_LOG.len());
-                        if n > 0 {
-                            task.memory.borrow().write(b, &KERNEL_LOG[..n])?;
-                        }
-                        n
-                    }
-                    _ => return Err(EINVAL),
-                }
-            }
+            nr::SYSLOG => return syslog(task, a as i32, b, c as i32),
             nr::SCHED_GET_PRIORITY_MAX => match a as i32 {
                 0 | 3 | 5 | 6 => 0,
                 1 | 2 => 99,
@@ -2059,6 +2049,79 @@ fn set_file_times(
             times,
         )
         .map_err(FsError::to_errno)
+}
+
+fn syslog(task: &Task, action: i32, buf: usize, len: i32) -> Result<Action> {
+    // 当前采用基于 euid 的简化凭据检查（对齐 dmesg_restrict=0，未实现 CAP_SYSLOG/LSM）。
+    if task.creds.euid != 0 && !matches!(action, SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_SIZE_BUFFER)
+    {
+        return Err(EPERM);
+    }
+    let result = match action {
+        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => 0,
+        SYSLOG_ACTION_READ..=SYSLOG_ACTION_READ_CLEAR => {
+            if buf == 0 || len < 0 {
+                return Err(EINVAL);
+            }
+            if len == 0 {
+                return Ok(Action::Return(0));
+            }
+            let len = len as usize;
+            let n = read_syslog(task, buf, len, action)?;
+            if action == SYSLOG_ACTION_READ && n == 0 {
+                // S 态全程关本核中断（SIE=0），入队 blocked 后外层循环首步即调用 wake(None)，无丢唤醒窗口。
+                return Ok(Action::Block(Wait::SyslogRead(buf, len)));
+            }
+            n
+        }
+        SYSLOG_ACTION_CLEAR => {
+            klog::clear();
+            0
+        }
+        SYSLOG_ACTION_CONSOLE_OFF => {
+            klog::console_off();
+            0
+        }
+        SYSLOG_ACTION_CONSOLE_ON => {
+            klog::console_on();
+            0
+        }
+        SYSLOG_ACTION_CONSOLE_LEVEL => {
+            if !(1..=8).contains(&len) {
+                return Err(EINVAL);
+            }
+            klog::set_console_level(len as u8);
+            0
+        }
+        SYSLOG_ACTION_SIZE_UNREAD => klog::size_unread(),
+        SYSLOG_ACTION_SIZE_BUFFER => klog::LOG_BUF_LEN,
+        _ => return Err(EINVAL),
+    };
+    Ok(Action::Return(result))
+}
+
+pub(super) fn read_syslog(task: &Task, buf: usize, len: usize, action: i32) -> Result<usize> {
+    let memory = task.memory.borrow();
+    // 持有 memory 借用并先完成按需扩栈/COW 物化与可写校验，以及临时缓冲分配；
+    // 确保 EFAULT / ENOMEM 均在触碰 read_seq 或 clear_seq 游标之前返回。
+    memory.check(buf, len, true)?;
+    let consume = action == SYSLOG_ACTION_READ;
+    if consume && klog::size_unread() == 0 {
+        return Ok(0);
+    }
+    let cap = len.min(klog::LOG_BUF_LEN);
+    let mut tmp = Vec::new();
+    tmp.try_reserve_exact(cap).map_err(|_| ENOMEM)?;
+    tmp.resize(cap, 0);
+    let n = if consume {
+        klog::read_consume(&mut tmp)
+    } else {
+        klog::read_all(&mut tmp, action == SYSLOG_ACTION_READ_CLEAR)
+    };
+    if n > 0 {
+        memory.write(buf, &tmp[..n])?;
+    }
+    Ok(n)
 }
 
 fn time_pair(task: &Task, address: usize, seconds: u64, fraction: u64) -> Result<()> {

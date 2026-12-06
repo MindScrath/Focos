@@ -6,6 +6,12 @@ pub use crate::arch::{
     sync_instruction_cache, with_local_irqs_disabled,
 };
 
+#[cfg(not(target_arch = "riscv64"))]
+pub(crate) fn with_local_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    // 宿主构建没有内核中断上下文。
+    f()
+}
+
 #[cfg(target_arch = "riscv64")]
 pub use crate::arch::riscv64::{ELF_MACHINE, MACHINE_NAME, USER_HWCAP, console_try_read};
 
@@ -25,9 +31,8 @@ pub fn console_write_bytes(bytes: &[u8]) {
 /// 按字节输出字符串，不申请堆内存。
 #[cfg(target_arch = "riscv64")]
 pub fn console_write(message: &str) {
-    for byte in message.bytes() {
-        crate::arch::console_putchar(byte);
-    }
+    crate::klog::append(message.as_bytes());
+    console_write_bytes(message.as_bytes());
 }
 
 /// 将格式化文本写到控制台。
