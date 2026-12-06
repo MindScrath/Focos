@@ -262,6 +262,10 @@ impl Timer {
         set_deadline(self.next_tick());
     }
 
+    pub fn slice(&self) -> u64 {
+        self.slice
+    }
+
     pub fn next_tick(&self) -> u64 {
         read_time().saturating_add(self.slice)
     }

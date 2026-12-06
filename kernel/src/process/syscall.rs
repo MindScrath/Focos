@@ -1,6 +1,6 @@
 //! RISC-V Linux 系统调用分派。阻塞时保留 ecall，唤醒后重新验证参数与资源。
 use super::{
-    Action, Pending, Scheduler, Task, Wait,
+    Action, Pending, RLIMIT_RTPRIO, Scheduler, Task, Wait,
     abi::{self, nr},
     error::*,
     fd::{NONBLOCK, OpenFile, PIPE_BUF},
@@ -17,6 +17,10 @@ use crate::klog::{
     SYSLOG_ACTION_CONSOLE_OFF, SYSLOG_ACTION_CONSOLE_ON, SYSLOG_ACTION_OPEN, SYSLOG_ACTION_READ,
     SYSLOG_ACTION_READ_ALL, SYSLOG_ACTION_READ_CLEAR, SYSLOG_ACTION_SIZE_BUFFER,
     SYSLOG_ACTION_SIZE_UNREAD,
+};
+use crate::sched::{
+    SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO, SCHED_FLAG_RESET_ON_FORK, SCHED_IDLE, SCHED_NORMAL,
+    SCHED_RESET_ON_FORK, SCHED_RR,
 };
 use alloc::{borrow::Cow, rc::Rc, sync::Arc, vec::Vec};
 use core::cell::RefCell;
@@ -758,13 +762,13 @@ impl Scheduler {
             }
             nr::SYSLOG => return syslog(task, a as i32, b, c as i32),
             nr::SCHED_GET_PRIORITY_MAX => match a as i32 {
-                0 | 3 | 5 | 6 => 0,
-                1 | 2 => 99,
+                SCHED_NORMAL | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE => 0,
+                SCHED_FIFO | SCHED_RR => 99,
                 _ => return Err(EINVAL),
             },
             nr::SCHED_GET_PRIORITY_MIN => match a as i32 {
-                0 | 3 | 5 | 6 => 0,
-                1 | 2 => 1,
+                SCHED_NORMAL | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE => 0,
+                SCHED_FIFO | SCHED_RR => 1,
                 _ => return Err(EINVAL),
             },
             nr::SCHED_RR_GET_INTERVAL => {
@@ -773,7 +777,7 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 let target = self.find_task(task, pid)?;
-                let quantum_ns = if target.sched_policy == 1 {
+                let quantum_ns = if target.sched_policy == SCHED_FIFO {
                     0
                 } else {
                     10_000_000
@@ -784,14 +788,24 @@ impl Scheduler {
             nr::SCHED_GETATTR => {
                 let pid = a as i32;
                 let size = c as u32 as usize;
-                if pid < 0 || d != 0 || !(48..=crate::mm::PAGE_SIZE).contains(&size) {
+                if b == 0 || pid < 0 || d != 0 || !(48..=crate::mm::PAGE_SIZE).contains(&size) {
                     return Err(EINVAL);
                 }
                 let target = self.find_task(task, pid)?;
                 let mut attr = [0u8; 48];
                 attr[0..4].copy_from_slice(&48u32.to_le_bytes());
                 attr[4..8].copy_from_slice(&(target.sched_policy as u32).to_le_bytes());
-                attr[16..20].copy_from_slice(&target.sched_priority.to_le_bytes());
+                let flags = if target.sched_reset_on_fork {
+                    SCHED_FLAG_RESET_ON_FORK
+                } else {
+                    0
+                };
+                attr[8..16].copy_from_slice(&flags.to_le_bytes());
+                attr[20..24].copy_from_slice(&target.sched_priority.to_le_bytes());
+                if target.sched_policy == SCHED_DEADLINE {
+                    let params = target.sched_deadline_params.map(u64::to_le_bytes);
+                    attr[24..48].copy_from_slice(params.as_flattened());
+                }
                 let mem = task.memory.borrow();
                 mem.check(b, size, true)?;
                 mem.write(b, &attr)?;
@@ -809,32 +823,32 @@ impl Scheduler {
                 if pid < 0 || c != 0 || b == 0 {
                     return Err(EINVAL);
                 }
-                let _ = self.find_task(task, pid)?;
+                let target = self.find_task(task, pid)?;
                 let mut attr = [0u8; 48];
                 task.memory.borrow().read(b, &mut attr)?;
                 let size = u32::from_le_bytes(attr[0..4].try_into().unwrap());
-                let policy = u32::from_le_bytes(attr[4..8].try_into().unwrap()) as i32;
-                let prio = i32::from_le_bytes(attr[16..20].try_into().unwrap());
-                if size < 48 {
+                let policy = i32::from_le_bytes(attr[4..8].try_into().unwrap());
+                let flags = u64::from_le_bytes(attr[8..16].try_into().unwrap());
+                let priority = i32::from_le_bytes(attr[20..24].try_into().unwrap());
+                if size < 48 || flags & !SCHED_FLAG_RESET_ON_FORK != 0 {
                     return Err(EINVAL);
                 }
-                match policy {
-                    0 | 3 | 5 if prio == 0 => {}
-                    1 | 2 if (1..=99).contains(&prio) => {}
-                    6 if prio == 0 => {
-                        let runtime = u64::from_le_bytes(attr[24..32].try_into().unwrap());
-                        let deadline = u64::from_le_bytes(attr[32..40].try_into().unwrap());
-                        let period = u64::from_le_bytes(attr[40..48].try_into().unwrap());
-                        let period = if period == 0 { deadline } else { period };
-                        if runtime == 0 || runtime > deadline || deadline > period {
-                            return Err(EINVAL);
-                        }
+                let reset = flags & SCHED_FLAG_RESET_ON_FORK != 0;
+                let deadline_params = if policy == SCHED_DEADLINE {
+                    let runtime = u64::from_le_bytes(attr[24..32].try_into().unwrap());
+                    let deadline = u64::from_le_bytes(attr[32..40].try_into().unwrap());
+                    let period = u64::from_le_bytes(attr[40..48].try_into().unwrap());
+                    let period = if period == 0 { deadline } else { period };
+                    if priority != 0 || runtime == 0 || runtime > deadline || deadline > period {
+                        return Err(EINVAL);
                     }
-                    _ => return Err(EINVAL),
-                }
-                let target = self.find_task_mut(task, pid)?;
-                target.sched_policy = policy;
-                target.sched_priority = prio;
+                    [runtime, deadline, period]
+                } else {
+                    check_sched_priority(policy, priority)?;
+                    [0; 3]
+                };
+                check_sched_permission(task, target, policy, priority, reset)?;
+                self.update_sched(task, pid, policy, priority, reset, deadline_params);
                 0
             }
             nr::SCHED_GETSCHEDULER => {
@@ -843,7 +857,12 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 let target = self.find_task(task, pid)?;
-                target.sched_policy as usize
+                (target.sched_policy
+                    | if target.sched_reset_on_fork {
+                        SCHED_RESET_ON_FORK
+                    } else {
+                        0
+                    }) as usize
             }
             nr::SCHED_GETPARAM => {
                 let pid = a as i32;
@@ -864,24 +883,23 @@ impl Scheduler {
                 } else {
                     (None, b)
                 };
-                if param_ptr == 0 {
+                if param_ptr == 0 || policy.is_some_and(|policy| policy < 0) {
                     return Err(EINVAL);
                 }
                 let mut raw = [0u8; 4];
                 task.memory.borrow().read(param_ptr, &mut raw)?;
-                let prio = i32::from_le_bytes(raw);
-                let target = self.find_task_mut(task, pid)?;
-                let pol = policy.unwrap_or(target.sched_policy);
-                let valid = match pol {
-                    0 | 3 | 5 => prio == 0,
-                    1 | 2 => (1..=99).contains(&prio),
-                    _ => false,
+                let priority = i32::from_le_bytes(raw);
+                let target = self.find_task(task, pid)?;
+                let (policy, reset) = match policy {
+                    Some(policy) => (
+                        policy & !SCHED_RESET_ON_FORK,
+                        policy & SCHED_RESET_ON_FORK != 0,
+                    ),
+                    None => (target.sched_policy, target.sched_reset_on_fork),
                 };
-                if !valid {
-                    return Err(EINVAL);
-                }
-                target.sched_policy = pol;
-                target.sched_priority = prio;
+                check_sched_priority(policy, priority)?;
+                check_sched_permission(task, target, policy, priority, reset)?;
+                self.update_sched(task, pid, policy, priority, reset, [0; 3]);
                 0
             }
             nr::SCHED_GETAFFINITY => {
@@ -900,10 +918,13 @@ impl Scheduler {
                 if pid < 0 || b == 0 {
                     return Err(EINVAL);
                 }
-                let _ = self.find_task(task, pid)?;
                 let check_len = b.min(128);
                 let mut buf = [0u8; 128];
                 task.memory.borrow().read(c, &mut buf[..check_len])?;
+                let target = self.find_task(task, pid)?;
+                if task.creds.euid != 0 && !same_sched_owner(task, target) {
+                    return Err(EPERM);
+                }
                 if buf[0] & 1 == 0 {
                     return Err(EINVAL);
                 }
@@ -1092,7 +1113,9 @@ impl Scheduler {
                     if soft > hard {
                         return Err(EINVAL);
                     }
-                    if hard > cap {
+                    let same_owner =
+                        target.creds.uid == task.creds.euid || target.creds.uid == task.creds.uid;
+                    if hard > cap || (task.creds.euid != 0 && (hard > limits[1] || !same_owner)) {
                         return Err(EPERM);
                     }
                     Some([soft, hard])
@@ -1671,15 +1694,34 @@ impl Scheduler {
         self.live().find(|t| t.pid as i32 == pid).ok_or(ESRCH)
     }
 
-    fn find_task_mut<'a>(&'a mut self, current: &'a mut Task, pid: i32) -> Result<&'a mut Task> {
+    fn update_sched(
+        &mut self,
+        current: &mut Task,
+        pid: i32,
+        policy: i32,
+        priority: i32,
+        reset: bool,
+        deadline_params: [u64; 3],
+    ) {
+        let slice = self.timer.slice();
+        let update = |target: &mut Task| {
+            target.sched_policy = policy;
+            target.sched_priority = priority;
+            target.sched_deadline_params = deadline_params;
+            target.sched_reset_on_fork = reset;
+            target.rr_ticks = slice;
+        };
         if pid == 0 || pid == current.pid as i32 {
-            return Ok(current);
+            update(current);
+        } else if !self.ready.update_by_pid(pid as usize, update) {
+            // 分派前已查过 PID，单核上目标仍在就绪或阻塞队列。
+            let (target, _) = self
+                .blocked
+                .iter_mut()
+                .find(|(task, _)| task.pid as i32 == pid)
+                .expect("validated scheduling target");
+            update(target);
         }
-        self.ready
-            .iter_mut()
-            .chain(self.blocked.iter_mut().map(|(t, _)| t))
-            .find(|t| t.pid as i32 == pid)
-            .ok_or(ESRCH)
     }
 
     fn write_time(&self, task: &Task, address: usize, ticks: u64, unit: u64) -> Result<()> {
@@ -1690,6 +1732,43 @@ impl Scheduler {
         data[8..].copy_from_slice(&frac.to_le_bytes());
         task.memory.borrow().write(address, &data)
     }
+}
+
+fn check_sched_priority(policy: i32, priority: i32) -> Result<()> {
+    match policy {
+        SCHED_NORMAL | SCHED_BATCH | SCHED_IDLE if priority == 0 => Ok(()),
+        SCHED_FIFO | SCHED_RR if (1..=99).contains(&priority) => Ok(()),
+        _ => Err(EINVAL),
+    }
+}
+
+fn same_sched_owner(caller: &Task, target: &Task) -> bool {
+    caller.creds.euid == target.creds.euid || caller.creds.euid == target.creds.uid
+}
+
+fn check_sched_permission(
+    caller: &Task,
+    target: &Task,
+    policy: i32,
+    priority: i32,
+    reset: bool,
+) -> Result<()> {
+    if caller.creds.euid == 0 {
+        return Ok(());
+    }
+    if !same_sched_owner(caller, target)
+        || (target.sched_reset_on_fork && !reset)
+        || (target.sched_policy == SCHED_IDLE && policy != SCHED_IDLE)
+        || policy == SCHED_DEADLINE
+    {
+        return Err(EPERM);
+    }
+    if matches!(policy, SCHED_FIFO | SCHED_RR)
+        && priority as usize > caller.rlimits.borrow()[RLIMIT_RTPRIO][0]
+    {
+        return Err(EPERM);
+    }
+    Ok(())
 }
 
 fn read_iovecs(mem: &super::Memory, ptr: usize, count: usize) -> Result<Vec<(usize, usize)>> {

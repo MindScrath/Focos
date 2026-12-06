@@ -17,9 +17,10 @@ use crate::{
     fs::{FsError, OpenFileDescription, OpenFlags},
     hal::{self, Timer, UserContext, UserEvent, UserSignalAction},
     mm,
+    sched::{RunQueue, SCHED_DEADLINE, SCHED_FIFO, SCHED_NORMAL, SchedEntity, SchedRank},
 };
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     format,
     rc::Rc,
     string::{String, ToString},
@@ -83,6 +84,7 @@ impl Usage {
 
 const SIGPIPE: i32 = 13;
 const SIGCHLD: usize = 17;
+const RLIMIT_RTPRIO: usize = 14;
 
 #[derive(Clone)]
 struct FsContext {
@@ -134,6 +136,9 @@ struct Task {
     altstack: [usize; 3],
     sched_policy: i32,
     sched_priority: i32,
+    sched_deadline_params: [u64; 3],
+    sched_reset_on_fork: bool,
+    rr_ticks: u64,
     comm: [u8; 16],
     exe_path: String,
     pdeathsig: i32,
@@ -143,7 +148,25 @@ struct Task {
     children_usage: Usage,
 }
 
+impl SchedEntity for Task {
+    fn pid(&self) -> usize {
+        self.pid
+    }
+
+    fn sched_class(&self) -> SchedRank {
+        SchedRank::from_policy(self.sched_policy, self.sched_priority)
+    }
+
+    fn sched_policy(&self) -> i32 {
+        self.sched_policy
+    }
+}
+
 impl Task {
+    fn uses_timeslice(&self) -> bool {
+        !matches!(self.sched_policy, SCHED_FIFO | SCHED_DEADLINE)
+    }
+
     fn signal_action(&self, signal: usize) -> UserSignalAction {
         self.signal_actions
             .borrow()
@@ -287,7 +310,7 @@ struct Zombie {
 
 struct Scheduler {
     timer: Timer,
-    ready: VecDeque<Task>,
+    ready: RunQueue<Task>,
     blocked: Vec<(Task, Wait)>,
     zombies: Vec<Zombie>,
     next_pid: usize,
@@ -494,8 +517,8 @@ impl Scheduler {
                 }
             };
             if ready {
-                let (task, _) = self.blocked.swap_remove(i);
-                self.ready.push_back(task);
+                let (task, _) = self.blocked.remove(i);
+                self.enqueue_woken(task);
             } else {
                 i += 1;
             }
@@ -504,18 +527,35 @@ impl Scheduler {
         wrote
     }
 
+    fn enqueue_woken(&mut self, mut task: Task) {
+        task.rr_ticks = self.timer.slice();
+        self.ready.push_back(task);
+    }
+
     fn release_vfork(&mut self, child: usize) {
         if let Some(i) = self
             .blocked
             .iter()
             .position(|(_, w)| matches!(w, Wait::Vfork(pid) if *pid == child))
         {
-            self.ready.push_back(self.blocked.swap_remove(i).0);
+            let (task, _) = self.blocked.remove(i);
+            self.enqueue_woken(task);
         }
     }
 
     fn fork(&mut self, task: &Task, args: [usize; 6]) -> Result<Action> {
-        self.ready.try_reserve(1).map_err(|_| EAGAIN)?;
+        let (policy, priority, deadline_params) = if task.sched_reset_on_fork {
+            (SCHED_NORMAL, 0, [0; 3])
+        } else {
+            (
+                task.sched_policy,
+                task.sched_priority,
+                task.sched_deadline_params,
+            )
+        };
+        self.ready
+            .try_reserve_one(SchedRank::from_policy(policy, priority))
+            .map_err(|_| EAGAIN)?;
         let [flags, sp, parent_tid, tls, child_tid, _] = args;
         const VFORK_VM: usize = abi::CLONE_VFORK | abi::CLONE_VM;
         const SETTLS: usize = 0x0008_0000;
@@ -661,8 +701,11 @@ impl Scheduler {
             claimed: None,
             restore_mask: None,
             altstack: if vm && !vf { [0, 2, 0] } else { task.altstack },
-            sched_policy: task.sched_policy,
-            sched_priority: task.sched_priority,
+            sched_policy: policy,
+            sched_priority: priority,
+            sched_deadline_params: deadline_params,
+            sched_reset_on_fork: false,
+            rr_ticks: self.timer.slice(),
             comm: task.comm,
             exe_path: task.exe_path.clone(),
             pdeathsig: 0,
@@ -879,8 +922,8 @@ impl Scheduler {
 
     fn end_peers(&mut self, tgid: usize) {
         loop {
-            let member = if let Some(i) = self.ready.iter().position(|t| t.tgid == tgid) {
-                self.ready.remove(i)
+            let member = if let Some(task) = self.ready.remove_where(|t| t.tgid == tgid) {
+                Some(task)
             } else {
                 self.blocked
                     .iter()
@@ -1040,21 +1083,35 @@ impl Scheduler {
                 // SAFETY: task 持有根表、用户数据页和共享内核槽位，返回时已恢复内核页表。
                 let event = unsafe { hal::enter_user(&mut task.context, token) };
                 let trap_time = hal::read_time();
-                task.usage.user = task
-                    .usage
-                    .user
-                    .saturating_add(trap_time.wrapping_sub(start));
+                let elapsed = trap_time.wrapping_sub(start);
+                task.usage.user = task.usage.user.saturating_add(elapsed);
+                // RR 也会频繁进入系统调用。累计这些用户态片段，避免只记最后一段。
+                if task.uses_timeslice() && !matches!(event, UserEvent::Timer) {
+                    task.rr_ticks = task.rr_ticks.saturating_sub(elapsed);
+                }
                 match event {
                     UserEvent::Timer => {
                         self.timer.rearm();
                         self.wake(Some(&task));
-                        if self.ready.is_empty() {
-                            continue;
+                        let rank = task.sched_class();
+                        if self.ready.has_higher_than(rank) {
+                            self.preemptions += 1;
+                            task.usage.involuntary += 1;
+                            self.ready.push_front(task);
+                            break;
                         }
-                        self.preemptions += 1;
-                        task.usage.involuntary += 1;
-                        self.ready.push_back(task);
-                        break;
+                        if task.uses_timeslice() {
+                            task.rr_ticks = task.rr_ticks.saturating_sub(elapsed.max(1));
+                            if task.rr_ticks == 0 {
+                                task.rr_ticks = self.timer.slice();
+                                if self.ready.has_at_or_above(rank) {
+                                    self.preemptions += 1;
+                                    task.usage.involuntary += 1;
+                                    self.ready.push_back(task);
+                                    break;
+                                }
+                            }
+                        }
                     }
                     UserEvent::Fault {
                         signal,
@@ -1145,7 +1202,10 @@ impl Scheduler {
                             }
                             Ok(Action::Yield) => {
                                 task.finish(0);
-                                task.usage.voluntary += u64::from(!self.ready.is_empty());
+                                task.rr_ticks = self.timer.slice();
+                                self.wake(Some(&task));
+                                task.usage.voluntary +=
+                                    u64::from(self.ready.has_at_or_above(task.sched_class()));
                                 self.ready.push_back(task);
                                 break;
                             }
@@ -1168,6 +1228,13 @@ impl Scheduler {
                                 }
                                 break;
                             }
+                        }
+                        while self.wake(Some(&task)) {}
+                        if self.ready.has_higher_than(task.sched_class()) {
+                            self.preemptions += 1;
+                            task.usage.involuntary += 1;
+                            self.ready.push_front(task);
+                            break;
                         }
                     }
                 }
@@ -1274,7 +1341,7 @@ pub unsafe fn run(
     runtime::register_tgid(1);
     let mut sched = Scheduler {
         timer: Timer::start(frequency),
-        ready: VecDeque::new(),
+        ready: RunQueue::new(),
         blocked: Vec::new(),
         zombies: Vec::new(),
         next_pid: 2,
@@ -1300,6 +1367,7 @@ pub unsafe fn run(
             let mut limits = [[usize::MAX; 2]; 16];
             limits[3] = [memory::STACK_CAPACITY; 2];
             limits[7] = [fd::FD_LIMIT; 2];
+            limits[RLIMIT_RTPRIO] = [0; 2];
             Rc::new(RefCell::new(limits))
         },
         robust_list: 0,
@@ -1311,8 +1379,11 @@ pub unsafe fn run(
         claimed: None,
         restore_mask: None,
         altstack: [0, 2, 0],
-        sched_policy: 0,
+        sched_policy: SCHED_NORMAL,
         sched_priority: 0,
+        sched_deadline_params: [0; 3],
+        sched_reset_on_fork: false,
+        rr_ticks: sched.timer.slice(),
         comm: *b"focos\0\0\0\0\0\0\0\0\0\0\0",
         exe_path,
         pdeathsig: 0,
@@ -1324,11 +1395,8 @@ pub unsafe fn run(
     let result = sched.run();
     sched.timer.stop();
     let reaped_bg = sched.ready.len() + sched.blocked.len();
-    for task in sched
-        .ready
-        .drain(..)
-        .chain(sched.blocked.drain(..).map(|(task, _)| task))
-    {
+    let ready = core::iter::from_fn(|| sched.ready.pop_front());
+    for task in ready.chain(sched.blocked.drain(..).map(|(task, _)| task)) {
         if Rc::strong_count(&task.memory) == 1 {
             task.files.shm.detach_all(&mut task.memory.borrow_mut());
         }

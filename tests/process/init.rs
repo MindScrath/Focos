@@ -1364,6 +1364,7 @@ fn check_m2_runtime_extras() {
     );
     assert_eq!(u32::from_le_bytes(sattr[0..4].try_into().unwrap()), 48);
     assert!(sattr[48..64].iter().all(|&b| b == 0));
+    assert_eq!(u64::from_le_bytes(sattr[8..16].try_into().unwrap()), 0);
     sattr[4..8].copy_from_slice(&3u32.to_le_bytes()); // SCHED_BATCH
     assert_eq!(call(274, 0, sattr.as_ptr() as usize, 0), 0);
     let sparam = 0i32;
@@ -1372,6 +1373,38 @@ fn check_m2_runtime_extras() {
     assert_eq!(call(274, 0, sattr.as_ptr() as usize, 0), 0);
     assert_eq!(call(125, 3, 0, 0), 0); // SCHED_BATCH max
     assert_eq!(call(126, 6, 0, 0), 0); // SCHED_DEADLINE min
+    let check_deadline_attr = |policy, params: [u64; 3]| {
+        let mut attr = [u64::MAX; 6];
+        assert_eq!(call(275, 0, attr.as_mut_ptr() as usize, 48), 0);
+        assert_eq!(attr[0] >> 32, policy);
+        assert_eq!(attr[3..], params);
+    };
+    let mut deadline_attr = [48 | (6u64 << 32), 0, 0, 10_000_000, 30_000_000, 30_000_000];
+    let expected_deadline = [10_000_000, 30_000_000, 30_000_000];
+    assert_eq!(call(274, 0, deadline_attr.as_ptr() as usize, 0), 0);
+    check_deadline_attr(6, expected_deadline);
+    let child = fork();
+    if child == 0 {
+        check_deadline_attr(6, expected_deadline);
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(call(119, 0, 0, &raw const sparam as usize), 0);
+    check_deadline_attr(0, [0; 3]);
+
+    // period=0 回读生效周期，RESET_ON_FORK 清除子进程的策略和参数。
+    deadline_attr[1] = 1;
+    deadline_attr[5] = 0;
+    assert_eq!(call(274, 0, deadline_attr.as_ptr() as usize, 0), 0);
+    check_deadline_attr(6, expected_deadline);
+    let child = fork();
+    if child == 0 {
+        check_deadline_attr(0, [0; 3]);
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(call(274, 0, sattr.as_ptr() as usize, 0), 0);
+    check_deadline_attr(0, [0; 3]);
     let mut rr = [0u64; 2];
     assert_eq!(call(127, 0, rr.as_mut_ptr() as usize, 0), 0); // sched_rr_get_interval
     assert!(rr[1] > 0);

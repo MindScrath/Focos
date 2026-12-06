@@ -39,9 +39,9 @@ impl Scheduler {
         let mut i = 0;
         while i < self.blocked.len() && count < limit {
             if matches!(&self.blocked[i].1, Wait::Futex(f) if &f.key==key && f.bits & bits !=0) {
-                let (mut task, _) = self.blocked.swap_remove(i);
+                let (mut task, _) = self.blocked.remove(i);
                 task.finish(0);
-                self.ready.push_back(task);
+                self.enqueue_woken(task);
                 count += 1;
             } else {
                 i += 1;
