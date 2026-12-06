@@ -1,6 +1,6 @@
 # 怎样证明功能可用
 
-**原 11 组与比赛 LTP 尚未全套通过。** 已完成 M1 原 11 组 + LTP 双 libc 基线扫描、12 组官方判分器（`d1bb3a3c`）核对与多组串行/组间清理入口（详表见 [M1 实测差距表](reference/m1-gap-report.md) 与 [官方测试接入记录](reference/official-test-entry.md#12-组官方判分器核对d1bb3a3c)）：当前在 QEMU 1G 上已完成 2025 原版镜像 `basic`（musl/glibc 均 32/32）、`Lua`（9/9）、`libcbench`（27/27）、`cyclictest`（4/4，含 400 进程 `hackbench` 与组间后台任务回收）、`iozone`（20/20 吞吐指标）、`BusyBox`（原脚本 53/55、judge 52/55）与 `UnixBench`（原盘 24/27），并已定位 `libctest`/`lmbench`/`ltp`（`#23`）与 `iperf`/`netperf`（`#24`）的剩余缺口；同时已清点 2025 现场工具镜像（[工具基线](reference/tools-baseline.md)，复跑与判分方法见[上手指南](getting-started.md)）。网络测试组、比赛 LTP、开发工具闭环、真板文件闭环与性能实验仍待验收。
+**原 11 组与比赛 LTP 尚未全套通过。** 已完成 M1 原 11 组 + LTP 双 libc 基线扫描、12 组官方判分器（`d1bb3a3c`）核对与多组串行/组间清理入口（基线详表见 [M1 实测差距表](reference/m1-gap-report.md) 与 [官方测试接入记录](reference/official-test-entry.md#12-组官方判分器核对d1bb3a3c)）。随着 [PR #90](https://github.com/MindScrath/Focos/pull/90)（`0cc2ea1`）合入，当前在 QEMU 1G 上已完成 2025 原版镜像 `basic`（musl/glibc 均 32/32）、`Lua`（9/9）、`libcbench`（27/27）、`cyclictest`（4/4，含 400 进程 `hackbench` 与组间后台任务回收）、`iozone`（20/20 吞吐指标）、`BusyBox`（musl/glibc 均推进至 54/55，仅余 `hwclock`）、`UnixBench`（原盘可执行子项全通）、`lmbench-musl`（18 项全通），并打通 musl 动态 LTP 入口（核心系统调用类 240 项抽样 152/240 PASS）；剩余缺口主要集中在 `libctest`（`socket` 及 glibc 项）、LTP（`/etc/passwd`、loop 设备与少量未实现 syscall，`#23`）与 `iperf`/`netperf`（`#24`）；同时已清点 2025 现场工具镜像（[工具基线](reference/tools-baseline.md)，复跑与判分方法见[上手指南](getting-started.md)）。网络测试组、比赛 LTP 全量、开发工具闭环、真板文件闭环与性能实验仍待验收。
 
 ## 本次选哪套
 
