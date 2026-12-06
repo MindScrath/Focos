@@ -1373,7 +1373,374 @@ fn check_vfat_mount() {
 
     assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
     check_lazy_anon_mmap();
+    check_event_epoll_timer_mincore_fallocate();
     check_m2_runtime_extras();
+}
+
+fn check_event_epoll_timer_mincore_fallocate() {
+    const CWD: usize = (-100isize) as usize;
+    // 1. eventfd2：普通累加、EFD_SEMAPHORE、非阻塞 EAGAIN 与跨进程阻塞唤醒。
+    let efd = call(19, 3, 0x800 | 0x80000, 0); // init=3, EFD_NONBLOCK|EFD_CLOEXEC
+    assert!(efd >= 0);
+    let mut val = 0u64;
+    assert_eq!(call(63, efd as usize, (&raw mut val) as usize, 4), -22); // < 8 bytes -> EINVAL
+    assert_eq!(call(63, efd as usize, (&raw mut val) as usize, 8), 8);
+    assert_eq!(val, 3);
+    assert_eq!(call(63, efd as usize, (&raw mut val) as usize, 8), -11); // EAGAIN
+    let add = 5u64;
+    assert_eq!(call(64, efd as usize, (&raw const add) as usize, 8), 8);
+    let max_bad = u64::MAX;
+    assert_eq!(
+        call(64, efd as usize, (&raw const max_bad) as usize, 8),
+        -22
+    );
+    let sfd = call(19, 2, 1 | 0x800, 0); // EFD_SEMAPHORE | EFD_NONBLOCK
+    assert!(sfd >= 0);
+    assert_eq!(call(63, sfd as usize, (&raw mut val) as usize, 8), 8);
+    assert_eq!(val, 1);
+    assert_eq!(call(63, sfd as usize, (&raw mut val) as usize, 8), 8);
+    assert_eq!(val, 1);
+    assert_eq!(call(63, sfd as usize, (&raw mut val) as usize, 8), -11);
+    assert_eq!(call(57, sfd as usize, 0, 0), 0);
+    // eventfd 阻塞写：count 接近上限时写入 20 应精确阻塞（不活锁），父进程消费后唤醒写入成功。
+    let bfd = call(19, 0, 0x80000, 0); // blocking eventfd
+    assert!(bfd >= 0);
+    let near_max = u64::MAX - 10;
+    assert_eq!(call(64, bfd as usize, (&raw const near_max) as usize, 8), 8);
+    let mut ev_sync = [0i32; 2];
+    assert_eq!(call(59, ev_sync.as_mut_ptr() as usize, 0, 0), 0);
+    let ev_child = fork();
+    if ev_child == 0 {
+        assert_eq!(call(57, ev_sync[0] as usize, 0, 0), 0);
+        assert_eq!(write(ev_sync[1] as usize, b"W"), 1);
+        let add20 = 20u64;
+        assert_eq!(call(64, bfd as usize, (&raw const add20) as usize, 8), 8);
+        assert_eq!(call(57, ev_sync[1] as usize, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(call(57, ev_sync[1] as usize, 0, 0), 0);
+    let mut ev_tok = [0u8; 1];
+    assert_eq!(read(ev_sync[0] as usize, &mut ev_tok), 1);
+    let short_ts = [0i64, 15_000_000i64];
+    assert_eq!(call(101, short_ts.as_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(63, bfd as usize, (&raw mut val) as usize, 8), 8);
+    assert_eq!(val, near_max);
+    assert_eq!(wait(ev_child), 0);
+    assert_eq!(call(63, bfd as usize, (&raw mut val) as usize, 8), 8);
+    assert_eq!(val, 20);
+    assert_eq!(call(57, ev_sync[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, bfd as usize, 0, 0), 0);
+
+    // F_SETPIPE_SZ / F_GETPIPE_SZ：真实扩容管道缓冲，非管道返回 EINVAL (-22)。
+    let mut p_sz = [0i32; 2];
+    assert_eq!(call(59, p_sz.as_mut_ptr() as usize, 0x800, 0), 0); // O_NONBLOCK
+    assert_eq!(call(25, p_sz[1] as usize, 1032, 0), 4096);
+    assert_eq!(call(25, p_sz[1] as usize, 1031, 8192), 8192);
+    assert_eq!(call(25, p_sz[1] as usize, 1032, 0), 8192);
+    let big_pipe_buf = [0x33u8; 8192];
+    assert_eq!(write(p_sz[1] as usize, &big_pipe_buf), 8192);
+    assert_eq!(call(25, p_sz[1] as usize, 1031, 4096), -16); // EBUSY (< buffered)
+    assert_eq!(call(25, efd as usize, 1032, 0), -22); // non-pipe -> EINVAL
+    assert_eq!(call(57, p_sz[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, p_sz[1] as usize, 0, 0), 0);
+
+    // 2. timerfd_create / timerfd_settime / timerfd_gettime + 硬件定时器阻塞唤醒。
+    let tfd = call(85, 1, 0x80000, 0); // CLOCK_MONOTONIC | TFD_CLOEXEC
+    assert!(tfd >= 0);
+    let mut it = [0u64; 4]; // [iv_sec, iv_ns, val_sec, val_ns]
+    it[3] = 20_000_000; // 20 ms oneshot
+    assert_eq!(
+        syscall(86, [tfd as usize, 0, it.as_ptr() as usize, 0, 0, 0]),
+        0
+    );
+    let mut cur = [0u64; 4];
+    assert_eq!(call(87, tfd as usize, cur.as_mut_ptr() as usize, 0), 0);
+    let mut exp = 0u64;
+    assert_eq!(call(63, tfd as usize, (&raw mut exp) as usize, 8), 8);
+    assert!(exp >= 1);
+
+    // 3. epoll_create1 / epoll_ctl / epoll_pwait：监控 eventfd 与 timerfd，拒绝普通文件与自嵌套。
+    let ep = call(20, 0x80000, 0, 0);
+    assert!(ep >= 0);
+    let mut ev = [0u8; 16];
+    ev[0..4].copy_from_slice(&1u32.to_le_bytes()); // EPOLLIN
+    ev[8..16].copy_from_slice(&0x1234_5678u64.to_le_bytes());
+    assert_eq!(
+        syscall(
+            21,
+            [ep as usize, 1, ep as usize, ev.as_ptr() as usize, 0, 0]
+        ),
+        -22
+    ); // self -> EINVAL
+    assert_eq!(
+        syscall(
+            21,
+            [ep as usize, 1, efd as usize, ev.as_ptr() as usize, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            21,
+            [ep as usize, 1, efd as usize, ev.as_ptr() as usize, 0, 0]
+        ),
+        -17
+    ); // duplicate -> EEXIST
+    let mut out = [0u8; 16];
+    assert_eq!(
+        syscall(22, [ep as usize, out.as_mut_ptr() as usize, 1, 0, 0, 0]),
+        1
+    );
+    assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()) & 1, 1);
+    assert_eq!(
+        u64::from_le_bytes(out[8..16].try_into().unwrap()),
+        0x1234_5678
+    );
+    // 消费 eventfd 后 epoll_pwait timeout=0 应返回 0。
+    assert_eq!(call(63, efd as usize, (&raw mut val) as usize, 8), 8);
+    assert_eq!(val, 5);
+    assert_eq!(
+        syscall(22, [ep as usize, out.as_mut_ptr() as usize, 1, 0, 0, 0]),
+        0
+    );
+    // timerfd 20ms 到期唤醒阻塞中的 epoll_pwait。
+    ev[8..16].copy_from_slice(&0x9988u64.to_le_bytes());
+    assert_eq!(
+        syscall(
+            21,
+            [ep as usize, 1, tfd as usize, ev.as_ptr() as usize, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(86, [tfd as usize, 0, it.as_ptr() as usize, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        syscall(22, [ep as usize, out.as_mut_ptr() as usize, 1, 1000, 0, 0]),
+        1
+    );
+    assert_eq!(u64::from_le_bytes(out[8..16].try_into().unwrap()), 0x9988);
+    assert_eq!(call(57, ep as usize, 0, 0), 0);
+    assert_eq!(call(57, tfd as usize, 0, 0), 0);
+    assert_eq!(call(57, efd as usize, 0, 0), 0);
+
+    // 4. mincore：区分懒匿名未触碰页（0）与已触碰/MADV_WILLNEED 常驻页（1），非法输出指针返回 EFAULT。
+    let mc = syscall(222, [0, 8192, 3, 0x22, usize::MAX, 0]);
+    assert!(mc > 0);
+    let mc = mc as usize;
+    unsafe { *(mc as *mut u8) = 1 };
+    assert_eq!(call(232, mc, 8192, 0), -14); // EFAULT
+    let mut vec = [0xffu8; 2];
+    assert_eq!(call(232, mc, 8192, vec.as_mut_ptr() as usize), 0);
+    assert_eq!(vec, [1, 0]);
+    assert_eq!(call(233, mc, 8192, 3), 0); // MADV_WILLNEED 预落页
+    assert_eq!(call(232, mc, 8192, vec.as_mut_ptr() as usize), 0);
+    assert_eq!(vec, [1, 1]);
+    assert_eq!(call(215, mc, 8192, 0), 0);
+    // /proc/sys/kernel/tainted 应返回 "0\n"。
+    let taint = call(56, CWD, c"/proc/sys/kernel/tainted".as_ptr() as usize, 0);
+    assert!(taint >= 0);
+    let mut tbuf = [0u8; 4];
+    assert_eq!(read(taint as usize, &mut tbuf), 2);
+    assert_eq!(&tbuf[..2], b"0\n");
+    assert_eq!(call(57, taint as usize, 0, 0), 0);
+
+    // 5. fallocate：普通文件扩展与 PUNCH_HOLE 清零，普通文件 epoll_ctl 返回 EPERM。
+    let ffd = syscall(
+        56,
+        [
+            CWD,
+            c"/tmp/falloc-test".as_ptr() as usize,
+            0o102,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(ffd >= 0);
+    let ep2 = call(20, 0, 0, 0);
+    assert!(ep2 >= 0);
+    assert_eq!(
+        syscall(
+            21,
+            [ep2 as usize, 1, ffd as usize, ev.as_ptr() as usize, 0, 0]
+        ),
+        -1
+    ); // regular file -> EPERM
+    assert_eq!(call(57, ep2 as usize, 0, 0), 0);
+    assert_eq!(syscall(47, [ffd as usize, 1, 0, 4096, 0, 0]), -95); // KEEP_SIZE alone -> EOPNOTSUPP
+    assert_eq!(syscall(47, [ffd as usize, 0, 0, 4096, 0, 0]), 0);
+    let mut st = [0u8; 128];
+    assert_eq!(call(80, ffd as usize, st.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(i64::from_le_bytes(st[48..56].try_into().unwrap()), 4096);
+    assert_eq!(write(ffd as usize, b"ABCD"), 4);
+    assert_eq!(syscall(47, [ffd as usize, 3, 1, 2, 0, 0]), 0); // PUNCH_HOLE | KEEP_SIZE
+    assert_eq!(call(62, ffd as usize, 0, 0), 0);
+    assert_eq!(call(62, ffd as usize, 0, 3), 0); // SEEK_DATA
+    assert_eq!(call(62, ffd as usize, 0, 4), 4096); // SEEK_HOLE -> EOF
+    assert_eq!(call(62, ffd as usize, 4096, 4), -6); // past EOF -> ENXIO
+    assert_eq!(call(62, ffd as usize, 0, 0), 0);
+    let mut fbuf = [0u8; 4];
+    assert_eq!(read(ffd as usize, &mut fbuf), 4);
+    assert_eq!(&fbuf, b"A\0\0D");
+    assert_eq!(call(57, ffd as usize, 0, 0), 0);
+    assert_eq!(call(35, CWD, c"/tmp/falloc-test".as_ptr() as usize, 0), 0);
+
+    // 6. POSIX 定时器（timer_create / settime / gettime / getoverrun / delete + SI_TIMER）。
+    let mut ptid = -1i32;
+    assert_eq!(call(107, 4, 0, (&raw mut ptid) as usize), -95); // CLOCK_MONOTONIC_RAW -> EOPNOTSUPP
+    assert_eq!(
+        call(107, (-1isize) as usize, 0, (&raw mut ptid) as usize),
+        -22
+    ); // invalid clockid -> EINVAL
+    let mask_usr1 = 1u64 << 9; // SIGUSR1 = 10
+    assert_eq!(
+        syscall(135, [0, (&raw const mask_usr1) as usize, 0, 8, 0, 0]),
+        0
+    ); // SIG_BLOCK
+    let mut sev = [0u8; 64];
+    sev[0..8].copy_from_slice(&0x55aausize.to_le_bytes()); // sigev_value
+    sev[8..12].copy_from_slice(&10i32.to_le_bytes()); // SIGUSR1
+    sev[12..16].copy_from_slice(&0i32.to_le_bytes()); // SIGEV_SIGNAL
+    assert_eq!(
+        call(107, 1, sev.as_ptr() as usize, (&raw mut ptid) as usize),
+        0
+    );
+    assert!(ptid >= 0);
+    let mut pit = [0u64; 4];
+    pit[3] = 15_000_000; // 15 ms oneshot
+    let mut pold = [0u64; 4];
+    assert_eq!(
+        syscall(
+            110,
+            [
+                ptid as usize,
+                0,
+                pit.as_ptr() as usize,
+                pold.as_mut_ptr() as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(pold, [0; 4]);
+    let mut pcur = [0u64; 4];
+    assert_eq!(call(108, ptid as usize, pcur.as_mut_ptr() as usize, 0), 0);
+    let mut sinfo = [0u8; 128];
+    let wt = [1i64, 0i64]; // 1s timeout
+    assert_eq!(
+        syscall(
+            137,
+            [
+                (&raw const mask_usr1) as usize,
+                sinfo.as_mut_ptr() as usize,
+                wt.as_ptr() as usize,
+                8,
+                0,
+                0
+            ]
+        ),
+        10
+    );
+    assert_eq!(i32::from_le_bytes(sinfo[8..12].try_into().unwrap()), -2); // SI_TIMER
+    assert_eq!(i32::from_le_bytes(sinfo[16..20].try_into().unwrap()), ptid);
+    assert_eq!(
+        usize::from_le_bytes(sinfo[24..32].try_into().unwrap()),
+        0x55aa
+    );
+    assert!(call(109, ptid as usize, 0, 0) >= 0); // timer_getoverrun
+    assert_eq!(call(111, ptid as usize, 0, 0), 0); // timer_delete
+    assert_eq!(call(108, ptid as usize, pcur.as_mut_ptr() as usize, 0), -22);
+    assert_eq!(
+        syscall(135, [1, (&raw const mask_usr1) as usize, 0, 8, 0, 0]),
+        0
+    ); // SIG_UNBLOCK
+
+    // 7. /dev/loop-control 与 /dev/loop0 回环块设备（LOOP_CONFIGURE / offset / sizelimit / BLK* / 双向读写）。
+    let lctl = call(56, CWD, c"/dev/loop-control".as_ptr() as usize, 2);
+    assert!(lctl >= 0);
+    let free_nr = call(29, lctl as usize, 0x4C82, 0); // LOOP_CTL_GET_FREE
+    assert_eq!(free_nr, 0);
+    let ldev = call(56, CWD, c"/dev/loop0".as_ptr() as usize, 2);
+    assert!(ldev >= 0);
+    assert_eq!(call(29, ldev as usize, 0x4C01, 0), -6); // LOOP_CLR_FD unbound -> ENXIO
+    let mut linfo = [0u8; 232];
+    assert_eq!(
+        call(29, ldev as usize, 0x4C05, linfo.as_mut_ptr() as usize),
+        -6
+    ); // LOOP_GET_STATUS64 unbound -> ENXIO
+    let lback = syscall(
+        56,
+        [
+            CWD,
+            c"/tmp/loop-back.img".as_ptr() as usize,
+            0o102,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(lback >= 0);
+    assert_eq!(call(46, lback as usize, 16384, 0), 0); // ftruncate 16 KiB
+    assert_eq!(call(62, lback as usize, 4096, 0), 4096);
+    assert_eq!(write(lback as usize, b"LOOP-DATA"), 9);
+    // LOOP_CONFIGURE: offset=4096, sizelimit=8192, block_size=1024
+    let mut lcfg = [0u8; 248];
+    lcfg[0..4].copy_from_slice(&(lback as u32).to_le_bytes());
+    lcfg[4..8].copy_from_slice(&1024u32.to_le_bytes());
+    lcfg[8 + 24..8 + 32].copy_from_slice(&4096u64.to_le_bytes());
+    lcfg[8 + 32..8 + 40].copy_from_slice(&8192u64.to_le_bytes());
+    assert_eq!(call(29, ldev as usize, 0x4C0A, lcfg.as_ptr() as usize), 0);
+    assert_eq!(call(29, ldev as usize, 0x4C00, lback as usize), -16); // already bound -> EBUSY
+    assert_eq!(call(29, lctl as usize, 0x4C81, 0), -16); // LOOP_CTL_REMOVE bound -> EBUSY
+    let mut blk_bytes = 0u64;
+    let mut blk_ssz = 0i32;
+    assert_eq!(
+        call(
+            29,
+            ldev as usize,
+            0x8008_1272,
+            (&raw mut blk_bytes) as usize
+        ),
+        0
+    );
+    assert_eq!(blk_bytes, 8192);
+    assert_eq!(
+        call(29, ldev as usize, 0x1268, (&raw mut blk_ssz) as usize),
+        0
+    );
+    assert_eq!(blk_ssz, 1024);
+    assert_eq!(
+        call(29, ldev as usize, 0x4C05, linfo.as_mut_ptr() as usize),
+        0
+    );
+    assert_eq!(u64::from_le_bytes(linfo[24..32].try_into().unwrap()), 4096);
+    assert_eq!(u64::from_le_bytes(linfo[32..40].try_into().unwrap()), 8192);
+    let mut lrd = [0u8; 9];
+    assert_eq!(read(ldev as usize, &mut lrd), 9);
+    assert_eq!(&lrd, b"LOOP-DATA");
+    assert_eq!(call(62, ldev as usize, 0, 0), 0);
+    assert_eq!(write(ldev as usize, b"BACK-SYNC"), 9);
+    assert_eq!(call(62, lback as usize, 4096, 0), 4096);
+    assert_eq!(read(lback as usize, &mut lrd), 9);
+    assert_eq!(&lrd, b"BACK-SYNC");
+    assert_eq!(call(29, ldev as usize, 0x4C01, 0), 0); // LOOP_CLR_FD
+    assert_eq!(
+        call(
+            29,
+            ldev as usize,
+            0x8008_1272,
+            (&raw mut blk_bytes) as usize
+        ),
+        0
+    );
+    assert_eq!(blk_bytes, 0);
+    assert_eq!(call(57, ldev as usize, 0, 0), 0);
+    assert_eq!(call(57, lctl as usize, 0, 0), 0);
+    assert_eq!(call(57, lback as usize, 0, 0), 0);
+    assert_eq!(call(35, CWD, c"/tmp/loop-back.img".as_ptr() as usize, 0), 0);
 }
 
 fn check_lazy_anon_mmap() {

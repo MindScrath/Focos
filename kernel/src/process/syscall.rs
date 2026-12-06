@@ -56,6 +56,34 @@ impl Scheduler {
                 mem.write(a + len - 1, &[0])?;
                 len
             }
+            nr::EVENTFD2 => task.fds.eventfd(a as u32, b)?,
+            nr::EPOLL_CREATE1 => task.fds.epoll_create(a)?,
+            nr::EPOLL_CTL => {
+                const EPOLL_CTL_DEL: usize = 2;
+                let ep_file = task.fds.get(a)?;
+                let target = task.fds.get(c)?;
+                let ep = ep_file.epoll()?;
+                let (events, data) = if b == EPOLL_CTL_DEL {
+                    (0, 0)
+                } else {
+                    let mut raw = [0u8; 16];
+                    task.memory.borrow().read(d, &mut raw)?;
+                    (
+                        u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                        u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+                    )
+                };
+                ep.borrow_mut().ctl(&ep_file, b, c, &target, events, data)?;
+                0
+            }
+            nr::EPOLL_PWAIT | nr::EPOLL_PWAIT2 => {
+                return super::poll::start_epoll(
+                    task,
+                    number == nr::EPOLL_PWAIT2,
+                    args,
+                    self.timer.frequency,
+                );
+            }
             nr::DUP => task.fds.dup(a)?,
             nr::DUP3 => {
                 let replaced = (a != b)
@@ -75,23 +103,7 @@ impl Scheduler {
                     task.fds.fcntl(a, b, c)?
                 }
             }
-            nr::IOCTL => {
-                const RTC_RD_TIME: u32 = 0x8024_7009;
-                let file = task.fds.get(a)?;
-                if file.is_path_only() {
-                    return Err(EBADF);
-                }
-                if b as u32 == RTC_RD_TIME {
-                    let meta = file.metadata()?;
-                    if crate::fs::DevFs::is_rtc_node(&meta) {
-                        let secs = super::runtime::realtime_ns().unwrap_or(0) / 1_000_000_000;
-                        let rtc = encode_rtc_time(secs as i64);
-                        task.memory.borrow().write(c, &rtc)?;
-                        return Ok(Action::Return(0));
-                    }
-                }
-                return Err(ENOTTY);
-            }
+            nr::IOCTL => handle_ioctl(task, a, b as u32, c)?,
             nr::FLOCK => {
                 let file = task.fds.get(a)?;
                 if file.is_path_only() {
@@ -337,6 +349,61 @@ impl Scheduler {
                     .map_err(FsError::to_errno)?;
                 0
             }
+            nr::FALLOCATE => {
+                const FALLOC_FL_KEEP_SIZE: usize = 1;
+                const FALLOC_FL_PUNCH_HOLE: usize = 2;
+                let off = c as i64;
+                let len = d as i64;
+                if off < 0 || len <= 0 {
+                    return Err(EINVAL);
+                }
+                let end = off.checked_add(len).ok_or(EFBIG)? as u64;
+                let fd = task.fds.get(a)?;
+                if fd.is_path_only() || !fd.can_write() {
+                    return Err(EBADF);
+                }
+                let Ok(node) = fd.node() else {
+                    let kind = fd.metadata()?.kind;
+                    return Err(if kind == NodeKind::Fifo {
+                        ESPIPE
+                    } else {
+                        ENODEV
+                    });
+                };
+                match node.kind() {
+                    NodeKind::RegularFile => {}
+                    NodeKind::Directory => return Err(EISDIR),
+                    NodeKind::Fifo => return Err(ESPIPE),
+                    _ => return Err(ENODEV),
+                }
+                if node.is_read_only() {
+                    return Err(EROFS);
+                }
+                if !matches!(b, 0 | 3) {
+                    return Err(EOPNOTSUPP);
+                }
+                let size = node.stat().map_err(FsError::to_errno)?.size;
+                if b == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) {
+                    let hole_end = end.min(size);
+                    let mut cur = off as u64;
+                    let zeros = [0u8; 4096];
+                    while cur < hole_end {
+                        let chunk = (hole_end - cur).min(zeros.len() as u64) as usize;
+                        let n = node
+                            .write_at(cur, &zeros[..chunk])
+                            .map_err(FsError::to_errno)?;
+                        if n == 0 {
+                            break;
+                        }
+                        task.files.mappings.wrote(node, cur, &zeros[..n]);
+                        cur += n as u64;
+                    }
+                } else if end > size {
+                    node.truncate(end).map_err(FsError::to_errno)?;
+                    task.files.mappings.truncated(node, end);
+                }
+                0
+            }
             nr::FCHMOD => {
                 let fd = task.fds.get(a)?;
                 if fd.is_path_only() {
@@ -483,6 +550,63 @@ impl Scheduler {
                 let node = fd.node().map_err(|_| EINVAL)?;
                 task.files.mappings.sync_file(node)?;
                 node.sync().map_err(FsError::to_errno)?;
+                0
+            }
+            nr::TIMERFD_CREATE => task.fds.timerfd(a, b)?,
+            nr::TIMERFD_SETTIME => {
+                const TFD_TIMER_ABSTIME: usize = 1;
+                const TFD_TIMER_CANCEL_ON_SET: usize = 2;
+                if b & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
+                    return Err(EINVAL);
+                }
+                let file = task.fds.get(a)?;
+                let tf = file.timerfd()?;
+                let mem = task.memory.borrow();
+                let mut raw = [0u8; 32];
+                mem.read(c, &mut raw)?;
+                let iv_sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+                let iv_ns = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                let val_sec = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+                let val_ns = i64::from_le_bytes(raw[24..32].try_into().unwrap());
+                if iv_sec < 0
+                    || !(0..1_000_000_000).contains(&iv_ns)
+                    || val_sec < 0
+                    || !(0..1_000_000_000).contains(&val_ns)
+                {
+                    return Err(EINVAL);
+                }
+                let iv_total = (iv_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(iv_ns as u64);
+                let val_total = (val_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(val_ns as u64);
+                if d != 0 {
+                    mem.check(d, 32, true)?;
+                }
+                let (old_rem, old_iv) =
+                    tf.borrow_mut()
+                        .settime(b & TFD_TIMER_ABSTIME != 0, val_total, iv_total);
+                if d != 0 {
+                    let mut out = [0u8; 32];
+                    out[0..8].copy_from_slice(&(old_iv / 1_000_000_000).to_le_bytes());
+                    out[8..16].copy_from_slice(&(old_iv % 1_000_000_000).to_le_bytes());
+                    out[16..24].copy_from_slice(&(old_rem / 1_000_000_000).to_le_bytes());
+                    out[24..32].copy_from_slice(&(old_rem % 1_000_000_000).to_le_bytes());
+                    mem.write(d, &out)?;
+                }
+                0
+            }
+            nr::TIMERFD_GETTIME => {
+                let file = task.fds.get(a)?;
+                let tf = file.timerfd()?;
+                let (rem, iv) = tf.borrow_mut().gettime();
+                let mut out = [0u8; 32];
+                out[0..8].copy_from_slice(&(iv / 1_000_000_000).to_le_bytes());
+                out[8..16].copy_from_slice(&(iv % 1_000_000_000).to_le_bytes());
+                out[16..24].copy_from_slice(&(rem / 1_000_000_000).to_le_bytes());
+                out[24..32].copy_from_slice(&(rem % 1_000_000_000).to_le_bytes());
+                task.memory.borrow().write(b, &out)?;
                 0
             }
             nr::UMASK => core::mem::replace(&mut task.fs_context.borrow_mut().umask, a & 0o777),
@@ -966,6 +1090,11 @@ impl Scheduler {
             nr::GETITIMER | nr::SETITIMER => {
                 return task.itimer(number, a, b, c, self.timer.frequency);
             }
+            nr::TIMER_CREATE => self.timer_create(task, a as i32, b, c)?,
+            nr::TIMER_GETTIME => self.timer_gettime(task, a as i32, b)?,
+            nr::TIMER_GETOVERRUN => self.timer_getoverrun(task, a as i32)?,
+            nr::TIMER_SETTIME => self.timer_settime(task, a as i32, b, c, d)?,
+            nr::TIMER_DELETE => self.timer_delete(task, a as i32)?,
             nr::KILL | nr::TKILL | nr::TGKILL => return self.send_signal(task, number, a, b, c),
             nr::RT_SIGQUEUEINFO => {
                 let pid = a as i32;
@@ -1525,6 +1654,7 @@ impl Scheduler {
                     action.mask = 0;
                     action.handler == 1
                 });
+                task.group_signals.borrow_mut().clear_posix_timers();
                 task.fds = task.fds.fork_copy();
                 for key in task.fds.on_exec() {
                     task.files.locks.release_inode(task.tgid, key);
@@ -1650,6 +1780,10 @@ impl Scheduler {
                 task.memory.borrow_mut().munlockall();
                 0
             }
+            nr::MINCORE => {
+                task.memory.borrow().mincore(a, b, c)?;
+                0
+            }
             nr::MADVISE => {
                 if !a.is_multiple_of(crate::mm::PAGE_SIZE) {
                     return Err(EINVAL);
@@ -1660,8 +1794,9 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 match c {
+                    3 => task.memory.borrow().populate_anon(a, b)?,
                     4 => task.memory.borrow_mut().madvise_dontneed(a, b)?,
-                    0..=3 | 8 | 9 | 12..=17 | 20..=25 => {
+                    0..=2 | 8 | 9 | 12..=17 | 20..=25 => {
                         task.memory.borrow().check_mapped(a, b)?;
                     }
                     _ => return Err(EINVAL),
@@ -2161,6 +2296,10 @@ fn io(
             break;
         }
     }
+    let min_size = file.min_io_size();
+    if min_size > 0 && len < min_size {
+        return Err(EINVAL);
+    }
     if !write && len != 0 && !file.read_ready() {
         return if file.flags() & NONBLOCK != 0 {
             Err(EAGAIN)
@@ -2169,7 +2308,14 @@ fn io(
         };
     }
     let n = if write {
-        file.write(&buf[..filled])?
+        match file.write(&buf[..filled]) {
+            Ok(n) => n,
+            Err(EAGAIN) if file.flags() & NONBLOCK == 0 && filled >= 8 => {
+                let val = u64::from_le_bytes(buf[..8].try_into().unwrap());
+                return Ok(Action::Block(Wait::EventFdWrite(fd, val)));
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         let n = file.read(&mut buf[..filled])?;
         let mut copied = 0;
@@ -2750,6 +2896,211 @@ fn mount_fs(
 }
 
 /// 将 Unix 秒数转为 Linux `struct rtc_time`（9 * i32 = 36 字节，UTC）。
+fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
+    const RTC_RD_TIME: u32 = 0x8024_7009;
+    // Loop control ioctls
+    const LOOP_CTL_ADD: u32 = 0x4C80;
+    const LOOP_CTL_REMOVE: u32 = 0x4C81;
+    const LOOP_CTL_GET_FREE: u32 = 0x4C82;
+    // Loop device ioctls
+    const LOOP_SET_FD: u32 = 0x4C00;
+    const LOOP_CLR_FD: u32 = 0x4C01;
+    const LOOP_SET_STATUS: u32 = 0x4C02;
+    const LOOP_GET_STATUS: u32 = 0x4C03;
+    const LOOP_SET_STATUS64: u32 = 0x4C04;
+    const LOOP_GET_STATUS64: u32 = 0x4C05;
+    const LOOP_SET_CAPACITY: u32 = 0x4C07;
+    const LOOP_SET_DIRECT_IO: u32 = 0x4C08;
+    const LOOP_SET_BLOCK_SIZE: u32 = 0x4C09;
+    const LOOP_CONFIGURE: u32 = 0x4C0A;
+    // Generic block device ioctls
+    const BLKROGET: u32 = 0x125E;
+    const BLKGETSIZE: u32 = 0x1260;
+    const BLKFLSBUF: u32 = 0x1261;
+    const BLKSSZGET: u32 = 0x1268;
+    const BLKBSZGET: u32 = 0x8008_1270;
+    const BLKGETSIZE64: u32 = 0x8008_1272;
+
+    let file = task.fds.get(fd)?;
+    if file.is_path_only() {
+        return Err(EBADF);
+    }
+    if req == RTC_RD_TIME {
+        let meta = file.metadata()?;
+        if crate::fs::DevFs::is_rtc_node(&meta) {
+            let secs = super::runtime::realtime_ns().unwrap_or(0) / 1_000_000_000;
+            let rtc = encode_rtc_time(secs as i64);
+            task.memory.borrow().write(arg, &rtc)?;
+            return Ok(0);
+        }
+    }
+    let Ok(node) = file.node() else {
+        return Err(ENOTTY);
+    };
+    if let Some(ctl) = node.loop_control() {
+        let vfs = &task.files.vfs;
+        return match req {
+            LOOP_CTL_ADD => {
+                let nr = u32::try_from(arg as i32).map_err(|_| EINVAL)?;
+                let added = ctl.ctl_add(nr).map_err(FsError::to_errno)?;
+                Ok(added as usize)
+            }
+            LOOP_CTL_REMOVE => {
+                let nr = u32::try_from(arg as i32).map_err(|_| EINVAL)?;
+                ctl.ctl_remove(nr, |key| vfs.is_backing_dev_mounted(key))
+                    .map_err(FsError::to_errno)?;
+                Ok(0)
+            }
+            LOOP_CTL_GET_FREE => {
+                let nr = ctl
+                    .ctl_get_free(|key| vfs.is_backing_dev_mounted(key))
+                    .map_err(FsError::to_errno)?;
+                Ok(nr as usize)
+            }
+            _ => Err(ENOTTY),
+        };
+    }
+    if let Some(loop_dev) = node.loop_device() {
+        let map_loop_err = |e: FsError| match e {
+            FsError::NoDevice => ENXIO,
+            other => other.to_errno(),
+        };
+        match req {
+            LOOP_SET_FD => {
+                let backing_file = task.fds.get(arg as u32 as usize)?;
+                if backing_file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let backing_node = backing_file.node().map_err(|_| EINVAL)?.clone();
+                if backing_node.kind() != NodeKind::RegularFile {
+                    return Err(EINVAL);
+                }
+                let ro =
+                    !backing_node.writable() || backing_node.is_read_only() || !node.writable();
+                let name = backing_file.path().unwrap_or("");
+                loop_dev
+                    .set_fd(backing_node, ro, name)
+                    .map_err(map_loop_err)?;
+                return Ok(0);
+            }
+            LOOP_CLR_FD => {
+                if !loop_dev.is_bound() {
+                    return Err(ENXIO);
+                }
+                if task.files.vfs.is_backing_dev_mounted(loop_dev.dev_key()) {
+                    return Err(EBUSY);
+                }
+                loop_dev.clear_fd().map_err(map_loop_err)?;
+                return Ok(0);
+            }
+            LOOP_GET_STATUS64 => {
+                let raw = loop_dev.get_status64().map_err(map_loop_err)?;
+                task.memory.borrow().write(arg, &raw)?;
+                return Ok(0);
+            }
+            LOOP_SET_STATUS64 => {
+                let mut raw = [0u8; 232];
+                task.memory.borrow().read(arg, &mut raw)?;
+                loop_dev.set_status64(&raw).map_err(map_loop_err)?;
+                return Ok(0);
+            }
+            LOOP_GET_STATUS => {
+                let raw = loop_dev.get_status32().map_err(map_loop_err)?;
+                task.memory.borrow().write(arg, &raw)?;
+                return Ok(0);
+            }
+            LOOP_SET_STATUS => {
+                let mut raw = [0u8; 160];
+                task.memory.borrow().read(arg, &mut raw)?;
+                loop_dev.set_status32(&raw).map_err(map_loop_err)?;
+                return Ok(0);
+            }
+            LOOP_SET_CAPACITY => {
+                if !loop_dev.is_bound() {
+                    return Err(ENXIO);
+                }
+                return Ok(0);
+            }
+            LOOP_SET_DIRECT_IO => {
+                loop_dev.set_direct_io(arg != 0).map_err(map_loop_err)?;
+                return Ok(0);
+            }
+            LOOP_SET_BLOCK_SIZE => {
+                let sz = u32::try_from(arg).map_err(|_| EINVAL)?;
+                loop_dev.set_block_size(sz).map_err(map_loop_err)?;
+                return Ok(0);
+            }
+            LOOP_CONFIGURE => {
+                let mut cfg = [0u8; 248];
+                task.memory.borrow().read(arg, &mut cfg)?;
+                let reserved = u64::from_le_bytes(cfg[240..248].try_into().unwrap());
+                if reserved != 0 {
+                    return Err(EINVAL);
+                }
+                let bfd = u32::from_le_bytes(cfg[0..4].try_into().unwrap()) as usize;
+                let bsz = u32::from_le_bytes(cfg[4..8].try_into().unwrap());
+                let info64: [u8; 232] = cfg[8..240].try_into().unwrap();
+                let backing_file = task.fds.get(bfd)?;
+                if backing_file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let backing_node = backing_file.node().map_err(|_| EINVAL)?.clone();
+                if backing_node.kind() != NodeKind::RegularFile {
+                    return Err(EINVAL);
+                }
+                let ro =
+                    !backing_node.writable() || backing_node.is_read_only() || !node.writable();
+                let name = backing_file.path().unwrap_or("");
+                loop_dev
+                    .configure(backing_node, ro, name, bsz, &info64)
+                    .map_err(map_loop_err)?;
+                return Ok(0);
+            }
+            _ => {}
+        }
+    }
+    if let Some(blk) = node.block_device() {
+        let sector_size: u32 = node
+            .loop_device()
+            .map_or(crate::block::BLOCK_SIZE as u32, |l| l.block_size());
+        let mem = task.memory.borrow();
+        return match req {
+            BLKROGET => {
+                let ro: i32 = i32::from(blk.read_only());
+                mem.write(arg, &ro.to_le_bytes())?;
+                Ok(0)
+            }
+            BLKGETSIZE => {
+                let sectors = blk.block_count() as usize;
+                mem.write(arg, &sectors.to_le_bytes())?;
+                Ok(0)
+            }
+            BLKGETSIZE64 => {
+                let bytes = blk
+                    .block_count()
+                    .saturating_mul(crate::block::BLOCK_SIZE as u64);
+                mem.write(arg, &bytes.to_le_bytes())?;
+                Ok(0)
+            }
+            BLKSSZGET => {
+                mem.write(arg, &(sector_size as i32).to_le_bytes())?;
+                Ok(0)
+            }
+            BLKBSZGET => {
+                let bsz = (sector_size as usize).max(crate::mm::PAGE_SIZE);
+                mem.write(arg, &bsz.to_le_bytes())?;
+                Ok(0)
+            }
+            BLKFLSBUF => match blk.flush() {
+                Ok(()) | Err(crate::block::BlockError::Unsupported) => Ok(0),
+                Err(e) => Err(FsError::from(e).to_errno()),
+            },
+            _ => Err(ENOTTY),
+        };
+    }
+    Err(ENOTTY)
+}
+
 fn encode_rtc_time(unix_secs: i64) -> [u8; 36] {
     let days = unix_secs.div_euclid(86_400);
     let rem = unix_secs.rem_euclid(86_400);

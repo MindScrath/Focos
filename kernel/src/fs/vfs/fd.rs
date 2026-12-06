@@ -254,12 +254,24 @@ impl OpenFileDescription {
         self.mount.fs.console_io(self.ino)
     }
 
-    pub(crate) fn readable(&self) -> bool {
+    pub fn block_device(&self) -> Option<Arc<dyn crate::block::SharedBlockDevice>> {
+        self.mount.fs.block_device(self.ino)
+    }
+
+    pub fn loop_device(&self) -> Option<Arc<super::LoopDevice>> {
+        self.mount.fs.loop_device(self.ino)
+    }
+
+    pub fn loop_control(&self) -> Option<&super::LoopControl> {
+        self.mount.fs.loop_control(self.ino)
+    }
+
+    pub fn readable(&self) -> bool {
         !self.flags.contains(OpenFlags::PATH)
             && (!self.flags.contains(OpenFlags::WRONLY) || self.flags.contains(OpenFlags::RDWR))
     }
 
-    pub(crate) fn writable(&self) -> bool {
+    pub fn writable(&self) -> bool {
         !self.flags.contains(OpenFlags::PATH)
             && self.flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR)
     }

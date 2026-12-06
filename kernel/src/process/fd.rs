@@ -4,11 +4,24 @@ use crate::fs::{
     FdTable, FsCreds, FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, PathBase,
     SeekFrom,
 };
-use alloc::{collections::VecDeque, rc::Rc, sync::Arc};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    rc::{Rc, Weak},
+    sync::Arc,
+    vec::Vec,
+};
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const APPEND: usize = 0x400;
+const EFD_SEMAPHORE: usize = 1;
+const EPOLL_CTL_ADD: usize = 1;
+const EPOLL_CTL_DEL: usize = 2;
+const EPOLL_CTL_MOD: usize = 3;
+const EPOLLONESHOT: u32 = 1 << 30;
+const EPOLLET: u32 = 1 << 31;
+const EPOLL_MAX_NESTS: usize = 4;
+const EPOLL_MAX_DEPTH: usize = 6;
 static NEXT_PIPE: AtomicU64 = AtomicU64::new(1);
 
 pub const CLOEXEC: usize = 0x80000;
@@ -16,12 +29,338 @@ pub const NONBLOCK: usize = 0x800;
 pub(super) const O_PATH: usize = 0x200000;
 pub(super) const FD_LIMIT: usize = 1024;
 pub const PIPE_BUF: usize = 4096;
+const PIPE_MAX_SZ: usize = 1024 * 1024;
 
 struct Pipe {
     ino: u64,
     bytes: VecDeque<u8>,
+    capacity: usize,
     reader: bool,
     writer: bool,
+}
+
+struct EventFd {
+    ino: u64,
+    count: u64,
+    semaphore: bool,
+}
+
+pub(super) struct TimerFd {
+    ino: u64,
+    clockid: usize,
+    deadline_ns: Option<u64>,
+    interval_ns: u64,
+    expirations: u64,
+}
+
+impl TimerFd {
+    fn now_ns(&self) -> u64 {
+        if self.clockid == 0 {
+            super::runtime::realtime_ns().unwrap_or_else(super::runtime::monotonic_ns)
+        } else {
+            super::runtime::monotonic_ns()
+        }
+    }
+
+    fn refresh(&mut self) {
+        let Some(dl) = self.deadline_ns else {
+            return;
+        };
+        let now = self.now_ns();
+        if now < dl {
+            return;
+        }
+        if let Some(q) = (now - dl).checked_div(self.interval_ns) {
+            let ticks = q + 1;
+            self.expirations = self.expirations.saturating_add(ticks);
+            self.deadline_ns = Some(dl.saturating_add(ticks.saturating_mul(self.interval_ns)));
+        } else {
+            self.expirations = self.expirations.saturating_add(1);
+            self.deadline_ns = None;
+        }
+    }
+
+    pub fn settime(&mut self, abstime: bool, value_ns: u64, interval_ns: u64) -> (u64, u64) {
+        let old = self.gettime();
+        self.expirations = 0;
+        if value_ns == 0 {
+            self.deadline_ns = None;
+            self.interval_ns = 0;
+        } else {
+            let dl = if abstime {
+                value_ns
+            } else {
+                self.now_ns().saturating_add(value_ns)
+            };
+            self.deadline_ns = Some(dl);
+            self.interval_ns = interval_ns;
+        }
+        old
+    }
+
+    pub fn gettime(&mut self) -> (u64, u64) {
+        self.refresh();
+        let rem = self
+            .deadline_ns
+            .map_or(0, |dl| dl.saturating_sub(self.now_ns()));
+        let iv = if self.deadline_ns.is_some() {
+            self.interval_ns
+        } else {
+            0
+        };
+        (rem, iv)
+    }
+
+    fn deadline_ticks(&mut self) -> Option<u64> {
+        self.refresh();
+        let now_ticks = crate::hal::read_time();
+        if self.expirations > 0 {
+            return Some(now_ticks);
+        }
+        let dl = self.deadline_ns?;
+        let rem_ns = dl.saturating_sub(self.now_ns());
+        let freq = super::runtime::timer_freq();
+        let rem_ticks = (u128::from(rem_ns) * u128::from(freq)).div_ceil(1_000_000_000);
+        Some(now_ticks.saturating_add(u64::try_from(rem_ticks).unwrap_or(u64::MAX)))
+    }
+}
+
+struct EpollEntry {
+    target: Weak<OpenFile>,
+    events: u32,
+    data: u64,
+    last_ready: i16,
+    disabled: bool,
+}
+
+pub(super) struct Epoll {
+    ino: u64,
+    entries: BTreeMap<(usize, usize), EpollEntry>,
+    parents: Vec<Weak<OpenFile>>,
+    cursor: usize,
+}
+
+impl Epoll {
+    fn contains_epoll(&self, needle: *const OpenFile, depth: usize) -> bool {
+        if depth >= EPOLL_MAX_DEPTH {
+            return true;
+        }
+        for entry in self.entries.values() {
+            let Some(f) = entry.target.upgrade() else {
+                continue;
+            };
+            if core::ptr::eq(Rc::as_ptr(&f), needle) {
+                return true;
+            }
+            if let Kind::Epoll(sub) = &f.kind
+                && sub.borrow().contains_epoll(needle, depth + 1)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn max_descendant_depth(&self, depth: usize) -> usize {
+        if depth >= EPOLL_MAX_DEPTH {
+            return 0;
+        }
+        let mut best = 0usize;
+        for entry in self.entries.values() {
+            let Some(f) = entry.target.upgrade() else {
+                continue;
+            };
+            if let Kind::Epoll(sub) = &f.kind {
+                best = best.max(1 + sub.borrow().max_descendant_depth(depth + 1));
+            }
+        }
+        best
+    }
+
+    fn max_ancestor_depth(&self, depth: usize) -> usize {
+        if depth >= EPOLL_MAX_DEPTH {
+            return 0;
+        }
+        let mut best = 0usize;
+        for parent in &self.parents {
+            let Some(f) = parent.upgrade() else {
+                continue;
+            };
+            if let Kind::Epoll(sup) = &f.kind {
+                best = best.max(1 + sup.borrow().max_ancestor_depth(depth + 1));
+            }
+        }
+        best
+    }
+
+    pub fn ctl(
+        &mut self,
+        self_file: &Rc<OpenFile>,
+        op: usize,
+        fd: usize,
+        target: &Rc<OpenFile>,
+        events: u32,
+        data: u64,
+    ) -> Result<()> {
+        if Rc::ptr_eq(self_file, target) {
+            return Err(EINVAL);
+        }
+        if !target.is_epoll_supported() {
+            return Err(EPERM);
+        }
+        // 清理已关闭的目标与父级描述符。
+        self.entries.retain(|_, e| e.target.strong_count() > 0);
+        self.parents.retain(|p| p.strong_count() > 0);
+        let key = (Rc::as_ptr(target) as usize, fd);
+        match op {
+            EPOLL_CTL_ADD => {
+                if self.entries.contains_key(&key) {
+                    return Err(EEXIST);
+                }
+                if let Kind::Epoll(sub) = &target.kind {
+                    let sub_ref = sub.borrow();
+                    if sub_ref.contains_epoll(Rc::as_ptr(self_file), 0) {
+                        return Err(ELOOP);
+                    }
+                    let total_depth =
+                        self.max_ancestor_depth(0) + 1 + sub_ref.max_descendant_depth(0);
+                    if total_depth > EPOLL_MAX_NESTS {
+                        return Err(EINVAL);
+                    }
+                    drop(sub_ref);
+                    sub.borrow_mut().parents.push(Rc::downgrade(self_file));
+                }
+                self.entries.insert(
+                    key,
+                    EpollEntry {
+                        target: Rc::downgrade(target),
+                        events,
+                        data,
+                        last_ready: 0,
+                        disabled: false,
+                    },
+                );
+                Ok(())
+            }
+            EPOLL_CTL_DEL => {
+                self.entries.remove(&key).ok_or(ENOENT)?;
+                if let Kind::Epoll(sub) = &target.kind {
+                    let self_ptr = Rc::as_ptr(self_file);
+                    sub.borrow_mut().parents.retain(|p| {
+                        p.upgrade()
+                            .is_some_and(|f| !core::ptr::eq(Rc::as_ptr(&f), self_ptr))
+                    });
+                }
+                Ok(())
+            }
+            EPOLL_CTL_MOD => {
+                let entry = self.entries.get_mut(&key).ok_or(ENOENT)?;
+                entry.events = events;
+                entry.data = data;
+                entry.last_ready = 0;
+                entry.disabled = false;
+                Ok(())
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn collect(&mut self, maxevents: usize, depth: usize) -> Vec<(u32, u64)> {
+        let mut out = Vec::new();
+        if depth >= EPOLL_MAX_DEPTH || maxevents == 0 {
+            return out;
+        }
+        self.entries.retain(|_, e| e.target.strong_count() > 0);
+        let total = self.entries.len();
+        if total == 0 {
+            self.cursor = 0;
+            return out;
+        }
+        let start = self.cursor % total;
+        let keys: Vec<(usize, usize)> = self.entries.keys().copied().collect();
+        let mut scanned = 0usize;
+        for step in 0..total {
+            let idx = (start + step) % total;
+            scanned = step + 1;
+            let Some(entry) = self.entries.get_mut(&keys[idx]) else {
+                continue;
+            };
+            if entry.disabled {
+                continue;
+            }
+            let Some(target) = entry.target.upgrade() else {
+                continue;
+            };
+            let req = (entry.events & 0x7fff) as i16;
+            let ready = target.poll_events_depth(req, depth + 1);
+            let deliver = if entry.events & EPOLLET != 0 {
+                let edge = ready & !entry.last_ready;
+                entry.last_ready = ready;
+                edge
+            } else {
+                entry.last_ready = ready;
+                ready
+            };
+            if deliver != 0 {
+                out.push((deliver as u16 as u32, entry.data));
+                if entry.events & EPOLLONESHOT != 0 {
+                    entry.disabled = true;
+                }
+                if out.len() >= maxevents {
+                    break;
+                }
+            }
+        }
+        self.cursor = (start + scanned) % total;
+        out
+    }
+
+    pub fn has_ready(&self, depth: usize) -> bool {
+        if depth >= EPOLL_MAX_DEPTH {
+            return false;
+        }
+        for entry in self.entries.values() {
+            if entry.disabled {
+                continue;
+            }
+            let Some(target) = entry.target.upgrade() else {
+                continue;
+            };
+            let req = (entry.events & 0x7fff) as i16;
+            let ready = target.poll_events_depth(req, depth + 1);
+            if entry.events & EPOLLET != 0 {
+                if ready & !entry.last_ready != 0 {
+                    return true;
+                }
+            } else if ready != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn external_wakeup(&self, depth: usize) -> bool {
+        if depth >= EPOLL_MAX_DEPTH {
+            return false;
+        }
+        self.entries.values().any(|entry| {
+            !entry.disabled
+                && entry.target.upgrade().is_some_and(|t| {
+                    t.is_console_input() || t.timer_deadline_ticks_depth(depth + 1).is_some()
+                })
+        })
+    }
+
+    pub fn next_deadline_ticks(&self, depth: usize) -> Option<u64> {
+        if depth >= EPOLL_MAX_DEPTH {
+            return None;
+        }
+        self.entries
+            .values()
+            .filter(|e| !e.disabled)
+            .filter_map(|e| e.target.upgrade()?.timer_deadline_ticks_depth(depth + 1))
+            .min()
+    }
 }
 
 enum Kind {
@@ -33,6 +372,9 @@ enum Kind {
         rx: Rc<RefCell<Pipe>>,
         tx: Rc<RefCell<Pipe>>,
     },
+    EventFd(Rc<RefCell<EventFd>>),
+    TimerFd(Rc<RefCell<TimerFd>>),
+    Epoll(Rc<RefCell<Epoll>>),
 }
 
 pub struct OpenFile {
@@ -59,19 +401,69 @@ impl OpenFile {
     pub fn can_read(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.readable(),
-            Kind::ReadPipe(_) | Kind::SocketPair { .. } => true,
-            Kind::WritePipe(_) | Kind::PathOnly(_) => false,
+            Kind::ReadPipe(_) | Kind::SocketPair { .. } | Kind::EventFd(_) | Kind::TimerFd(_) => {
+                true
+            }
+            Kind::WritePipe(_) | Kind::PathOnly(_) | Kind::Epoll(_) => false,
         }
     }
     pub fn can_write(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.writable(),
-            Kind::WritePipe(_) | Kind::SocketPair { .. } => true,
-            Kind::ReadPipe(_) | Kind::PathOnly(_) => false,
+            Kind::WritePipe(_) | Kind::SocketPair { .. } | Kind::EventFd(_) => true,
+            Kind::ReadPipe(_) | Kind::PathOnly(_) | Kind::TimerFd(_) | Kind::Epoll(_) => false,
         }
     }
     pub fn is_path_only(&self) -> bool {
         matches!(self.kind, Kind::PathOnly(_))
+    }
+    pub fn is_epoll_supported(&self) -> bool {
+        match &self.kind {
+            Kind::Node(f) => !matches!(f.kind(), NodeKind::RegularFile | NodeKind::Directory),
+            Kind::PathOnly(_) => false,
+            Kind::ReadPipe(_)
+            | Kind::WritePipe(_)
+            | Kind::SocketPair { .. }
+            | Kind::EventFd(_)
+            | Kind::TimerFd(_)
+            | Kind::Epoll(_) => true,
+        }
+    }
+    pub fn min_io_size(&self) -> usize {
+        match &self.kind {
+            Kind::EventFd(_) | Kind::TimerFd(_) => 8,
+            _ => 0,
+        }
+    }
+    pub fn timerfd(&self) -> Result<&Rc<RefCell<TimerFd>>> {
+        match &self.kind {
+            Kind::TimerFd(t) => Ok(t),
+            _ => Err(EINVAL),
+        }
+    }
+    pub fn epoll(&self) -> Result<&Rc<RefCell<Epoll>>> {
+        match &self.kind {
+            Kind::Epoll(e) => Ok(e),
+            _ => Err(EINVAL),
+        }
+    }
+    pub fn timer_deadline_ticks(&self) -> Option<u64> {
+        self.timer_deadline_ticks_depth(0)
+    }
+    fn timer_deadline_ticks_depth(&self, depth: usize) -> Option<u64> {
+        match &self.kind {
+            Kind::TimerFd(t) => t.borrow_mut().deadline_ticks(),
+            Kind::Epoll(e) => e.borrow().next_deadline_ticks(depth),
+            _ => None,
+        }
+    }
+    pub fn has_external_wakeup(&self) -> bool {
+        match &self.kind {
+            Kind::Node(f) => f.readable() && f.console_io().is_some(),
+            Kind::TimerFd(t) => t.borrow_mut().deadline_ticks().is_some(),
+            Kind::Epoll(e) => e.borrow().external_wakeup(0),
+            _ => false,
+        }
     }
 
     pub fn path(&self) -> Option<&str> {
@@ -87,13 +479,16 @@ impl OpenFile {
         };
         let p = pipe.borrow();
         Some(if p.reader {
-            Ok(PIPE_BUF - p.bytes.len())
+            Ok(p.capacity.saturating_sub(p.bytes.len()))
         } else {
             Err(EPIPE)
         })
     }
 
     pub fn poll_events(&self, requested: i16) -> i16 {
+        self.poll_events_depth(requested, 0)
+    }
+    fn poll_events_depth(&self, requested: i16, depth: usize) -> i16 {
         use super::poll::{ERR, HUP, IN, OUT, RDNORM, WRNORM};
         let (read, write) = (IN | RDNORM, OUT | WRNORM);
         let available = match &self.kind {
@@ -110,7 +505,7 @@ impl OpenFile {
             }
             Kind::WritePipe(pipe) => {
                 let p = pipe.borrow();
-                (if p.bytes.len() < PIPE_BUF { write } else { 0 })
+                (if p.bytes.len() < p.capacity { write } else { 0 })
                     | (if p.reader { 0 } else { ERR })
             }
             Kind::SocketPair { rx, tx } => {
@@ -118,8 +513,26 @@ impl OpenFile {
                 let t = tx.borrow();
                 (if r.bytes.is_empty() { 0 } else { read })
                     | (if r.writer { 0 } else { HUP })
-                    | (if t.bytes.len() < PIPE_BUF { write } else { 0 })
+                    | (if t.bytes.len() < t.capacity { write } else { 0 })
                     | (if t.reader { 0 } else { ERR })
+            }
+            Kind::EventFd(ev) => {
+                let e = ev.borrow();
+                (if e.count > 0 { read } else { 0 })
+                    | (if e.count < u64::MAX - 1 { write } else { 0 })
+                    | (if e.count == u64::MAX { ERR } else { 0 })
+            }
+            Kind::TimerFd(tf) => {
+                let mut t = tf.borrow_mut();
+                t.refresh();
+                if t.expirations > 0 { read } else { 0 }
+            }
+            Kind::Epoll(ep) => {
+                if ep.borrow().has_ready(depth) {
+                    read
+                } else {
+                    0
+                }
             }
             Kind::PathOnly(_) => 0,
         };
@@ -153,6 +566,18 @@ impl OpenFile {
                 let p = p.borrow();
                 !p.bytes.is_empty() || !p.writer
             }
+            Kind::EventFd(ev) => ev.borrow().count > 0,
+            Kind::TimerFd(tf) => {
+                let mut t = tf.borrow_mut();
+                t.refresh();
+                t.expirations > 0
+            }
+            _ => true,
+        }
+    }
+    pub fn can_write_eventfd(&self, val: u64) -> bool {
+        match &self.kind {
+            Kind::EventFd(ev) => ev.borrow().count <= u64::MAX - 1 - val,
             _ => true,
         }
     }
@@ -170,6 +595,40 @@ impl OpenFile {
                 }
                 Ok(n)
             }
+            Kind::EventFd(ev) => {
+                if dst.len() < 8 {
+                    return Err(EINVAL);
+                }
+                let mut e = ev.borrow_mut();
+                if e.count == 0 {
+                    return Err(EAGAIN);
+                }
+                let val = if e.semaphore {
+                    e.count -= 1;
+                    1
+                } else {
+                    let v = e.count;
+                    e.count = 0;
+                    v
+                };
+                dst[..8].copy_from_slice(&val.to_le_bytes());
+                Ok(8)
+            }
+            Kind::TimerFd(tf) => {
+                if dst.len() < 8 {
+                    return Err(EINVAL);
+                }
+                let mut t = tf.borrow_mut();
+                t.refresh();
+                if t.expirations == 0 {
+                    return Err(EAGAIN);
+                }
+                let val = t.expirations;
+                t.expirations = 0;
+                dst[..8].copy_from_slice(&val.to_le_bytes());
+                Ok(8)
+            }
+            Kind::Epoll(_) => Err(EINVAL),
             _ => Err(EBADF),
         }
     }
@@ -183,13 +642,29 @@ impl OpenFile {
                 if !p.reader && !data.is_empty() {
                     return Err(EPIPE);
                 }
-                let n = (PIPE_BUF - p.bytes.len()).min(data.len());
+                let n = p.capacity.saturating_sub(p.bytes.len()).min(data.len());
                 if n == 0 && !data.is_empty() {
                     return Err(EAGAIN);
                 }
                 p.bytes.extend(&data[..n]);
                 Ok(n)
             }
+            Kind::EventFd(ev) => {
+                if data.len() < 8 {
+                    return Err(EINVAL);
+                }
+                let val = u64::from_le_bytes(data[..8].try_into().unwrap());
+                if val == u64::MAX {
+                    return Err(EINVAL);
+                }
+                let mut e = ev.borrow_mut();
+                if e.count > u64::MAX - 1 - val {
+                    return Err(EAGAIN);
+                }
+                e.count += val;
+                Ok(8)
+            }
+            Kind::TimerFd(_) | Kind::Epoll(_) => Err(EINVAL),
             _ => Err(EBADF),
         }
     }
@@ -202,6 +677,15 @@ impl OpenFile {
             0 => SeekFrom::Start(u64::try_from(offset).map_err(|_| EINVAL)?),
             1 => SeekFrom::Current(offset),
             2 => SeekFrom::End(offset),
+            3 | 4 => {
+                let st = f.stat().map_err(FsError::to_errno)?;
+                let off = u64::try_from(offset).map_err(|_| ENXIO)?;
+                if off >= st.size {
+                    return Err(ENXIO);
+                }
+                let target = if whence == 3 { off } else { st.size };
+                return Ok(f.seek(SeekFrom::Start(target)).map_err(FsError::to_errno)? as usize);
+            }
             _ => return Err(EINVAL),
         };
         Ok(f.seek(pos).map_err(FsError::to_errno)? as usize)
@@ -226,6 +710,9 @@ impl OpenFile {
             Kind::Node(f) | Kind::PathOnly(f) => f.stats().map_err(FsError::to_errno),
             Kind::ReadPipe(_) | Kind::WritePipe(_) => Ok(FsStats::pseudo(0x50495045, 4, false)),
             Kind::SocketPair { .. } => Ok(FsStats::pseudo(0x534f434b, 7, false)),
+            Kind::EventFd(_) | Kind::TimerFd(_) | Kind::Epoll(_) => {
+                Ok(FsStats::pseudo(0x0904_1934, 8, false))
+            }
         }
     }
 
@@ -234,6 +721,9 @@ impl OpenFile {
             Kind::Node(f) | Kind::PathOnly(f) => return f.stat().map_err(FsError::to_errno),
             Kind::ReadPipe(p) | Kind::WritePipe(p) => (4, p.borrow().ino, NodeKind::Fifo),
             Kind::SocketPair { rx, .. } => (7, rx.borrow().ino, NodeKind::Socket),
+            Kind::EventFd(e) => (8, e.borrow().ino, NodeKind::RegularFile),
+            Kind::TimerFd(t) => (8, t.borrow().ino, NodeKind::RegularFile),
+            Kind::Epoll(e) => (8, e.borrow().ino, NodeKind::RegularFile),
         };
         Ok(Metadata {
             dev,
@@ -377,9 +867,92 @@ impl Fds {
                 file.set_flags(arg);
                 Ok(0)
             }
+            1031 => {
+                // F_SETPIPE_SZ：真实调整管道缓冲容量（按页对齐，不小于当前缓冲字节数且不超过上限）。
+                let pipe = match &file.kind {
+                    Kind::ReadPipe(p) | Kind::WritePipe(p) => p,
+                    _ => return Err(EINVAL),
+                };
+                if arg == 0 {
+                    return Err(EINVAL);
+                }
+                let target = arg.checked_next_multiple_of(PIPE_BUF).ok_or(EINVAL)?;
+                if target > PIPE_MAX_SZ {
+                    return Err(EPERM);
+                }
+                let mut p = pipe.borrow_mut();
+                if target < p.bytes.len() {
+                    return Err(EBUSY);
+                }
+                if target > p.bytes.capacity() {
+                    let additional = target - p.bytes.len();
+                    p.bytes.try_reserve(additional).map_err(|_| ENOMEM)?;
+                }
+                p.capacity = target;
+                Ok(target)
+            }
+            1032 => {
+                // F_GETPIPE_SZ
+                let pipe = match &file.kind {
+                    Kind::ReadPipe(p) | Kind::WritePipe(p) => p,
+                    _ => return Err(EINVAL),
+                };
+                Ok(pipe.borrow().capacity)
+            }
             _ => Err(EINVAL),
         }
     }
+    pub fn eventfd(&mut self, initval: u32, flags: usize) -> Result<usize> {
+        if flags & !(EFD_SEMAPHORE | NONBLOCK | CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let ev = Rc::new(RefCell::new(EventFd {
+            ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
+            count: u64::from(initval),
+            semaphore: flags & EFD_SEMAPHORE != 0,
+        }));
+        self.add(
+            OpenFile::new(Kind::EventFd(ev), 0o600, 2 | (flags & NONBLOCK)),
+            0,
+            flags & CLOEXEC != 0,
+        )
+    }
+
+    pub fn timerfd(&mut self, clockid: usize, flags: usize) -> Result<usize> {
+        if !matches!(clockid, 0 | 1 | 7) || flags & !(NONBLOCK | CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let tf = Rc::new(RefCell::new(TimerFd {
+            ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
+            clockid,
+            deadline_ns: None,
+            interval_ns: 0,
+            expirations: 0,
+        }));
+        self.add(
+            OpenFile::new(Kind::TimerFd(tf), 0o600, flags & NONBLOCK),
+            0,
+            flags & CLOEXEC != 0,
+        )
+    }
+
+    pub fn epoll_create(&mut self, flags: usize) -> Result<usize> {
+        if flags & !CLOEXEC != 0 {
+            return Err(EINVAL);
+        }
+        let ep = Rc::new(RefCell::new(Epoll {
+            ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
+            entries: BTreeMap::new(),
+            parents: Vec::new(),
+            cursor: 0,
+        }));
+        self.add(
+            OpenFile::new(Kind::Epoll(ep), 0o600, 0),
+            0,
+            flags & CLOEXEC != 0,
+        )
+    }
+
     pub fn pipe(&mut self, flags: usize) -> Result<[i32; 2]> {
         if flags & !(CLOEXEC | NONBLOCK) != 0 {
             return Err(EINVAL);
@@ -389,6 +962,7 @@ impl Fds {
         let shared = Rc::new(RefCell::new(Pipe {
             ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
             bytes,
+            capacity: PIPE_BUF,
             reader: true,
             writer: true,
         }));
@@ -419,6 +993,7 @@ impl Fds {
             Ok(Rc::new(RefCell::new(Pipe {
                 ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
                 bytes,
+                capacity: PIPE_BUF,
                 reader: true,
                 writer: true,
             })))

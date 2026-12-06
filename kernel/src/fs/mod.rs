@@ -12,7 +12,7 @@ pub use ext4::{Ext4DirEntry, Ext4Fs, Ext4NodeKind, Ext4Stat, Ext4UnlinkOutcome, 
 pub use fat32::{Fat32DirEntry, Fat32Fs, Fat32Stat};
 pub use vfs::{
     ConsoleIo, DevFs, DirEntry, Ext4Filesystem, Fat32Filesystem, FdTable, FileTime, Filesystem,
-    FsCreds, FsStats, MAY_EXEC, MAY_READ, MAY_WRITE, Metadata, Mount, MountId, MountNamespace,
-    NodeKind, NullConsole, OpenFileDescription, OpenFlags, PathBase, ProcFs, ProcStateProvider,
-    ProcTaskStatus, SeekFrom, SharedVfsCore, TmpFs, Vfs,
+    FsCreds, FsStats, LoopControl, LoopDevice, MAY_EXEC, MAY_READ, MAY_WRITE, Metadata, Mount,
+    MountId, MountNamespace, NodeKind, NullConsole, OpenFileDescription, OpenFlags, PathBase,
+    ProcFs, ProcStateProvider, ProcTaskStatus, SeekFrom, SharedVfsCore, TmpFs, Vfs,
 };

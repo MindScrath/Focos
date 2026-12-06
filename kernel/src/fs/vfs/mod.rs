@@ -5,6 +5,7 @@
 pub mod ext4_adapter;
 pub mod fat32_adapter;
 pub mod fd;
+pub mod loopdev;
 pub mod pseudo;
 pub mod tmpfs;
 
@@ -23,6 +24,7 @@ use crate::fs::ext4::FsClock;
 pub use ext4_adapter::Ext4Filesystem;
 pub use fat32_adapter::Fat32Filesystem;
 pub use fd::{FdTable, OpenFileDescription};
+pub use loopdev::{LoopControl, LoopDevice};
 pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider, ProcTaskStatus};
 pub use tmpfs::TmpFs;
 
@@ -216,6 +218,14 @@ bitflags! {
 pub trait Filesystem: Send + Sync {
     /// 若节点是块设备，返回其共享块设备句柄供用户态 `mount` 打开。
     fn block_device(&self, _ino: u64) -> Option<Arc<dyn SharedBlockDevice>> {
+        None
+    }
+
+    fn loop_device(&self, _ino: u64) -> Option<Arc<LoopDevice>> {
+        None
+    }
+
+    fn loop_control(&self, _ino: u64) -> Option<&LoopControl> {
         None
     }
 
@@ -551,28 +561,46 @@ impl SharedVfsCore {
     }
 
     fn release_open_inode(&self, fs_key: FsKey, ino: u64, fs: &Arc<dyn Filesystem>) {
-        let _op = self.op_lock.lock();
-        self.release_open_inode_locked(fs_key, ino, fs);
+        // LO_FLAGS_AUTOCLEAR：最后一个指向回环设备的 fd 关闭且设备未被挂载时自动解绑（先释放 op_lock 避免 backing drop 重入死锁）。
+        let autoclear_loop = {
+            let _op = self.op_lock.lock();
+            let last_closed = self.release_open_inode_locked(fs_key, ino, fs);
+            if last_closed
+                && let Some(loop_dev) = fs.loop_device(ino)
+                && loop_dev.autoclear_enabled()
+                && !self
+                    .active_backing_devices
+                    .lock()
+                    .contains_key(&loop_dev.dev_key())
+            {
+                Some(loop_dev)
+            } else {
+                None
+            }
+        };
+        if let Some(loop_dev) = autoclear_loop {
+            let _ = loop_dev.clear_fd();
+        }
     }
 
-    fn release_open_inode_locked(&self, fs_key: FsKey, ino: u64, fs: &Arc<dyn Filesystem>) {
-        let should_reap = {
+    fn release_open_inode_locked(&self, fs_key: FsKey, ino: u64, fs: &Arc<dyn Filesystem>) -> bool {
+        let (should_reap, last_closed) = {
             let mut map = self.open_inodes.lock();
             if let Some(state) = map.get_mut(&(fs_key, ino)) {
                 state.open_count = state.open_count.saturating_sub(1);
                 if state.open_count == 0 {
                     if state.pending_reap {
                         state.pending_fs = Some(fs.clone());
-                        true
+                        (true, true)
                     } else {
                         map.remove(&(fs_key, ino));
-                        false
+                        (false, true)
                     }
                 } else {
-                    false
+                    (false, false)
                 }
             } else {
-                false
+                (false, false)
             }
         };
         if should_reap && fs.reap_unlinked(ino).is_ok() {
@@ -586,6 +614,7 @@ impl SharedVfsCore {
         }
         // 若 `reap_unlinked` 因临时 I/O 失败，保留 `open_count == 0, pending_reap == true`，
         // 由后续 `sync_all()` / `umount()` 重试并向上传播错误。
+        last_closed
     }
 
     fn handle_unlinked_inode(
@@ -1115,6 +1144,15 @@ impl Vfs {
             .fs
             .block_device(node.meta.ino)
             .ok_or(FsError::NoDevice)
+    }
+
+    /// 检查给定底层块设备键（`Arc::as_ptr as *const () as usize`）当前是否仍有活动挂载。
+    pub fn is_backing_dev_mounted(&self, dev_key: usize) -> bool {
+        self.ns
+            .core
+            .active_backing_devices
+            .lock()
+            .contains_key(&dev_key)
     }
 
     /// 用户态 `mount`：先校验挂载点目录与底层设备可用性，再构造文件系统实例并登记挂载表。

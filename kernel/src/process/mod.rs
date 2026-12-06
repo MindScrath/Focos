@@ -360,6 +360,7 @@ impl TaskPath {
 enum Wait {
     Read(usize),
     SyslogRead(usize, usize),
+    EventFdWrite(usize, u64),
     Pending(Pending),
     Child(ChildWait),
     Vfork(usize),
@@ -381,8 +382,9 @@ impl Wait {
         match self {
             Self::Futex(f) => f.deadline.is_some(),
             Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
-            Self::Read(fd) => fds.get(*fd).is_ok_and(|f| f.is_console_input()),
+            Self::Read(fd) => fds.get(*fd).is_ok_and(|f| f.has_external_wakeup()),
             Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
+            Self::Pending(Pending::Epoll(epoll)) => epoll.external_wakeup(),
             _ => false,
         }
     }
@@ -391,19 +393,21 @@ impl Wait {
 enum Pending {
     Write(syscall::PipeWrite),
     Poll(poll::WaitSet),
+    Epoll(poll::EpollWait),
 }
 
 impl Pending {
     fn written(&self) -> usize {
         match self {
             Self::Write(write) => write.written(),
-            Self::Poll(_) => 0,
+            Self::Poll(_) | Self::Epoll(_) => 0,
         }
     }
     fn advance(&mut self, task: &mut Task, frequency: u64) -> Result<Option<usize>> {
         match self {
             Self::Write(write) => write.advance(task),
             Self::Poll(poll) => poll.advance(task, frequency),
+            Self::Epoll(epoll) => epoll.advance(task),
         }
     }
 
@@ -541,10 +545,11 @@ impl Scheduler {
     fn wake(&mut self, running: Option<&Task>) -> bool {
         let mut i = 0;
         let mut wrote = self.flush_parent_notices(running);
+        let mut directed = Vec::new();
         while i < self.blocked.len() {
             let (task, wait) = &mut self.blocked[i];
             task.sync_memory_limits();
-            task.update_timer();
+            directed.extend(task.update_timer());
             let wanted_signal =
                 matches!(wait, Wait::SignalSet(set, ..) if task.pending_mask() & *set != 0);
             if !wanted_signal
@@ -588,6 +593,10 @@ impl Scheduler {
                                 }
                             }
                         }
+                    }
+                    Wait::EventFdWrite(fd, val) => {
+                        !task.fds.get(*fd).is_ok_and(|f| !f.can_write_eventfd(*val))
+                    }
                     }
                     Wait::Until(until, _) => {
                         if hal::read_time() >= *until {
@@ -686,6 +695,7 @@ impl Scheduler {
                 i += 1;
             }
         }
+        self.dispatch_directed_timer_signals(directed);
         wrote |= self.flush_parent_notices(running);
         if let Some(task) = running {
             task.sync_memory_limits();
@@ -1301,7 +1311,13 @@ impl Scheduler {
                             match w {
                                 Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
                                 Wait::Futex(f) => f.deadline,
-                                Wait::Pending(Pending::Poll(p)) => p.deadline(),
+                                Wait::Read(fd) => task
+                                    .fds
+                                    .get(*fd)
+                                    .ok()
+                                    .and_then(|f| f.timer_deadline_ticks()),
+                                Wait::Pending(Pending::Poll(p)) => p.deadline_with_fds(&task.fds),
+                                Wait::Pending(Pending::Epoll(e)) => e.deadline(),
                                 _ => None,
                             },
                         ]
@@ -1315,7 +1331,8 @@ impl Scheduler {
             };
             loop {
                 task.sync_memory_limits();
-                task.update_timer();
+                let directed = task.update_timer();
+                self.dispatch_directed_timer_signals(directed);
                 self.check_cpu_rlimit(&task, None);
                 if let Some(status) = task.deliver_signal() {
                     if let Some(exit) = self.exit_task(task, status, true) {

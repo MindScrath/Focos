@@ -14,6 +14,7 @@ static WALL_CLOCK: Once<(u64, u64, u64)> = Once::new();
 pub(super) const RUNNING: &str = "R (running)";
 pub(super) const SLEEPING: &str = "S (sleeping)";
 pub(super) const STOPPED: &str = "T (stopped)";
+static CLOCK_FREQ: AtomicU64 = AtomicU64::new(10_000_000);
 
 struct ProcSnapshot {
     status: ProcTaskStatus,
@@ -181,10 +182,21 @@ pub fn tgid_exists(tgid: usize) -> bool {
 }
 
 pub fn init(seed: Option<[u8; 32]>, realtime: Option<(u64, u64)>, frequency: u64) {
+    CLOCK_FREQ.store(frequency.max(1), Ordering::Relaxed);
     *ENTROPY.lock() = seed.map(ChaCha20Rng::from_seed);
     if let Some((epoch, ticks)) = realtime {
         WALL_CLOCK.call_once(|| (epoch, ticks, frequency));
     }
+}
+
+pub fn timer_freq() -> u64 {
+    CLOCK_FREQ.load(Ordering::Relaxed).max(1)
+}
+
+pub fn monotonic_ns() -> u64 {
+    let freq = timer_freq();
+    let ns = u128::from(crate::hal::read_time()) * 1_000_000_000 / u128::from(freq);
+    u64::try_from(ns).unwrap_or(u64::MAX)
 }
 
 pub fn random(dst: &mut [u8]) -> bool {

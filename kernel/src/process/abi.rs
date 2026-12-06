@@ -1,6 +1,10 @@
 //! 当前实现的 Linux asm-generic 系统调用号和用户 ABI 标志。
 pub mod nr {
     pub const GETCWD: usize = 17;
+    pub const EVENTFD2: usize = 19;
+    pub const EPOLL_CREATE1: usize = 20;
+    pub const EPOLL_CTL: usize = 21;
+    pub const EPOLL_PWAIT: usize = 22;
     pub const DUP: usize = 23;
     pub const DUP3: usize = 24;
     pub const FCNTL: usize = 25;
@@ -17,6 +21,7 @@ pub mod nr {
     pub const FSTATFS: usize = 44;
     pub const TRUNCATE: usize = 45;
     pub const FTRUNCATE: usize = 46;
+    pub const FALLOCATE: usize = 47;
     pub const FACCESSAT: usize = 48;
     pub const CHDIR: usize = 49;
     pub const FCHDIR: usize = 50;
@@ -46,6 +51,9 @@ pub mod nr {
     pub const SYNC: usize = 81;
     pub const FSYNC: usize = 82;
     pub const FDATASYNC: usize = 83;
+    pub const TIMERFD_CREATE: usize = 85;
+    pub const TIMERFD_SETTIME: usize = 86;
+    pub const TIMERFD_GETTIME: usize = 87;
     pub const UTIMENSAT: usize = 88;
     pub const EXIT: usize = 93;
     pub const EXIT_GROUP: usize = 94;
@@ -57,6 +65,11 @@ pub mod nr {
     pub const GET_ROBUST_LIST: usize = 100;
     pub const GETITIMER: usize = 102;
     pub const SETITIMER: usize = 103;
+    pub const TIMER_CREATE: usize = 107;
+    pub const TIMER_GETTIME: usize = 108;
+    pub const TIMER_GETOVERRUN: usize = 109;
+    pub const TIMER_SETTIME: usize = 110;
+    pub const TIMER_DELETE: usize = 111;
     pub const KILL: usize = 129;
     pub const TKILL: usize = 130;
     pub const TGKILL: usize = 131;
@@ -132,6 +145,7 @@ pub mod nr {
     pub const MUNLOCK: usize = 229;
     pub const MLOCKALL: usize = 230;
     pub const MUNLOCKALL: usize = 231;
+    pub const MINCORE: usize = 232;
     pub const MADVISE: usize = 233;
     pub const WAIT4: usize = 260;
     pub const SCHED_SETATTR: usize = 274;
@@ -144,6 +158,7 @@ pub mod nr {
     pub const STATX: usize = 291;
     pub const CLOSE_RANGE: usize = 436;
     pub const FACCESSAT2: usize = 439;
+    pub const EPOLL_PWAIT2: usize = 441;
     pub const FCHMODAT2: usize = 452;
 }
 
