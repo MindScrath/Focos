@@ -43,6 +43,15 @@ CASES = (
         "par: client echoed #2": 1,
         "par: PASS": 1,
     }),
+    ("net_edge.rs", "监听边界", {
+        "edge: halfclose payload ok": 1,
+        "edge: halfclose EOF ok": 1,
+        "edge: backlog first identified A": 1,
+        "edge: backlog later identified C": 1,
+        "edge: backlog client ok #1": 1,
+        "edge: backlog client ok #3": 1,
+        "edge: PASS": 1,
+    }),
 )
 # 被覆盖的文件必须在镜像里是 0755，否则 execve 的权限检查会拒绝。
 VICTIM = "/musl/lat_rpc"

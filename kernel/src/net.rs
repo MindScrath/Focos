@@ -37,8 +37,13 @@ const UDP_SIZE: usize = 4096;
 const CONNECT_POLLS: usize = 32;
 /// 关闭前把发送队列和 FIN 推出去的机会次数。
 const DRAIN_POLLS: usize = 8;
-/// 半连接最长等多久（按平台 tick 计，10 MHz 下约 20 秒）。
-const HANDSHAKE_TIMEOUT_TICKS: u64 = 200_000_000;
+/// 半连接最长等多久，单位秒。
+const HANDSHAKE_TIMEOUT_SECONDS: u64 = 20;
+
+/// 换算成平台 tick，避免换板后时长漂移。
+fn handshake_timeout_ticks() -> u64 {
+    TIMEBASE_HZ.load(Ordering::Relaxed).max(1) * HANDSHAKE_TIMEOUT_SECONDS
+}
 /// 每个监听 FD 最多开几个监听槽，用来接住同一批到达的并行连接。
 const MAX_LISTEN_SLOTS: usize = 8;
 const EPHEMERAL_BASE: u16 = 49152;
@@ -177,50 +182,51 @@ fn poll_locked(stack: &mut Stack) {
 /// 监听槽一旦离开 LISTEN（收到 SYN 进入 SYN-RECEIVED 也算），立刻移交给 `pending`，
 /// 并用一个新的 TCP socket 在同一端口补位，保证下一条 SYN 还有监听者。
 fn replenish_listeners(stack: &mut Stack) {
-    let mut registry = LISTENERS.lock();
-    registry.retain(|entry| entry.0.strong_count() > 0);
-    for entry in registry.iter() {
-        let Some(socket) = entry.0.upgrade() else {
-            continue;
-        };
-        let mut inner = socket.inner.borrow_mut();
-        let Inner::Tcp(state) = &mut *inner else {
-            continue;
-        };
-        if !state.listening {
-            continue;
-        }
-        let leaving = state.handle;
-        if stack.sockets.get::<tcp::Socket>(leaving).state() == tcp::State::Listen {
-            continue;
-        }
-        let Some((addr, port)) = state.local else {
-            continue;
-        };
-        if state.pending.len() < state.backlog {
-            state.pending.push_back(PendingConnection {
-                handle: leaving,
-                since: ticks(),
-            });
-        } else {
-            // 队列满：这条连接不交付，直接关掉，避免对端干等。
-            close_and_remove(stack, leaving);
-        }
-        let replacement = stack.sockets.add(new_tcp());
-        match stack
-            .sockets
-            .get_mut::<tcp::Socket>(replacement)
-            .listen(listen_endpoint(addr, port))
-        {
-            Ok(()) => state.handle = replacement,
-            Err(_) => {
-                // 补位失败（端口冲突等）：这个监听 FD 失效，别留一个指向坏槽的句柄。
-                state.handle = replacement;
+    // 第一阶段：持锁和可变借用，只改句柄归属，不动网络栈。
+    let mut doomed = Vec::new();
+    {
+        let mut registry = LISTENERS.lock();
+        registry.retain(|entry| entry.0.strong_count() > 0);
+        for entry in registry.iter() {
+            let Some(socket) = entry.0.upgrade() else {
+                continue;
+            };
+            let mut inner = socket.inner.borrow_mut();
+            let Inner::Tcp(state) = &mut *inner else {
+                continue;
+            };
+            if !state.listening {
+                continue;
             }
+            let leaving = state.handle;
+            if stack.sockets.get::<tcp::Socket>(leaving).state() == tcp::State::Listen {
+                continue;
+            }
+            let Some((addr, port)) = state.local else {
+                continue;
+            };
+            if state.pending.len() < state.backlog {
+                state.pending.push_back(PendingConnection {
+                    handle: leaving,
+                    since: ticks(),
+                });
+            } else {
+                // 队列满：这条连接不交付，交给第二阶段关掉。
+                doomed.push(leaving);
+            }
+            let replacement = stack.sockets.add(new_tcp());
+            let _ = stack
+                .sockets
+                .get_mut::<tcp::Socket>(replacement)
+                .listen(listen_endpoint(addr, port));
+            state.handle = replacement;
         }
     }
+    // 第二阶段：锁和借用都释放了，再关。关闭只排出站队列，不会再进监听维护。
+    for handle in doomed {
+        close_and_remove(stack, handle);
+    }
 }
-
 /// 半连接超时回收：一直停在 SYN-RECEIVED 的连接占着缓冲，超时就关掉。
 fn reap_pending(stack: &mut Stack) {
     let stamp = ticks();
@@ -242,9 +248,10 @@ fn reap_pending(stack: &mut Stack) {
         while index < state.pending.len() {
             let entry = &state.pending[index];
             let handle = entry.handle;
-            let expired = stamp.saturating_sub(entry.since) > HANDSHAKE_TIMEOUT_TICKS;
+            let expired = stamp.saturating_sub(entry.since) > handshake_timeout_ticks();
             let state_now = stack.sockets.get::<tcp::Socket>(handle).state();
-            if state_now == tcp::State::Closed || (expired && state_now != tcp::State::Established)
+            // 只回收还没握完手的半连接；已经建好（哪怕对端已发 FIN）的留给 accept。
+            if state_now == tcp::State::Closed || (expired && state_now == tcp::State::SynReceived)
             {
                 state.pending.remove(index);
                 dead.push(handle);
@@ -288,10 +295,31 @@ fn close_and_remove(stack: &mut Stack, handle: SocketHandle) {
             socket.close();
         }
     }
+    // 只排出站队列把 FIN 推出去。这里绝不能调 `poll_locked`：它会进站并触发
+    // 监听补位，而补位可能又走到关闭逻辑，形成重入。
+    let stamp = now();
     for _ in 0..DRAIN_POLLS {
-        poll_locked(stack);
+        if stack
+            .iface
+            .poll_egress(stamp, &mut stack.device, &mut stack.sockets)
+            == smoltcp::iface::PollResult::None
+        {
+            break;
+        }
     }
     stack.sockets.remove(handle);
+}
+
+/// 一条待接受连接是否已经"建好了"。
+///
+/// 除了 Established，还要认 CloseWait 这类对端已经发了 FIN 的状态：客户端
+/// `connect` 之后立刻 `shutdown(SHUT_WR)`，服务端还没来得及 accept，连接就已经
+/// 收完 FIN 了，这种连接照样要交付。
+fn is_acceptable(state: tcp::State) -> bool {
+    !matches!(
+        state,
+        tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed
+    )
 }
 
 impl Socket {
@@ -779,28 +807,38 @@ fn next_port() -> u16 {
 /// 只是按顺序找第一条 Established 的连接交出去，每条连接只会出队一次。
 pub fn accept(socket: &Rc<Socket>) -> Result<Rc<Socket>, isize> {
     with_stack(|stack| {
-        let mut inner = socket.inner.borrow_mut();
-        let Inner::Tcp(state) = &mut *inner else {
-            return Err(EOPNOTSUPP);
-        };
-        if !state.listening {
-            return Err(EINVAL);
-        }
-        let mut index = 0;
-        while index < state.pending.len() {
-            let handle = state.pending[index].handle;
-            match stack.sockets.get::<tcp::Socket>(handle).state() {
-                tcp::State::Established => {
-                    state.pending.remove(index);
-                    return Ok(Rc::new(Socket::tcp(handle, false, state.local)));
-                }
-                tcp::State::Closed => {
-                    state.pending.remove(index);
-                    close_and_remove(stack, handle);
-                }
-                _ => index += 1,
+        let mut closing = Vec::new();
+        let result = {
+            let mut inner = socket.inner.borrow_mut();
+            let Inner::Tcp(state) = &mut *inner else {
+                return Err(EOPNOTSUPP);
+            };
+            if !state.listening {
+                return Err(EINVAL);
             }
+            let mut found = None;
+            let mut index = 0;
+            while index < state.pending.len() {
+                let handle = state.pending[index].handle;
+                let state_now = stack.sockets.get::<tcp::Socket>(handle).state();
+                if is_acceptable(state_now) {
+                    state.pending.remove(index);
+                    found = Some(handle);
+                    break;
+                }
+                if matches!(state_now, tcp::State::Closed) {
+                    state.pending.remove(index);
+                    closing.push(handle);
+                } else {
+                    index += 1;
+                }
+            }
+            found.map(|handle| Rc::new(Socket::tcp(handle, false, state.local)))
+        };
+        // 已关闭的句柄在借用释放之后再回收，避免在可变借用里动网络栈。
+        for handle in closing {
+            close_and_remove(stack, handle);
         }
-        Err(EAGAIN)
+        result.ok_or(EAGAIN)
     })
 }
