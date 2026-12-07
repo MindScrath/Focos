@@ -149,4 +149,14 @@ FOCOS_BOOT_OK
 
 边界用例新增：先 `connect(0.0.0.0)` 拿到 `EINVAL`，再用同一个 FD 连 `127.0.0.1` 并能收发（`edge: same fd connected after bad parameter`）。
 
-半连接超时回收的**端到端**证据还缺一个：要在 `SynReceived` 停住，得从用户态发一个不回 ACK 的 SYN，现在没有 raw socket，loopback 上握手又总是同步完成。现在是三组宿主单测：`handshake_timeout_ticks` 按 `TIMEBASE_HZ` 换算、`reap_decision` 在受控时钟下"未超时不回收 / 超时回收 / 已建好的永不回收"、`admits` 验证回收后容量恢复。这些都是纯函数级验证，没有经过 smoltcp 设备；要做端到端得构造一个不回 ACK 的 SYN 报文，需要测试设备或生产 raw socket，暂未做。
+### 连接完成的统一判定（2026-12-07 第五轮）
+
+对端可能在建连之后、调用方还没读结果之前就发 FIN，本地直接进 CloseWait。原来普通 connect、阻塞唤醒、SO_ERROR 三处都只认 Established：connect 会一直等到超时，阻塞唤醒不触发，SO_ERROR 返回 EINPROGRESS，可 `poll` 已经报可写了。
+
+现在统一成 `connect_completed`：除 `Closed`/`Listen`/`SynSent`/`SynReceived` 外都算握手完成。CloseWait 算成功，调用方接着读就能拿到数据和 EOF。边界用例加了"服务端一接受就发数据并半关闭"：客户端 `connect` 返回 0，读到 `hi`，再读到 EOF。
+
+### 半连接回收的设备级证据（2026-12-07 第五轮）
+
+回收路径拆出了 `reap_entries`，宿主测试可以直接驱动它：用自建的 smoltcp 测试设备喂一条构造好的 SYN，让监听槽停在 `SynReceived`；确认未超时时不动，推进受控时钟超过超时后，走真实回收路径把句柄移除、队列清空，`admits` 确认 backlog 恢复。这就是之前缺的那块设备级证据，不需要生产环境注入接口。
+
+旧的纯函数测试保留作补充：要在 `SynReceived` 停住，得从用户态发一个不回 ACK 的 SYN，现在没有 raw socket，loopback 上握手又总是同步完成。现在是三组宿主单测：`handshake_timeout_ticks` 按 `TIMEBASE_HZ` 换算、`reap_decision` 在受控时钟下"未超时不回收 / 超时回收 / 已建好的永不回收"、`admits` 验证回收后容量恢复。这些都是纯函数级验证，没有经过 smoltcp 设备；要做端到端得构造一个不回 ACK 的 SYN 报文，需要测试设备或生产 raw socket，暂未做。
