@@ -117,7 +117,7 @@ impl Creds {
         }
     }
 
-    fn in_group(&self, gid: u32) -> bool {
+    pub(super) fn in_group(&self, gid: u32) -> bool {
         self.egid == gid || self.groups.contains(&gid)
     }
 
@@ -367,6 +367,7 @@ impl TaskPath {
 
 enum Wait {
     Read(usize),
+    PipeWrite(usize),
     SyslogRead(usize, usize),
     EventFdWrite(usize, u64),
     Pending(Pending),
@@ -585,6 +586,10 @@ impl Scheduler {
             } else {
                 match wait {
                     Wait::Read(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()),
+                    Wait::PipeWrite(fd) => !task
+                        .fds
+                        .get(*fd)
+                        .is_ok_and(|f| matches!(f.pipe_space(), Some(Ok(0)))),
                     Wait::SyslogRead(buf, len) => {
                         if crate::klog::size_unread() == 0 {
                             false
@@ -648,8 +653,7 @@ impl Scheduler {
                         p.msqid,
                         p.mtype,
                         &p.data,
-                        task.creds.euid,
-                        task.creds.egid,
+                        &task.creds,
                         task.tgid,
                         true,
                     ) {
@@ -672,8 +676,7 @@ impl Scheduler {
                             p.msgsz,
                             p.msgtyp,
                             p.msgflg,
-                            task.creds.euid,
-                            task.creds.egid,
+                            &task.creds,
                             task.tgid,
                             true,
                         );
@@ -690,32 +693,30 @@ impl Scheduler {
                             }
                         }
                     }
-                    Wait::SemOp(p) => match self.sysv.try_semop(
-                        p.semid,
-                        &p.ops,
-                        task.creds.euid,
-                        task.creds.egid,
-                        task.tgid,
-                        true,
-                    ) {
-                        Ok(true) => {
-                            wrote = true;
-                            task.finish(0);
-                            true
-                        }
-                        Ok(false) => {
-                            if p.deadline.is_some_and(|d| hal::read_time() >= d) {
-                                task.finish(-EAGAIN);
+                    Wait::SemOp(p) => {
+                        match self
+                            .sysv
+                            .try_semop(p.semid, &p.ops, &task.creds, task.tgid, true)
+                        {
+                            Ok(true) => {
+                                wrote = true;
+                                task.finish(0);
                                 true
-                            } else {
-                                false
+                            }
+                            Ok(false) => {
+                                if p.deadline.is_some_and(|d| hal::read_time() >= d) {
+                                    task.finish(-EAGAIN);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Err(e) => {
+                                task.finish(-e);
+                                true
                             }
                         }
-                        Err(e) => {
-                            task.finish(-e);
-                            true
-                        }
-                    },
+                    }
                     Wait::Suspend => false,
                     Wait::Stopped => !task.group_signals.borrow().stopped,
                     Wait::SignalSet(set, info, end) => {

@@ -1,5 +1,6 @@
 //! 单 hart System V 消息队列（msgget/msgsnd/msgrcv/msgctl）与信号量（semget/semop/semtimedop/semctl）。
 
+use super::Creds;
 use super::error::*;
 use super::memory::Memory;
 use alloc::{
@@ -73,13 +74,13 @@ impl IpcPerm {
         dst[24..26].copy_from_slice(&self.seq.to_le_bytes());
     }
 
-    fn check_perm(&self, euid: u32, egid: u32, req_bits: u16) -> Result<()> {
-        if euid == 0 {
+    fn check_perm(&self, creds: &Creds, req_bits: u16) -> Result<()> {
+        if creds.euid == 0 {
             return Ok(());
         }
-        let shift = if euid == self.uid || euid == self.cuid {
+        let shift = if creds.euid == self.uid || creds.euid == self.cuid {
             6
-        } else if egid == self.gid || egid == self.cgid {
+        } else if creds.in_group(self.gid) || creds.in_group(self.cgid) {
             3
         } else {
             0
@@ -226,7 +227,7 @@ pub(super) struct SysvIpcTable {
 }
 
 impl SysvIpcTable {
-    pub fn msgget(&self, key: i32, msgflg: usize, euid: u32, egid: u32) -> Result<usize> {
+    pub fn msgget(&self, key: i32, msgflg: usize, creds: &Creds) -> Result<usize> {
         let mut inner = self.inner.borrow_mut();
         if key != IPC_PRIVATE
             && let Some(q) = inner.msg_queues.values().find(|q| q.perm.key == key)
@@ -236,7 +237,7 @@ impl SysvIpcTable {
             }
             let req = (((msgflg & 0o600) >> 6) | ((msgflg & 0o060) >> 3) | (msgflg & 0o006)) as u16;
             if req != 0 {
-                q.perm.check_perm(euid, egid, req)?;
+                q.perm.check_perm(creds, req)?;
             }
             return Ok(q.id as usize);
         }
@@ -255,10 +256,10 @@ impl SysvIpcTable {
                 id,
                 perm: IpcPerm {
                     key,
-                    uid: euid,
-                    gid: egid,
-                    cuid: euid,
-                    cgid: egid,
+                    uid: creds.euid,
+                    gid: creds.egid,
+                    cuid: creds.euid,
+                    cgid: creds.egid,
                     mode: (msgflg & 0o777) as u16,
                     seq: (id as u16) & 0x7fff,
                 },
@@ -275,14 +276,12 @@ impl SysvIpcTable {
         Ok(id as usize)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn try_msgsnd(
         &self,
         msqid: i32,
         mtype: i64,
         data: &[u8],
-        euid: u32,
-        egid: u32,
+        creds: &Creds,
         pid: usize,
         from_wait: bool,
     ) -> Result<bool> {
@@ -291,7 +290,7 @@ impl SysvIpcTable {
             .msg_queues
             .get_mut(&msqid)
             .ok_or(if from_wait { EIDRM } else { EINVAL })?;
-        q.perm.check_perm(euid, egid, 0o2)?;
+        q.perm.check_perm(creds, 0o2)?;
         if data.len() > q.qbytes && !q.messages.is_empty() {
             return Ok(false);
         }
@@ -344,8 +343,7 @@ impl SysvIpcTable {
         msgsz: usize,
         msgtyp: i64,
         msgflg: usize,
-        euid: u32,
-        egid: u32,
+        creds: &Creds,
         pid: usize,
         from_wait: bool,
     ) -> Result<Option<usize>> {
@@ -357,7 +355,7 @@ impl SysvIpcTable {
             .msg_queues
             .get_mut(&msqid)
             .ok_or(if from_wait { EIDRM } else { EINVAL })?;
-        q.perm.check_perm(euid, egid, 0o4)?;
+        q.perm.check_perm(creds, 0o4)?;
         let Some(idx) = q.find_msg_index(msgtyp, msgflg) else {
             return Ok(None);
         };
@@ -388,15 +386,14 @@ impl SysvIpcTable {
         msqid: i32,
         cmd: usize,
         buf: usize,
-        euid: u32,
-        egid: u32,
+        creds: &Creds,
     ) -> Result<usize> {
         let mut inner = self.inner.borrow_mut();
         let cmd = cmd & !0x100;
         match cmd {
             IPC_RMID => {
                 let q = inner.msg_queues.get(&msqid).ok_or(EINVAL)?;
-                if !q.perm.is_owner(euid) {
+                if !q.perm.is_owner(creds.euid) {
                     return Err(EPERM);
                 }
                 inner.msg_queues.remove(&msqid);
@@ -404,7 +401,7 @@ impl SysvIpcTable {
             }
             IPC_STAT => {
                 let q = inner.msg_queues.get(&msqid).ok_or(EINVAL)?;
-                q.perm.check_perm(euid, egid, 0o4)?;
+                q.perm.check_perm(creds, 0o4)?;
                 memory.write(buf, &q.encode_ds())?;
                 Ok(0)
             }
@@ -412,7 +409,7 @@ impl SysvIpcTable {
                 let idx = usize::try_from(msqid).map_err(|_| EINVAL)?;
                 let q = inner.msg_queues.values().nth(idx).ok_or(EINVAL)?;
                 if cmd == MSG_STAT {
-                    q.perm.check_perm(euid, egid, 0o4)?;
+                    q.perm.check_perm(creds, 0o4)?;
                 }
                 memory.write(buf, &q.encode_ds())?;
                 Ok(q.id as usize)
@@ -421,11 +418,11 @@ impl SysvIpcTable {
                 let mut raw = [0u8; 120];
                 memory.read(buf, &mut raw)?;
                 let q = inner.msg_queues.get_mut(&msqid).ok_or(EINVAL)?;
-                if !q.perm.is_owner(euid) {
+                if !q.perm.is_owner(creds.euid) {
                     return Err(EPERM);
                 }
                 let new_qbytes = u64::from_le_bytes(raw[88..96].try_into().unwrap()) as usize;
-                if new_qbytes > MSGMNB && euid != 0 {
+                if new_qbytes > MSGMNB && creds.euid != 0 {
                     return Err(EPERM);
                 }
                 q.perm.uid = u32::from_le_bytes(raw[4..8].try_into().unwrap());
@@ -468,14 +465,7 @@ impl SysvIpcTable {
         }
     }
 
-    pub fn semget(
-        &self,
-        key: i32,
-        nsems: i32,
-        semflg: usize,
-        euid: u32,
-        egid: u32,
-    ) -> Result<usize> {
+    pub fn semget(&self, key: i32, nsems: i32, semflg: usize, creds: &Creds) -> Result<usize> {
         if nsems < 0 || nsems as usize > SEMMSL {
             return Err(EINVAL);
         }
@@ -491,7 +481,7 @@ impl SysvIpcTable {
             }
             let req = (((semflg & 0o600) >> 6) | ((semflg & 0o060) >> 3) | (semflg & 0o006)) as u16;
             if req != 0 {
-                set.perm.check_perm(euid, egid, req)?;
+                set.perm.check_perm(creds, req)?;
             }
             return Ok(set.id as usize);
         }
@@ -517,10 +507,10 @@ impl SysvIpcTable {
                 id,
                 perm: IpcPerm {
                     key,
-                    uid: euid,
-                    gid: egid,
-                    cuid: euid,
-                    cgid: egid,
+                    uid: creds.euid,
+                    gid: creds.egid,
+                    cuid: creds.euid,
+                    cgid: creds.egid,
                     mode: (semflg & 0o777) as u16,
                     seq: (id as u16) & 0x7fff,
                 },
@@ -560,8 +550,7 @@ impl SysvIpcTable {
         &self,
         semid: i32,
         ops: &[SemOp],
-        euid: u32,
-        egid: u32,
+        creds: &Creds,
         tgid: usize,
         from_wait: bool,
     ) -> Result<bool> {
@@ -590,7 +579,7 @@ impl SysvIpcTable {
             req |= 0o2;
         }
         if req != 0 {
-            set.perm.check_perm(euid, egid, req)?;
+            set.perm.check_perm(creds, req)?;
         }
 
         // 先在临时副本上验证全部操作，保证原子性。
@@ -668,8 +657,7 @@ impl SysvIpcTable {
         semnum: i32,
         cmd: usize,
         arg: usize,
-        euid: u32,
-        egid: u32,
+        creds: &Creds,
         tgid: usize,
         ncnt: usize,
         zcnt: usize,
@@ -679,7 +667,7 @@ impl SysvIpcTable {
         match cmd {
             IPC_RMID => {
                 let set = inner.sem_sets.get(&semid).ok_or(EINVAL)?;
-                if !set.perm.is_owner(euid) {
+                if !set.perm.is_owner(creds.euid) {
                     return Err(EPERM);
                 }
                 inner.sem_sets.remove(&semid);
@@ -687,7 +675,7 @@ impl SysvIpcTable {
             }
             IPC_STAT => {
                 let set = inner.sem_sets.get(&semid).ok_or(EINVAL)?;
-                set.perm.check_perm(euid, egid, 0o4)?;
+                set.perm.check_perm(creds, 0o4)?;
                 memory.write(arg, &set.encode_ds())?;
                 Ok(0)
             }
@@ -695,7 +683,7 @@ impl SysvIpcTable {
                 let idx = usize::try_from(semid).map_err(|_| EINVAL)?;
                 let set = inner.sem_sets.values().nth(idx).ok_or(EINVAL)?;
                 if cmd == SEM_STAT {
-                    set.perm.check_perm(euid, egid, 0o4)?;
+                    set.perm.check_perm(creds, 0o4)?;
                 }
                 memory.write(arg, &set.encode_ds())?;
                 Ok(set.id as usize)
@@ -704,7 +692,7 @@ impl SysvIpcTable {
                 let mut raw = [0u8; 48];
                 memory.read(arg, &mut raw)?;
                 let set = inner.sem_sets.get_mut(&semid).ok_or(EINVAL)?;
-                if !set.perm.is_owner(euid) {
+                if !set.perm.is_owner(creds.euid) {
                     return Err(EPERM);
                 }
                 set.perm.uid = u32::from_le_bytes(raw[4..8].try_into().unwrap());
@@ -737,7 +725,7 @@ impl SysvIpcTable {
             }
             SEM_GETVAL | SEM_GETPID | SEM_GETNCNT | SEM_GETZCNT => {
                 let set = inner.sem_sets.get(&semid).ok_or(EINVAL)?;
-                set.perm.check_perm(euid, egid, 0o4)?;
+                set.perm.check_perm(creds, 0o4)?;
                 let idx = usize::try_from(semnum).map_err(|_| EINVAL)?;
                 let sem = set.sems.get(idx).ok_or(EINVAL)?;
                 Ok(match cmd {
@@ -753,7 +741,7 @@ impl SysvIpcTable {
                     return Err(ERANGE);
                 }
                 let set = inner.sem_sets.get_mut(&semid).ok_or(EINVAL)?;
-                set.perm.check_perm(euid, egid, 0o2)?;
+                set.perm.check_perm(creds, 0o2)?;
                 let idx = usize::try_from(semnum).map_err(|_| EINVAL)?;
                 let sem = set.sems.get_mut(idx).ok_or(EINVAL)?;
                 sem.val = val;
@@ -766,7 +754,7 @@ impl SysvIpcTable {
             }
             SEM_GETALL => {
                 let set = inner.sem_sets.get(&semid).ok_or(EINVAL)?;
-                set.perm.check_perm(euid, egid, 0o4)?;
+                set.perm.check_perm(creds, 0o4)?;
                 let mut out = Vec::with_capacity(set.sems.len() * 2);
                 for s in &set.sems {
                     out.extend_from_slice(&(s.val as u16).to_le_bytes());
@@ -776,7 +764,7 @@ impl SysvIpcTable {
             }
             SEM_SETALL => {
                 let set = inner.sem_sets.get_mut(&semid).ok_or(EINVAL)?;
-                set.perm.check_perm(euid, egid, 0o2)?;
+                set.perm.check_perm(creds, 0o2)?;
                 let mut raw = vec![0u8; set.sems.len() * 2];
                 memory.read(arg, &mut raw)?;
                 let mut vals = Vec::with_capacity(set.sems.len());

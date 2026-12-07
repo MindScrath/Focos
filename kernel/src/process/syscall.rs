@@ -413,6 +413,7 @@ impl Scheduler {
                     return Err(EOPNOTSUPP);
                 }
                 let size = node.stat().map_err(FsError::to_errno)?.size;
+                let mut modified = false;
                 if b == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) {
                     let hole_end = end.min(size);
                     let mut cur = off as u64;
@@ -425,12 +426,18 @@ impl Scheduler {
                         if n == 0 {
                             break;
                         }
+                        modified = true;
                         task.files.mappings.wrote(node, cur, &zeros[..n]);
                         cur += n as u64;
                     }
                 } else if end > size {
                     node.truncate(end).map_err(FsError::to_errno)?;
                     task.files.mappings.truncated(node, end);
+                    modified = true;
+                }
+                if modified {
+                    node.clear_suid_sgid_if_unprivileged(&task.fs_creds())
+                        .map_err(FsError::to_errno)?;
                 }
                 0
             }
@@ -1569,23 +1576,16 @@ impl Scheduler {
                 task.creds.groups = Arc::from(groups);
                 0
             }
-            nr::MSGGET => self
-                .sysv
-                .msgget(a as i32, b, task.creds.euid, task.creds.egid)?,
+            nr::MSGGET => self.sysv.msgget(a as i32, b, &task.creds)?,
             nr::MSGSND => {
                 const IPC_NOWAIT: usize = 0o4000;
                 let (mtype, data) =
                     self.sysv
                         .msgsnd_prepare(&task.memory.borrow(), a as i32, b, c)?;
-                if !self.sysv.try_msgsnd(
-                    a as i32,
-                    mtype,
-                    &data,
-                    task.creds.euid,
-                    task.creds.egid,
-                    task.tgid,
-                    false,
-                )? {
+                if !self
+                    .sysv
+                    .try_msgsnd(a as i32, mtype, &data, &task.creds, task.tgid, false)?
+                {
                     if d & IPC_NOWAIT != 0 {
                         return Err(EAGAIN);
                     }
@@ -1608,8 +1608,7 @@ impl Scheduler {
                     c,
                     d as isize as i64,
                     e,
-                    task.creds.euid,
-                    task.creds.egid,
+                    &task.creds,
                     task.tgid,
                     false,
                 )? {
@@ -1629,18 +1628,10 @@ impl Scheduler {
                     )));
                 }
             }
-            nr::MSGCTL => self.sysv.msgctl(
-                &task.memory.borrow(),
-                a as i32,
-                b,
-                c,
-                task.creds.euid,
-                task.creds.egid,
-            )?,
-            nr::SEMGET => {
-                self.sysv
-                    .semget(a as i32, b as i32, c, task.creds.euid, task.creds.egid)?
-            }
+            nr::MSGCTL => self
+                .sysv
+                .msgctl(&task.memory.borrow(), a as i32, b, c, &task.creds)?,
+            nr::SEMGET => self.sysv.semget(a as i32, b as i32, c, &task.creds)?,
             nr::SEMOP | nr::SEMTIMEDOP => {
                 let ops = self.sysv.read_semops(&task.memory.borrow(), b, c)?;
                 let deadline = if number == nr::SEMTIMEDOP && d != 0 {
@@ -1650,14 +1641,10 @@ impl Scheduler {
                 } else {
                     None
                 };
-                if !self.sysv.try_semop(
-                    a as i32,
-                    &ops,
-                    task.creds.euid,
-                    task.creds.egid,
-                    task.tgid,
-                    false,
-                )? {
+                if !self
+                    .sysv
+                    .try_semop(a as i32, &ops, &task.creds, task.tgid, false)?
+                {
                     if deadline.is_some_and(|dl| hal::read_time() >= dl) {
                         return Err(EAGAIN);
                     }
@@ -1697,8 +1684,7 @@ impl Scheduler {
                     semnum,
                     c,
                     d,
-                    task.creds.euid,
-                    task.creds.egid,
+                    &task.creds,
                     task.tgid,
                     ncnt,
                     zcnt,
@@ -3203,17 +3189,26 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
         let vfs = task.vfs();
         return match req {
             LOOP_CTL_ADD => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 let nr = u32::try_from(arg as i32).map_err(|_| EINVAL)?;
                 let added = ctl.ctl_add(nr).map_err(FsError::to_errno)?;
                 Ok(added as usize)
             }
             LOOP_CTL_REMOVE => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 let nr = u32::try_from(arg as i32).map_err(|_| EINVAL)?;
                 ctl.ctl_remove(nr, |key| vfs.is_backing_dev_mounted(key))
                     .map_err(FsError::to_errno)?;
                 Ok(0)
             }
             LOOP_CTL_GET_FREE => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 let nr = ctl
                     .ctl_get_free(|key| vfs.is_backing_dev_mounted(key))
                     .map_err(FsError::to_errno)?;
@@ -3229,11 +3224,17 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
         };
         match req {
             LOOP_SET_FD => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 let backing_file = task.fds.get(arg as u32 as usize)?;
                 if backing_file.is_path_only() {
                     return Err(EBADF);
                 }
                 let backing_node = backing_file.node().map_err(|_| EINVAL)?.clone();
+                if !backing_node.readable() {
+                    return Err(EBADF);
+                }
                 if backing_node.kind() != NodeKind::RegularFile {
                     return Err(EINVAL);
                 }
@@ -3246,6 +3247,9 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 return Ok(0);
             }
             LOOP_CLR_FD => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 if !loop_dev.is_bound() {
                     return Err(ENXIO);
                 }
@@ -3261,6 +3265,9 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 return Ok(0);
             }
             LOOP_SET_STATUS64 => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 let mut raw = [0u8; 232];
                 task.memory.borrow().read(arg, &mut raw)?;
                 loop_dev.set_status64(&raw).map_err(map_loop_err)?;
@@ -3272,27 +3279,42 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 return Ok(0);
             }
             LOOP_SET_STATUS => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 let mut raw = [0u8; 160];
                 task.memory.borrow().read(arg, &mut raw)?;
                 loop_dev.set_status32(&raw).map_err(map_loop_err)?;
                 return Ok(0);
             }
             LOOP_SET_CAPACITY => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 if !loop_dev.is_bound() {
                     return Err(ENXIO);
                 }
                 return Ok(0);
             }
             LOOP_SET_DIRECT_IO => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 loop_dev.set_direct_io(arg != 0).map_err(map_loop_err)?;
                 return Ok(0);
             }
             LOOP_SET_BLOCK_SIZE => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 let sz = u32::try_from(arg).map_err(|_| EINVAL)?;
                 loop_dev.set_block_size(sz).map_err(map_loop_err)?;
                 return Ok(0);
             }
             LOOP_CONFIGURE => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 let mut cfg = [0u8; 248];
                 task.memory.borrow().read(arg, &mut cfg)?;
                 let reserved = u64::from_le_bytes(cfg[240..248].try_into().unwrap());
@@ -3307,6 +3329,9 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                     return Err(EBADF);
                 }
                 let backing_node = backing_file.node().map_err(|_| EINVAL)?.clone();
+                if !backing_node.readable() {
+                    return Err(EBADF);
+                }
                 if backing_node.kind() != NodeKind::RegularFile {
                     return Err(EINVAL);
                 }
@@ -3773,7 +3798,37 @@ fn handle_splice(
     let mut buf = [0u8; 4096];
     let mut total = 0usize;
     while total < len {
-        let want = (len - total).min(buf.len());
+        let mut want = (len - total).min(buf.len());
+        if dst.is_pipe() {
+            match dst.pipe_space() {
+                Some(Err(EPIPE)) => {
+                    if total > 0 {
+                        break;
+                    }
+                    task.queue_thread_signal(super::signal::Info::kernel(13))?;
+                    return Err(EPIPE);
+                }
+                Some(Ok(0)) => {
+                    if total > 0 {
+                        break;
+                    }
+                    if nonblock {
+                        return Err(EAGAIN);
+                    }
+                    return Ok(Action::Block(Wait::PipeWrite(fd_out)));
+                }
+                Some(Ok(space)) => {
+                    want = want.min(space);
+                }
+                Some(Err(e)) => {
+                    if total > 0 {
+                        break;
+                    }
+                    return Err(e);
+                }
+                None => {}
+            }
+        }
         let read_res = if let Some(off) = off_in {
             src.node()
                 .map_err(|_| EINVAL)?
@@ -3834,6 +3889,14 @@ fn handle_splice(
             break;
         }
     }
+    if total > 0
+        && let Ok(dst_node) = dst.node()
+        && dst_node.kind() == NodeKind::RegularFile
+    {
+        dst_node
+            .clear_suid_sgid_if_unprivileged(&task.fs_creds())
+            .map_err(FsError::to_errno)?;
+    }
     if let Some(off) = off_in {
         task.memory
             .borrow()
@@ -3867,6 +3930,9 @@ fn handle_tee(
             Err(EPIPE)
         }
         Err(EAGAIN) if !nonblock && !src.read_ready() => Ok(Action::Block(Wait::Read(fd_in))),
+        Err(EAGAIN) if !nonblock && matches!(dst.pipe_space(), Some(Ok(0))) => {
+            Ok(Action::Block(Wait::PipeWrite(fd_out)))
+        }
         Err(e) => Err(e),
     }
 }
@@ -3910,6 +3976,7 @@ fn handle_vmsplice(
                         return Err(EPIPE);
                     }
                     Err(_) if total > 0 => return Ok(Action::Return(total)),
+                    Err(EAGAIN) if !nonblock => return Ok(Action::Block(Wait::PipeWrite(fd))),
                     Err(e) => return Err(e),
                 }
             }

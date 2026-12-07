@@ -3840,6 +3840,147 @@ fn check_pid1_proc_sysv_mknod_splice() {
     assert_eq!(call(57, p1[1] as usize, 0, 0), 0);
     assert_eq!(call(57, p2[0] as usize, 0, 0), 0);
     assert_eq!(call(57, p2[1] as usize, 0, 0), 0);
+
+    // 7. 复核项回归：
+    // (a) fallocate / splice 非 root 修改普通文件清除 S_ISUID；
+    let suid_fd = open_at(AT_FDCWD, b"/tmp/sp_suid\0", 0o100 | 0o1000 | 2, 0o666);
+    assert!(suid_fd >= 0);
+    assert_eq!(call(52, suid_fd as usize, 0o4777, 0), 0); // fchmod
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(147, 1000, 1000, 1000), 0); // setresuid
+        assert_eq!(call6(47, [suid_fd as usize, 0, 0, 16, 0, 0]), 0); // fallocate 扩展
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    let mut st = [0u8; 128];
+    assert_eq!(call(80, suid_fd as usize, st.as_mut_ptr() as usize, 0), 0); // fstat
+    assert_eq!(
+        u32::from_le_bytes(st[16..20].try_into().unwrap()) & 0o4000,
+        0
+    );
+    assert_eq!(call(52, suid_fd as usize, 0o4777, 0), 0);
+    let mut sp_p = [0i32; 2];
+    assert_eq!(call(59, sp_p.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(write(sp_p[1] as usize, b"suid"), 4);
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(147, 1000, 1000, 1000), 0);
+        assert_eq!(
+            call6(76, [sp_p[0] as usize, 0, suid_fd as usize, 0, 4, 0]),
+            4
+        );
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(call(80, suid_fd as usize, st.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(
+        u32::from_le_bytes(st[16..20].try_into().unwrap()) & 0o4000,
+        0
+    );
+    assert_eq!(call(57, sp_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, sp_p[1] as usize, 0, 0), 0);
+    assert_eq!(call(57, suid_fd as usize, 0, 0), 0);
+    assert_eq!(
+        call(35, AT_FDCWD, b"/tmp/sp_suid\0".as_ptr() as usize, 0),
+        0
+    );
+
+    // (b) splice 目标管道满时非阻塞返回 -EAGAIN 且不丢源管道字节，阻塞模式等待唤醒；
+    let mut fp1 = [0i32; 2];
+    let mut fp2 = [0i32; 2];
+    assert_eq!(call(59, fp1.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(59, fp2.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(25, fp2[1] as usize, 1031, 4096), 4096); // F_SETPIPE_SZ
+    let fill = [b'x'; 512];
+    for _ in 0..8 {
+        assert_eq!(write(fp2[1] as usize, &fill), 512);
+    }
+    assert_eq!(write(fp1[1] as usize, b"keep1234"), 8);
+    assert_eq!(
+        call6(76, [fp1[0] as usize, 0, fp2[1] as usize, 0, 8, 2]), // SPLICE_F_NONBLOCK
+        -11
+    );
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call6(76, [fp1[0] as usize, 0, fp2[1] as usize, 0, 8, 0]), 8);
+        exit(0);
+    }
+    let mut drain = [0u8; 512];
+    for _ in 0..8 {
+        assert_eq!(read(fp2[0] as usize, &mut drain), 512);
+    }
+    assert_eq!(wait(child), 0);
+    let mut kept = [0u8; 8];
+    assert_eq!(read(fp2[0] as usize, &mut kept), 8);
+    assert_eq!(&kept, b"keep1234");
+    assert_eq!(call(57, fp1[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, fp1[1] as usize, 0, 0), 0);
+    assert_eq!(call(57, fp2[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, fp2[1] as usize, 0, 0), 0);
+
+    // (c) SysV msg 补充组权限校验；
+    let gkey = 0x55aa_1234usize;
+    let gmsq = call(186, gkey, 0o1060, 0); // IPC_CREAT | 0060
+    assert!(gmsq > 0);
+    let mut gds = [0u8; 120];
+    assert_eq!(call(187, gmsq as usize, 2, gds.as_mut_ptr() as usize), 0); // IPC_STAT
+    gds[8..12].copy_from_slice(&2000u32.to_le_bytes()); // gid = 2000
+    assert_eq!(call(187, gmsq as usize, 1, gds.as_mut_ptr() as usize), 0); // IPC_SET
+    let child = fork();
+    if child == 0 {
+        let supp: [u32; 1] = [2000];
+        assert_eq!(call(159, 1, supp.as_ptr() as usize, 0), 0); // setgroups([2000])
+        assert_eq!(call(149, 1000, 1000, 1000), 0); // setresgid
+        assert_eq!(call(147, 1000, 1000, 1000), 0); // setresuid
+        let mut msg = [0u8; 16];
+        msg[0..8].copy_from_slice(&1i64.to_le_bytes());
+        msg[8..12].copy_from_slice(b"grp!");
+        assert_eq!(
+            call6(189, [gmsq as usize, msg.as_ptr() as usize, 4, 0, 0, 0]),
+            0
+        );
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(159, 0, 0, 0), 0); // 清空补充组
+        assert_eq!(call(149, 1000, 1000, 1000), 0);
+        assert_eq!(call(147, 1000, 1000, 1000), 0);
+        let mut msg = [0u8; 16];
+        msg[0..8].copy_from_slice(&1i64.to_le_bytes());
+        assert_eq!(
+            call6(189, [gmsq as usize, msg.as_ptr() as usize, 4, 0, 0, 0]),
+            -13 // EACCES
+        );
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(call(187, gmsq as usize, 0, 0), 0);
+
+    // (d) 回环设备 ioctl 非 root 返回 -EPERM，O_WRONLY backing 返回 -EBADF；
+    let lctl = open_at(AT_FDCWD, b"/dev/loop-control\0", 2, 0);
+    let ldev = open_at(AT_FDCWD, b"/dev/loop0\0", 2, 0);
+    let wo_fd = open_at(AT_FDCWD, b"/tmp/loop_wo\0", 0o100 | 0o1000 | 1, 0o600);
+    assert!(lctl >= 0 && ldev >= 0 && wo_fd >= 0);
+    assert_eq!(call(29, ldev as usize, 0x4C00, wo_fd as usize), -9); // LOOP_SET_FD on O_WRONLY -> EBADF
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(147, 1000, 1000, 1000), 0);
+        assert_eq!(call(29, lctl as usize, 0x4C82, 0), -1); // LOOP_CTL_GET_FREE -> EPERM
+        assert_eq!(call(29, ldev as usize, 0x4C00, wo_fd as usize), -1); // LOOP_SET_FD -> EPERM
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(call(57, wo_fd as usize, 0, 0), 0);
+    assert_eq!(call(57, ldev as usize, 0, 0), 0);
+    assert_eq!(call(57, lctl as usize, 0, 0), 0);
+    assert_eq!(
+        call(35, AT_FDCWD, b"/tmp/loop_wo\0".as_ptr() as usize, 0),
+        0
+    );
+
     write(1, b"user: pid1/proc/sysv/mknod/splice ok\n");
 }
 
