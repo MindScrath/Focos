@@ -129,7 +129,16 @@ FOCOS_BOOT_OK
 1. **清理会重入轮询。** `close_and_remove` 原来调 `poll_locked` 排空，而 `poll_locked` 的入站循环会调 `replenish_listeners`，后者正持有 `LISTENERS` 锁——backlog 满时直接自旋卡死。现在关闭只走 `poll_egress` 推 FIN，补位和回收拆成两阶段：先持锁改句柄归属，释放锁和借用后再关。`accept` 回收 Closed 句柄同样放到借用释放之后。
 2. **accept 前收到 FIN 的连接会被误判。** 原来只认 Established，`reap_pending` 还会把超时的 CloseWait 当半连接回收。现在统一用 `is_acceptable`：除 `Listen`/`SynReceived`/`Closed` 外都算建好，CloseWait 照常交付；超时只回收还停在 `SynReceived` 的半连接，时长按 `TIMEBASE_HZ` 换算成 tick。
 
+### 监听就绪与 connect 阻塞（2026-12-07 第三轮）
+
+`read_ready` 之前只认 Established，客户端已经发完 FIN 的 CloseWait 连接不会让监听 FD 报可读，阻塞的 `accept` 就醒不过来。现在它和 `accept` 共用 `is_acceptable`。
+
+`connect` 也接进了调度：只有第一次调用真正发起握手，之后只推进结果；回到 `Closed` 判为拒绝。阻塞 socket 没定下来时返回 `Block(Wait::Connect)`，握手定下后再重入拿到成功或 `ECONNREFUSED`，不再直接把 `EINPROGRESS` 抛给用户态。非阻塞 socket 仍然先拿到 `EINPROGRESS`，由调用方跟到终态。
+
 边界用例 `tests/process/net_edge.rs`：
 
 - 客户端建连、发 `hello`、立刻 `shutdown(SHUT_WR)`；服务端 300 ms 后才 accept，仍读到 `hello` 和 EOF。
-- `listen(1)` 下两条连接同时来：第一条正常接受并核对标记字节，第二条 `connect` 返回 `EINPROGRESS`（明确的"没建起来"），第一条取走后第三条能建连并被接受。
+- 收到 FIN 后先对监听 FD 做 `poll`，确认报 `POLLIN`，再 `accept`。
+- `listen(1)` 下：第一条正常接受并核对标记 `A`；阻塞的第二条 `connect` 得到 `ECONNREFUSED`；非阻塞的第四条先 `EINPROGRESS`、跟到终态同样是 `-111`；第一条取走后第三条（非阻塞）能建连、入队并完成收发。
+
+半连接超时回收的**端到端**证据还缺一个：要在 `SynReceived` 停住，得从用户态发一个不回 ACK 的 SYN，现在没有 raw socket，loopback 上握手又总是同步完成。目前只有两条旁证：`handshake_timeout_ticks` 按 `TIMEBASE_HZ` 换算的单测，以及 `is_acceptable` 不把 `SynReceived` 当建好的单测。要做端到端验证需要注入原始报文，是否加这个钩子待定。
