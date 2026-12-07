@@ -814,7 +814,8 @@ impl Scheduler {
                         }
                     }
                     (1, 2) | (1, 9) | (1, 15) | (6, 1) => 1,
-                    (1, 4) => 0,
+                    // SO_ERROR：把待报告的 connect 错误取走，读一次清一次。
+                    (1, 4) => socket.take_connect_error() as i32,
                     (1, 7) | (1, 8) => SOCKET_IO_MAX as i32,
                     _ => return Err(ENOPROTOOPT),
                 };

@@ -23,6 +23,8 @@ const SOCK_STREAM: usize = 1;
 const LOCAL: [u8; 4] = [127, 0, 0, 1];
 const PORT_HALFCLOSE: u16 = 5021;
 const PORT_BACKLOG: u16 = 5022;
+const PORT_RECOVER: u16 = 5023;
+const POLLOUT: i16 = 4;
 const SHUT_WR: usize = 1;
 const O_NONBLOCK: usize = 0x800;
 const F_GETFL: usize = 3;
@@ -154,6 +156,47 @@ fn poll_in(fd: isize, timeout: i32) -> i16 {
     i16::from_le_bytes([entry[6], entry[7]])
 }
 
+fn poll_out(fd: isize, timeout: i32) -> i16 {
+    let mut entry = [0u8; 8];
+    entry[..4].copy_from_slice(&(fd as i32).to_le_bytes());
+    entry[4..6].copy_from_slice(&POLLOUT.to_le_bytes());
+    let mut spec = [0u8; 16];
+    spec[..8].copy_from_slice(&(timeout as i64).to_le_bytes());
+    let n = syscall(73, [entry.as_ptr() as usize, 1, spec.as_ptr() as usize, 0, 0, 0]);
+    if n <= 0 {
+        return 0;
+    }
+    i16::from_le_bytes([entry[6], entry[7]])
+}
+
+fn so_error(fd: isize) -> i32 {
+    let mut value = 0i32;
+    let mut len = 4i32;
+    let rc = syscall(
+        209,
+        [
+            fd as usize,
+            1,
+            4,
+            (&mut value as *mut i32) as usize,
+            (&mut len as *mut i32) as usize,
+            0,
+        ],
+    );
+    if rc != 0 {
+        return rc as i32;
+    }
+    value
+}
+
+fn sockaddr_at(addr: [u8; 4], port: u16) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    out[2..4].copy_from_slice(&port.to_be_bytes());
+    out[4..8].copy_from_slice(&addr);
+    out
+}
+
 fn set_nonblocking(fd: isize, on: bool) {
     let flags = call(25, fd as usize, F_GETFL, 0) as usize;
     let flags = if on {
@@ -282,6 +325,63 @@ fn server_backlog() -> ! {
     exit(0);
 }
 
+
+/// C. 一次参数错误的 connect 不能污染 FD，同一个 FD 之后还要能正常建连。
+fn server_recover() -> ! {
+    let listener = socket();
+    let addr = sockaddr(PORT_RECOVER);
+    if bind(listener, &addr) != 0 || listen(listener, 2) != 0 {
+        print("edge: recover listen failed\n");
+        exit(1);
+    }
+    let connection = accept_when_ready(listener);
+    if connection < 0 {
+        print("edge: recover accept failed\n");
+        exit(1);
+    }
+    let mut byte = [0u8; 1];
+    if read_one(connection, &mut byte) != 1 || byte[0] != b'E' {
+        print("edge: recover payload wrong\n");
+        exit(1);
+    }
+    if send(connection, b"e") != 1 {
+        print("edge: recover echo failed\n");
+        exit(1);
+    }
+    print("edge: recover served E\n");
+    exit(0);
+}
+
+fn client_recover() -> ! {
+    nanosleep(60);
+    let fd = socket();
+    // 先拿一个必然失败的参数：连 0.0.0.0。
+    let bad = sockaddr_at([0, 0, 0, 0], PORT_RECOVER);
+    let rc = connect(fd, &bad);
+    if rc == 0 {
+        print("edge: bad address unexpectedly connected\n");
+        exit(1);
+    }
+    print_code("edge: bad address rejected ", rc);
+    // 同一个 FD 再发起合法连接，必须成功。
+    let good = sockaddr(PORT_RECOVER);
+    if connect(fd, &good) != 0 {
+        print("edge: recover second connect failed\n");
+        exit(1);
+    }
+    if send(fd, b"E") != 1 {
+        print("edge: recover send failed\n");
+        exit(1);
+    }
+    let mut reply = [0u8; 1];
+    if read_one(fd, &mut reply) != 1 || reply[0] != b'e' {
+        print("edge: recover echo mismatch\n");
+        exit(1);
+    }
+    print("edge: same fd connected after bad parameter\n");
+    exit(0);
+}
+
 fn accept_when_ready(listener: isize) -> isize {
     for _ in 0..400 {
         let fd = accept(listener);
@@ -345,19 +445,22 @@ fn client_backlog(tag: u8) -> ! {
         2 => b'B',
         _ => b'C',
     };
-    if !blocking {
-        // 非阻塞：先拿 EINPROGRESS，再重试到最终成功或失败。
-        let mut attempts = 0;
-        while rc == -115 && attempts < 400 {
-            nanosleep(5);
-            rc = connect(fd, &addr);
-            attempts += 1;
+    if !blocking && rc == -115 {
+        // 常规调用方：poll 等可写，再读 SO_ERROR 拿终态，而不是反复调 connect。
+        if poll_out(fd, 1000) & POLLOUT == 0 {
+            print("edge: nonblocking never writable\n");
+            exit(1);
         }
-        if rc == 0 {
+        // SO_ERROR 返回正的 errno，转成和 connect 一致的负值便于统一判断。
+        let code = so_error(fd);
+        rc = -(code as isize);
+        if code == 0 {
             print_code("edge: nonblocking connected #", tag as isize);
         } else {
             print_code("edge: nonblocking final errno #", rc);
         }
+    } else if !blocking && rc == 0 {
+        print_code("edge: nonblocking connected immediately #", tag as isize);
     }
     if rc != 0 {
         match (tag, rc) {
@@ -416,6 +519,14 @@ pub extern "C" fn start(_sp: usize) -> ! {
     if half_client == 0 {
         client_halfclose();
     }
+    let recover_server = fork();
+    if recover_server == 0 {
+        server_recover();
+    }
+    let recover_client = fork();
+    if recover_client == 0 {
+        client_recover();
+    }
     let mut client_pids = [0isize; 4];
     for (index, tag) in [1u8, 2, 4, 3].into_iter().enumerate() {
         let pid = fork();
@@ -426,7 +537,7 @@ pub extern "C" fn start(_sp: usize) -> ! {
     }
 
     let mut failed = 0;
-    for pid in [half_server, backlog_server, half_client]
+    for pid in [half_server, backlog_server, half_client, recover_server, recover_client]
         .into_iter()
         .chain(client_pids)
     {

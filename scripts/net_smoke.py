@@ -53,6 +53,8 @@ CASES = (
         "edge: backlog client ok #3": 1,
         "edge: blocking overflow refused": 1,
         "edge: nonblocking overflow failed": 1,
+        "edge: bad address rejected -22": 1,
+        "edge: same fd connected after bad parameter": 1,
         "edge: PASS": 1,
     }),
 )

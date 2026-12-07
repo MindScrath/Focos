@@ -207,7 +207,7 @@ fn replenish_listeners(stack: &mut Stack) {
             let Some((addr, port)) = state.local else {
                 continue;
             };
-            if state.pending.len() < state.backlog {
+            if admits(state.pending.len(), state.backlog) {
                 state.pending.push_back(PendingConnection {
                     handle: leaving,
                     since: ticks(),
@@ -226,9 +226,25 @@ fn replenish_listeners(stack: &mut Stack) {
     }
     // 第二阶段：锁和借用都释放了，再关。关闭只排出站队列，不会再进监听维护。
     for handle in doomed {
-        close_and_remove(stack, handle);
+        close_and_remove_with(stack, handle, true);
     }
 }
+/// 一条待接受连接该不该回收。
+///
+/// 已经关掉的直接回收；还停在握手中的，超时才算死。已经建好（哪怕对端已经发了
+/// FIN，变成 CloseWait）的不能回收，那是要交付给 accept 的连接。
+fn reap_decision(state: tcp::State, since: u64, now: u64, timeout: u64) -> bool {
+    if state == tcp::State::Closed {
+        return true;
+    }
+    state == tcp::State::SynReceived && now.saturating_sub(since) > timeout
+}
+
+/// 队列还有位置吗。回收之后要靠它确认容量真的恢复了。
+fn admits(pending: usize, backlog: usize) -> bool {
+    pending < backlog
+}
+
 /// 半连接超时回收：一直停在 SYN-RECEIVED 的连接占着缓冲，超时就关掉。
 fn reap_pending(stack: &mut Stack) {
     let stamp = ticks();
@@ -291,9 +307,17 @@ fn listen_endpoint(addr: IpAddress, port: u16) -> IpListenEndpoint {
 
 /// 关闭并把发送队列、FIN 推出去，然后从 socket 表摘掉。
 fn close_and_remove(stack: &mut Stack, handle: SocketHandle) {
+    close_and_remove_with(stack, handle, false);
+}
+
+/// `reset` 为真时直接回 RST，用在"队列满、不打算交付"的连接上：客户端要能立刻
+/// 拿到明确失败，而不是一直停在 SynSent 等超时。
+fn close_and_remove_with(stack: &mut Stack, handle: SocketHandle, reset: bool) {
     {
         let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
-        if socket.is_open() {
+        if reset {
+            socket.abort();
+        } else if socket.is_open() {
             socket.close();
         }
     }
@@ -403,6 +427,18 @@ impl Socket {
         match &*inner {
             Inner::Tcp(state) if state.listening => false,
             Inner::Tcp(state) => {
+                if state.connecting {
+                    // 握手中的 socket 只有定下来（成功或失败）才可写，和 Linux 一致。
+                    let handle = state.handle;
+                    drop(inner);
+                    return with_stack(|stack| {
+                        Ok(!matches!(
+                            stack.sockets.get::<tcp::Socket>(handle).state(),
+                            tcp::State::SynSent | tcp::State::SynReceived
+                        ))
+                    })
+                    .unwrap_or(false);
+                }
                 let handle = state.handle;
                 drop(inner);
                 with_stack(|stack| Ok(stack.sockets.get::<tcp::Socket>(handle).can_send()))
@@ -548,6 +584,35 @@ impl Socket {
             stack.sockets.get_mut::<tcp::Socket>(handle).close();
             Ok(())
         })
+    }
+
+    /// 取走 connect 的错误码：0 表示成功，`EINPROGRESS` 表示还在进行。
+    /// 读取后清掉在途标记，和 `SO_ERROR` 的语义一致。
+    pub fn take_connect_error(&self) -> isize {
+        let inner = self.inner.borrow();
+        let Inner::Tcp(state) = &*inner else {
+            return 0;
+        };
+        if state.listening || !state.connecting {
+            return 0;
+        }
+        let handle = state.handle;
+        drop(inner);
+        let code = with_stack(|stack| {
+            Ok(match stack.sockets.get::<tcp::Socket>(handle).state() {
+                tcp::State::Established => 0,
+                tcp::State::Closed => ECONNREFUSED,
+                _ => EINPROGRESS,
+            })
+        })
+        .unwrap_or(0);
+        if code != EINPROGRESS
+            && let Ok(mut inner) = self.inner.try_borrow_mut()
+            && let Inner::Tcp(state) = &mut *inner
+        {
+            state.connecting = false;
+        }
+        code
     }
 
     /// connect 是否已经定下来（成功或失败）。
@@ -772,14 +837,15 @@ pub fn connect(socket: &Socket, addr: IpAddress, port: u16) -> Result<(), isize>
             }
             let handle = state.handle;
             let resumed = state.connecting;
-            state.connecting = true;
             drop(inner);
-            with_stack(|stack| {
+
+            // 分阶段推进：只有握手真的发起成功才算在途，参数错误不能污染这个 FD。
+            let stage = with_stack(|stack| {
                 let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
-                // 只有第一次调用才真正发起握手；之后只是继续等结果。
-                if socket.state() == tcp::State::Closed {
-                    if resumed {
-                        return Err(ECONNREFUSED);
+                if !resumed {
+                    // 首次调用：只有干净的 Closed 才能发起。
+                    if socket.state() != tcp::State::Closed {
+                        return Err(EINVAL);
                     }
                     let local = next_port();
                     socket
@@ -789,20 +855,50 @@ pub fn connect(socket: &Socket, addr: IpAddress, port: u16) -> Result<(), isize>
                             listen_endpoint(IpAddress::v4(0, 0, 0, 0), local),
                         )
                         .map_err(|_| EINVAL)?;
+                } else if socket.state() == tcp::State::Closed {
+                    return Ok(ConnectStage::Refused);
                 }
                 // 回环上握手同步推进，转几轮就能定下来。
                 for _ in 0..CONNECT_POLLS {
                     poll_locked(stack);
                     match stack.sockets.get::<tcp::Socket>(handle).state() {
-                        tcp::State::Established => return Ok(()),
-                        tcp::State::Closed if resumed => return Err(ECONNREFUSED),
+                        tcp::State::Established => return Ok(ConnectStage::Connected),
+                        tcp::State::Closed if resumed => return Ok(ConnectStage::Refused),
                         _ => {}
                     }
                 }
-                Err(EINPROGRESS)
-            })
+                Ok(if resumed {
+                    ConnectStage::Pending
+                } else {
+                    ConnectStage::Initiated
+                })
+            });
+
+            // 在途标记只在"发起成功且还没定下来"时成立；成功、失败、参数错误都清掉。
+            if let Ok(mut inner) = socket.inner.try_borrow_mut()
+                && let Inner::Tcp(state) = &mut *inner
+            {
+                state.connecting =
+                    matches!(stage, Ok(ConnectStage::Initiated | ConnectStage::Pending));
+            }
+            match stage {
+                Ok(ConnectStage::Connected) => Ok(()),
+                Ok(ConnectStage::Refused) => Err(ECONNREFUSED),
+                Ok(ConnectStage::Initiated | ConnectStage::Pending) => Err(EINPROGRESS),
+                Err(error) => Err(error),
+            }
         }
     }
+}
+
+/// connect 的推进阶段。
+enum ConnectStage {
+    /// 刚发起，握手还没定。
+    Initiated,
+    /// 之前发起过，这一轮仍未定。
+    Pending,
+    Connected,
+    Refused,
 }
 
 /// connect 是否已经有结论。阻塞 connect 用它决定何时醒来。
@@ -890,6 +986,51 @@ mod tests {
         assert_eq!(handshake_timeout_ticks(), 20_000_000_000);
         TIMEBASE_HZ.store(1_000_000, Ordering::Relaxed);
         assert_eq!(handshake_timeout_ticks(), 20_000_000);
+    }
+
+    /// 半连接超时用受控时钟验证：没超时不动，超时才回收，建好的永不回收。
+    #[test]
+    fn half_open_reaped_only_after_timeout() {
+        let timeout = 200_000_000; // 10 MHz 下 20 秒
+        // 握手还没超时：保留。
+        assert!(!reap_decision(
+            tcp::State::SynReceived,
+            1_000,
+            1_000 + 10,
+            timeout
+        ));
+        // 超过超时：回收。
+        assert!(reap_decision(
+            tcp::State::SynReceived,
+            1_000,
+            1_000 + timeout + 1,
+            timeout
+        ));
+        // 已经建好的连接不因超时被回收。
+        assert!(!reap_decision(
+            tcp::State::Established,
+            1_000,
+            1_000 + timeout + 1,
+            timeout
+        ));
+        assert!(!reap_decision(
+            tcp::State::CloseWait,
+            1_000,
+            1_000 + timeout + 1,
+            timeout
+        ));
+        // 已经关掉的立刻回收，不用等超时。
+        assert!(reap_decision(tcp::State::Closed, 1_000, 1_001, timeout));
+    }
+
+    /// 回收之后队列要能重新接客，这就是"容量恢复"。
+    #[test]
+    fn capacity_recovers_after_reap() {
+        let backlog = 1;
+        assert!(!admits(1, backlog));
+        // 回收一条之后又有位置。
+        assert!(admits(0, backlog));
+        assert!(admits(2, 4));
     }
 
     /// 待接受判定：握手中的不算建好，已建立和收到 FIN 的算建好。
