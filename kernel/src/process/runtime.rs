@@ -435,12 +435,15 @@ pub fn random(dst: &mut [u8]) -> bool {
     }
 }
 
-/// 供 `/dev/urandom` 与 `/dev/random` 使用：优先用 DTB 熵池，缺失时以时钟种子兜底。
-pub fn fill_urandom(dst: &mut [u8]) {
-    if !random(dst) {
-        let mut rng = ChaCha20Rng::seed_from_u64(crate::hal::read_time());
-        rng.fill_bytes(dst);
-    }
+/// 供 `/dev/urandom` 与 `/dev/random` 使用：只转发 DTB 熵池。
+/// 没有种子时返回 `false`，由调用方把失败报给用户态，不用时钟凑数。
+pub fn fill_urandom(dst: &mut [u8]) -> bool {
+    random(dst)
+}
+
+/// 平台是否提供了可信随机种子。没有种子时不注册 `/dev/urandom`。
+pub fn seeded() -> bool {
+    ENTROPY.lock().is_some()
 }
 
 /// 无 DTB 种子时仍提供 libc 要求的 16 字节 AT_RANDOM。时钟只作启动兜底，

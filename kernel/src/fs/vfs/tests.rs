@@ -1686,3 +1686,51 @@ fn non_bind_remount_to_read_only_syncs_backend_and_preserves_flags_on_error() {
         .unwrap();
     assert_eq!(fs.syncs.load(Ordering::SeqCst), 2);
 }
+
+/// 有可信随机源时 urandom 可读；没有源时节点根本不存在。
+fn good_rng(buf: &mut [u8]) -> bool {
+    buf.fill(0x5a);
+    true
+}
+
+fn dead_rng(_buf: &mut [u8]) -> bool {
+    false
+}
+
+#[test]
+fn devfs_urandom_requires_trusted_source() {
+    let (vfs, root_fs) = make_ext4_vfs();
+    vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
+        .unwrap();
+    assert_eq!(
+        vfs.open("/", "/dev/urandom", OpenFlags::RDONLY, 0).err(),
+        Some(FsError::NotFound)
+    );
+    assert!(
+        !vfs.read_dir("/", "/dev")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == "urandom")
+    );
+    vfs.umount("/dev").unwrap();
+
+    let dev_fs = Arc::new(DevFs::new(Arc::new(NullConsole)).with_rng(good_rng));
+    vfs.mount("/dev", dev_fs).unwrap();
+    let file = vfs.open("/", "/dev/urandom", OpenFlags::RDONLY, 0).unwrap();
+    let mut buf = [0u8; 4];
+    assert_eq!(file.read(&mut buf), Ok(4));
+    assert_eq!(buf, [0x5a; 4]);
+    drop(file);
+    vfs.umount("/dev").unwrap();
+
+    // 熵池不可用：节点在，但读取必须失败。
+    let dev_fs = Arc::new(DevFs::new(Arc::new(NullConsole)).with_rng(dead_rng));
+    vfs.mount("/dev", dev_fs).unwrap();
+    let file = vfs.open("/", "/dev/urandom", OpenFlags::RDONLY, 0).unwrap();
+    assert_eq!(file.read(&mut buf), Err(FsError::Io));
+    drop(file);
+
+    vfs.umount("/dev").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}
