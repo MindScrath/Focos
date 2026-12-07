@@ -266,11 +266,8 @@ fn reap_pending(stack: &mut Stack) {
         while index < state.pending.len() {
             let entry = &state.pending[index];
             let handle = entry.handle;
-            let expired = stamp.saturating_sub(entry.since) > handshake_timeout_ticks();
             let state_now = stack.sockets.get::<tcp::Socket>(handle).state();
-            // 只回收还没握完手的半连接；已经建好（哪怕对端已发 FIN）的留给 accept。
-            if state_now == tcp::State::Closed || (expired && state_now == tcp::State::SynReceived)
-            {
+            if reap_decision(state_now, entry.since, stamp, handshake_timeout_ticks()) {
                 state.pending.remove(index);
                 dead.push(handle);
             } else {
