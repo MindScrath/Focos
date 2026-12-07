@@ -141,4 +141,12 @@ FOCOS_BOOT_OK
 - 收到 FIN 后先对监听 FD 做 `poll`，确认报 `POLLIN`，再 `accept`。
 - `listen(1)` 下：第一条正常接受并核对标记 `A`；阻塞的第二条 `connect` 得到 `ECONNREFUSED`；非阻塞的第四条先 `EINPROGRESS`、跟到终态同样是 `-111`；第一条取走后第三条（非阻塞）能建连、入队并完成收发。
 
-半连接超时回收的**端到端**证据还缺一个：要在 `SynReceived` 停住，得从用户态发一个不回 ACK 的 SYN，现在没有 raw socket，loopback 上握手又总是同步完成。目前只有两条旁证：`handshake_timeout_ticks` 按 `TIMEBASE_HZ` 换算的单测，以及 `is_acceptable` 不把 `SynReceived` 当建好的单测。要做端到端验证需要注入原始报文，是否加这个钩子待定。
+### connect 生命周期（2026-12-07 第四轮）
+
+`connecting` 原来在调用 smoltcp 之前就置位、之后从不清除：第一次参数错误（比如连 `0.0.0.0`）会让这个 FD 永久停在"在途"，后续合法 `connect` 直接返回 `ECONNREFUSED`。现在只有握手**真的发起成功**才标记在途，成功、失败、参数错误都会清掉；内部区分首次/等待/成功/失败四态。
+
+非阻塞终态的常规路径也补上了：握手中只有定下来（成功或失败）才报可写，`getsockopt(SO_ERROR)` 返回并清掉 connect 错误，调用方用 `poll(POLLOUT)` + `SO_ERROR` 就够了，不需要反复调 `connect`。队列满时对不打算交付的连接直接回 RST，客户端立刻拿到明确失败。
+
+边界用例新增：先 `connect(0.0.0.0)` 拿到 `EINVAL`，再用同一个 FD 连 `127.0.0.1` 并能收发（`edge: same fd connected after bad parameter`）。
+
+半连接超时回收的**端到端**证据还缺一个：要在 `SynReceived` 停住，得从用户态发一个不回 ACK 的 SYN，现在没有 raw socket，loopback 上握手又总是同步完成。现在是三组宿主单测：`handshake_timeout_ticks` 按 `TIMEBASE_HZ` 换算、`reap_decision` 在受控时钟下"未超时不回收 / 超时回收 / 已建好的永不回收"、`admits` 验证回收后容量恢复。这些都是纯函数级验证，没有经过 smoltcp 设备；要做端到端得构造一个不回 ACK 的 SYN 报文，需要测试设备或生产 raw socket，暂未做。
