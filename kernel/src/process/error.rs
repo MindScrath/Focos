@@ -30,5 +30,7 @@ pub const EDEADLK: isize = 35;
 pub const ENAMETOOLONG: isize = 36;
 pub const ENOSYS: isize = 38;
 pub const EOVERFLOW: isize = 75;
+pub const ENOTSOCK: isize = 88;
+pub const ENOPROTOOPT: isize = 92;
 pub const EOPNOTSUPP: isize = 95;
 pub const EAFNOSUPPORT: isize = 97;

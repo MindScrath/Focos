@@ -1,0 +1,123 @@
+# 双进程 TCP 回环（2026-12-01）
+
+[#24](https://github.com/MindScrath/Focos/issues/24) 的第二个切片：两个独立的用户进程通过 `127.0.0.1` 建立真实 TCP，核对双向载荷、阻塞唤醒、关闭和资源回收。协议栈用 `smoltcp`，载体是它的 `phy::Loopback`，因此不需要物理网卡。
+
+## 选型与锁定
+
+| 项 | 值 |
+|---|---|
+| crate | `smoltcp` |
+| 版本 | `0.14.0`（`Cargo.lock` 锁定） |
+| 许可 | 0BSD（[smoltcp-rs/smoltcp](https://github.com/smoltcp-rs/smoltcp)） |
+| MSRV | 1.91，仓库锁 1.99.0 |
+| 启用 feature | `medium-ip`、`proto-ipv4`、`socket-tcp`、`socket-udp`、`alloc` |
+| 目标 | `riscv64gc-unknown-none-elf` 可编译 |
+
+`medium-ip` 而不是 `medium-ethernet`：回环只需要 IP 报文，省掉 ARP 和以太网头。接真板时把 `Device` 实现换成网卡驱动即可，协议栈和 socket 表都不动。
+
+## 代码落在哪
+
+| 位置 | 内容 |
+|---|---|
+| `kernel/src/net.rs` | 整个协议栈：`Interface` + `Loopback` + `SocketSet`，以及 socket 生命周期 |
+| `kernel/src/process/fd.rs` | `Kind::Socket`，读、写、就绪、`poll_events`、`stat` |
+| `kernel/src/process/syscall.rs` | `socket`、`bind`、`listen`、`connect`、`accept`/`accept4`、`sendto`、`recvfrom`、`getsockname`、`getpeername`、`setsockopt`、`shutdown` |
+| `kernel/src/process/mod.rs` | 调度循环每轮推进协议栈；socket 等待算作有效唤醒源 |
+| `tests/process/net.rs` | 用户态测试程序：父进程客户端、子进程服务端 |
+| `scripts/net_smoke.py` | 把测试程序送进镜像并跑完整个验收 |
+
+`net.rs` 里没有任何 `#[cfg(target_arch)]`，只有时钟入口一处宿主垫片（宿主单测没有平台时钟，返回 0）。
+
+## 三个必须这么做的点
+
+**调度循环要泵协议栈。** 回环没有中断，`iface.poll()` 没人调用就既收不到也发不出去。调度器每轮循环先 `net::poll()`，空闲等到下个 tick 再看一次，所以收发最迟晚一个 tick。
+
+**socket 必须算作唤醒源。** 原来的 `Wait::external_wakeup` 只认控制台输入，其他阻塞任务被判定成"没有唤醒源"会直接打印 `FOCOS deadlock`。现在 socket 等待也算，阻塞的 `recvfrom` 才能靠 tick 重试醒来。
+
+**关闭前要排空发送队列。** 直接 `SocketSet::remove` 会把还没发的字节和 FIN 一起丢掉。最后一个引用消失时先 `close()` 再空转几轮，然后才摘掉 socket——这一点是实测踩出来的：服务端 `send` 返回 4 之后进程立刻退出，客户端永远等不到数据。
+
+## 怎么复现
+
+```bash
+make build
+python scripts/net_smoke.py --image ../inputs/sdcard-rv.img
+```
+
+比赛盘是 ext4，宿主没有写入口，所以脚本用一个临时的原始块设备当搬运工：把 ELF 补零到 4 KiB 整块，挂成第二块 virtio-blk；客体里 `dd` 覆盖一个已有的 `0755` 文件（覆盖保留原 inode 权限位，新建文件是 `0644`，`execve` 会拒绝），然后 `exec` 它。整个过程 `-snapshot`，原镜像一个字节都不改。
+
+注意两块盘的顺序：后创建的那块拿到更低的 virtio-mmio 地址，所以先挂载搬运盘、后挂根盘；反了的话内核会把搬运盘当根盘。
+
+验收断言（任一条不满足即失败）：`net: server listening`、`client connected`、`server accepted`、`server got ping`、`server done`、`client got pong through dup`、`net: PASS` 各出现一次，而且 `FocOS init exit=0`、`FOCOS_BOOT_OK` 都在。
+
+## 实测
+
+内核 `release` 构建，QEMU 9.2.4，`-m 1G -smp 1`，镜像 `95973543…`。串口原文在 `target/evidence/net-tcp-loopback.log`。
+
+```text
+net: server listening
+net: client connected
+net: client closed original fd
+net: server accepted
+net: server got ping
+net: server done
+net: client got pong through dup
+net: PASS
+FocOS init exit=0
+FOCOS_BOOT_OK
+```
+
+测试程序覆盖的路径：
+
+1. 子进程 `socket`/`bind`/`listen`/`accept`，父进程 `socket`/`connect`，握手在回环上完成。
+2. 客户端发 `ping`，服务端 `recv` 到完整 4 字节后回 `pong`。
+3. 客户端 `dup` 之后关掉原 fd，用剩下的引用读回复——验证多 FD 共享同一连接、最后一个引用才拆栈。
+4. 双方都正常退出，`wait4` 拿到服务端状态 0，没有卡住也没有死锁。
+
+## 监听生命周期（2026-12-05 修订）
+
+`accept` 以前每次都在 Established 状态克隆同一个 socket，没有消费标记，连续调用会把同一条连接交付多次。现在：
+
+- 监听 FD 持有监听槽、端口和待接受队列。监听槽一旦建立连接，整体移交给队列，再用一个新的 TCP socket 在同一端口补位，所以每条连接只会出队一次。
+- 队列长度由 `listen` 的 backlog 决定（上限 8）。队列满时新连接直接关闭，不让对端干等。
+- 空队列时非阻塞 `accept` 返回 `EAGAIN`；阻塞 `accept` 挂在监听 fd 上，队列非空或监听槽建立连接时被唤醒。
+- 监听 fd 的 `poll` 读事件随队列变化。关监听时，队列里没人取走的连接被关闭，已经 `accept` 出去的连接照常收发。
+- 已接受的 FD 和监听 FD 各自管理句柄，关监听不影响已交出去的连接。
+
+## 还没做到的部分
+
+- **并行连接已修（2026-12-07）。** 根因是原来一次性跑完整个入站队列：第一条 SYN 落下后监听槽变成 SYN-RECEIVED，同批的第二、三条 SYN 没有监听者就被 RST。现在 `poll` 改用 `poll_ingress_single` 逐包处理，每处理一个包就检查一次监听槽；监听槽一旦离开 LISTEN 就移交 `pending` 并立刻在同端口补位。三客户端无重试用例 `tests/process/net_parallel.rs` 三条 `connect` 全返回 0，各自独立收发；iperf3 `-P 5` 也跑通（21.5 MBytes，退出 0）。
+- 旧的定位记录（保留作对照）： 用 `tests/process/net_parallel.rs` 让三个客户端在同一毫秒连同一个监听 FD：三个里有两个第一次 `connect` 直接返回 `ECONNREFUSED`（-111），重试第二、三次才成功；服务端随后三条都 accept 到，双向收发正常。所以不是"建连后的等待或就绪问题"，而是**第一批 SYN 里只有一条被接住，其余在监听槽换成 Established 之后到达、没有监听者，被 RST 掉了**。iperf3 不重试，于是直接失败或卡住。试过同端口开多个监听槽，smoltcp 的派发会先命中已建立的 socket，反而整体卡死，已回退。真要解决得在协议栈里加 SYN/半连接队列。
+- **UDP 单流通了，并行流卡在连接阶段。** `-u -P 2` 起不来，单流 `-u` 正常（`BASIC_UDP` 已 success）。
+- **UDP 只做了最小通路**（bind/connect/sendto/recvfrom），没有测过。
+- **阻塞语义只覆盖读。** 写满缓冲返回 `EAGAIN`，不阻塞；`SO_RCVTIMEO` 这类超时选项没有实现。
+- **`connect` 是有界轮询**，回环上够用；换成真网络需要靠阻塞等待加超时。
+- **`kill(2)`、`setsid` 仍然没有**，netperf 的服务端回收和 iperf 服务端的 `-D` 还要等它们的归属确定。
+
+## 真实 iperf3 结果（2026-12-05）
+
+用镜像自带的 `iperf3`（静态，musl/glibc 各一份）在 QEMU 里跑。
+
+单流（服务端 `./iperf3 -s -p 5001`，客户端 `./iperf3 -c 127.0.0.1 -p 5001 -t 2`）：
+
+| 项 | 结果 |
+|---|---|
+| TCP 单流 | 23.4 MBytes，`iperf Done.`，退出 0 |
+| UDP 单流（`-u -b 1000G`） | success，退出 0 |
+| 反向 TCP（`-R`） | 17.1 MBytes，success |
+| 并行 TCP（`-P 5`） | 卡住，见上一节 |
+| 并行 UDP（`-u -P 2`） | 卡住，见上一节 |
+
+原脚本 `iperf_testcode.sh`（musl）跑到 `PARALLEL_UDP` 就停住，前三项里 `BASIC_UDP`、`BASIC_TCP` 已 `success`。串口原文在 `work/net-tcp/iperf-group-musl4.log`。
+
+两个绕不开的细节：
+
+1. **iperf3 服务端在通配地址上强制 `AF_INET6`**（`net/src/net.c` 的 `netannounce`：`if (domain == AF_UNSPEC && !local) hints.ai_family = AF_INET6`），所以回环必须有 `::1` 并且接受 `AF_INET6` 的 `bind`，否则报 `unable to start listener ... Not supported`。加了 `::1/128` 之后，`IPV6_V6ONLY=0` 的通配监听能接住 IPv4 客户端，因为监听槽的本地地址是 `None`，smoltcp 按端口匹配。
+2. **`SO_SNDBUF`/`SO_RCVBUF`/`TCP_NODELAY` 必须接受**，否则 iperf3 直接报 `Protocol not available` 退出。这些选项目前只接受、不改变行为，收发缓冲固定 8 KiB。
+
+还剩 `getsockopt(TCP_INFO)` 没实现，iperf3 会打几行 `getsockopt - Protocol not available`，`Cwnd` 显示 0，但不影响收发和退出码。
+
+## 并行 UDP 和 glibc 守护化（2026-12-07 未解决）
+
+**并行 UDP 卡在 "Connecting to host" 之后、测试开始之前**，单流 UDP 正常。最可能的原因：smoltcp 0.14 的 `udp::Socket` 没有 `connect()`，入站数据报只按本地端口匹配，iperf3 服务端为每条流各绑一个同一端口（5001）的 UDP socket，数据报会全投给第一个，其余流永远等不到。要解决需要按四元组分流，属于 smoltcp 接口缺口，要先定位确认再决定是否做窄补丁。
+
+**glibc 组全部失败在 `-D` 守护化**：`iperf3: error - unable to become a daemon: No such device`，之后 6 项都是 `Connection refused`。前台模式（不加 `-D`）同一份二进制能跑通（11.7 MBytes，`iperf Done.`），所以 TCP 通路没问题，问题只在守护化路径。内核侧加临时跟踪后没有任何 syscall 返回 `-ENODEV`，这个 errno 应该是 glibc 守护化内部留下的陈旧值，还需要进一步定位。musl 的 `-D` 是正常的（`BASIC_UDP`/`BASIC_TCP` 都 success）。

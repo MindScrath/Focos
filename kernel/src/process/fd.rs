@@ -33,6 +33,8 @@ enum Kind {
         rx: Rc<RefCell<Pipe>>,
         tx: Rc<RefCell<Pipe>>,
     },
+    /// 多个 FD 可以指向同一个连接（dup、fork、accept），最后一个引用关闭时才拆栈。
+    Socket(Rc<crate::net::Socket>),
 }
 
 pub struct OpenFile {
@@ -59,14 +61,14 @@ impl OpenFile {
     pub fn can_read(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.readable(),
-            Kind::ReadPipe(_) | Kind::SocketPair { .. } => true,
+            Kind::ReadPipe(_) | Kind::SocketPair { .. } | Kind::Socket(_) => true,
             Kind::WritePipe(_) | Kind::PathOnly(_) => false,
         }
     }
     pub fn can_write(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.writable(),
-            Kind::WritePipe(_) | Kind::SocketPair { .. } => true,
+            Kind::WritePipe(_) | Kind::SocketPair { .. } | Kind::Socket(_) => true,
             Kind::ReadPipe(_) | Kind::PathOnly(_) => false,
         }
     }
@@ -76,6 +78,15 @@ impl OpenFile {
 
     pub fn path(&self) -> Option<&str> {
         self.any_node().ok().map(|node| node.path_hint())
+    }
+    pub fn is_socket(&self) -> bool {
+        matches!(&self.kind, Kind::Socket(_))
+    }
+    pub fn socket(&self) -> Result<&Rc<crate::net::Socket>> {
+        match &self.kind {
+            Kind::Socket(socket) => Ok(socket),
+            _ => Err(ENOTSOCK),
+        }
     }
     pub fn is_console_input(&self) -> bool {
         matches!(&self.kind, Kind::Node(f) if f.readable() && f.console_io().is_some())
@@ -122,6 +133,19 @@ impl OpenFile {
                     | (if t.reader { 0 } else { ERR })
             }
             Kind::PathOnly(_) => 0,
+            Kind::Socket(socket) => {
+                let mut events = 0;
+                if requested & read != 0 && socket.read_ready() {
+                    events |= read;
+                }
+                if requested & write != 0 && socket.write_ready() {
+                    events |= write;
+                }
+                if socket.hangup() {
+                    events |= HUP;
+                }
+                events
+            }
         };
         available & (requested | HUP | ERR)
     }
@@ -153,6 +177,7 @@ impl OpenFile {
                 let p = p.borrow();
                 !p.bytes.is_empty() || !p.writer
             }
+            Kind::Socket(socket) => socket.read_ready(),
             _ => true,
         }
     }
@@ -170,6 +195,7 @@ impl OpenFile {
                 }
                 Ok(n)
             }
+            Kind::Socket(socket) => socket.read(dst),
             _ => Err(EBADF),
         }
     }
@@ -190,6 +216,7 @@ impl OpenFile {
                 p.bytes.extend(&data[..n]);
                 Ok(n)
             }
+            Kind::Socket(socket) => socket.write(data, None),
             _ => Err(EBADF),
         }
     }
@@ -226,6 +253,7 @@ impl OpenFile {
             Kind::Node(f) | Kind::PathOnly(f) => f.stats().map_err(FsError::to_errno),
             Kind::ReadPipe(_) | Kind::WritePipe(_) => Ok(FsStats::pseudo(0x50495045, 4, false)),
             Kind::SocketPair { .. } => Ok(FsStats::pseudo(0x534f434b, 7, false)),
+            Kind::Socket(_) => Ok(FsStats::pseudo(0x534f434b, 4, false)),
         }
     }
 
@@ -234,6 +262,11 @@ impl OpenFile {
             Kind::Node(f) | Kind::PathOnly(f) => return f.stat().map_err(FsError::to_errno),
             Kind::ReadPipe(p) | Kind::WritePipe(p) => (4, p.borrow().ino, NodeKind::Fifo),
             Kind::SocketPair { rx, .. } => (7, rx.borrow().ino, NodeKind::Socket),
+            Kind::Socket(_) => (
+                4,
+                NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
+                NodeKind::Socket,
+            ),
         };
         Ok(Metadata {
             dev,
@@ -287,6 +320,11 @@ impl Fds {
         let fd = self.table.borrow().free_from(from, limit).ok_or(EMFILE)?;
         self.table.borrow_mut().install(fd, file, cloexec);
         Ok(fd)
+    }
+    /// 把新建的 socket 装进空闲 FD。`flags` 只保留 O_CLOEXEC/O_NONBLOCK。
+    pub fn socket(&mut self, socket: Rc<crate::net::Socket>, flags: usize) -> Result<usize> {
+        let file = OpenFile::new(Kind::Socket(socket), 0o0140777, 2 | (flags & NONBLOCK));
+        self.add(file, 0, flags & CLOEXEC != 0)
     }
     pub fn get(&self, n: usize) -> Result<Rc<OpenFile>> {
         self.table.borrow().get(n).map_err(FsError::to_errno)

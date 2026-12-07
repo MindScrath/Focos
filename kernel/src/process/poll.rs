@@ -157,8 +157,8 @@ impl WaitSet {
     pub(super) fn external_wakeup(&self, fds: &Fds) -> bool {
         self.deadline().is_some()
             || self.entries.iter().any(|e| {
-                e.events & (IN | RDNORM) != 0
-                    && fds.get(e.fd as usize).is_ok_and(|f| f.is_console_input())
+                fds.get(e.fd as usize)
+                    .is_ok_and(|f| f.is_socket() || f.is_console_input())
             })
     }
     fn write_timeout(&self, mem: &Memory, now: u64, frequency: u64) -> Result<()> {
