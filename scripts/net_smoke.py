@@ -55,6 +55,9 @@ CASES = (
         "edge: nonblocking overflow failed": 1,
         "edge: bad address rejected -22": 1,
         "edge: same fd connected after bad parameter": 1,
+        "edge: quick connect ok": 1,
+        "edge: quick payload ok": 1,
+        "edge: quick EOF ok": 1,
         "edge: PASS": 1,
     }),
 )

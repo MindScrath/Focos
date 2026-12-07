@@ -24,6 +24,7 @@ const LOCAL: [u8; 4] = [127, 0, 0, 1];
 const PORT_HALFCLOSE: u16 = 5021;
 const PORT_BACKLOG: u16 = 5022;
 const PORT_RECOVER: u16 = 5023;
+const PORT_QUICK: u16 = 5024;
 const POLLOUT: i16 = 4;
 const SHUT_WR: usize = 1;
 const O_NONBLOCK: usize = 0x800;
@@ -382,6 +383,66 @@ fn client_recover() -> ! {
     exit(0);
 }
 
+
+/// D. 服务端一接受就发数据并半关闭：客户端 connect 必须及时返回成功，
+/// 而不是因为本地已进 CloseWait 就一直等或返回 EINPROGRESS。
+fn server_quick_close() -> ! {
+    let listener = socket();
+    let addr = sockaddr(PORT_QUICK);
+    if bind(listener, &addr) != 0 || listen(listener, 2) != 0 {
+        print("edge: quick listen failed\n");
+        exit(1);
+    }
+    let connection = accept_when_ready(listener);
+    if connection < 0 {
+        print("edge: quick accept failed\n");
+        exit(1);
+    }
+    if send(connection, b"hi") != 2 {
+        print("edge: quick send failed\n");
+        exit(1);
+    }
+    // 立刻半关闭，让客户端的 connect 结果和 FIN 撞在一起。
+    let _ = call(210, connection as usize, SHUT_WR, 0);
+    print("edge: quick closed\n");
+    nanosleep(200);
+    exit(0);
+}
+
+fn client_quick_close() -> ! {
+    nanosleep(60);
+    let addr = sockaddr(PORT_QUICK);
+    let fd = socket();
+    let rc = connect(fd, &addr);
+    if rc != 0 {
+        print_code("edge: quick connect failed ", rc);
+        exit(1);
+    }
+    print("edge: quick connect ok\n");
+    let mut buffer = [0u8; 4];
+    let mut got = 0;
+    while got < 2 {
+        let n = recv(fd, &mut buffer[got..2]);
+        if n <= 0 {
+            print_code("edge: quick payload read ", n);
+            exit(1);
+        }
+        got += n as usize;
+    }
+    if &buffer[..2] != b"hi" {
+        print("edge: quick payload mismatch\n");
+        exit(1);
+    }
+    print("edge: quick payload ok\n");
+    let n = recv(fd, &mut buffer);
+    if n != 0 {
+        print_code("edge: quick expected EOF, got ", n);
+        exit(1);
+    }
+    print("edge: quick EOF ok\n");
+    exit(0);
+}
+
 fn accept_when_ready(listener: isize) -> isize {
     for _ in 0..400 {
         let fd = accept(listener);
@@ -527,6 +588,14 @@ pub extern "C" fn start(_sp: usize) -> ! {
     if recover_client == 0 {
         client_recover();
     }
+    let quick_server = fork();
+    if quick_server == 0 {
+        server_quick_close();
+    }
+    let quick_client = fork();
+    if quick_client == 0 {
+        client_quick_close();
+    }
     let mut client_pids = [0isize; 4];
     for (index, tag) in [1u8, 2, 4, 3].into_iter().enumerate() {
         let pid = fork();
@@ -537,7 +606,15 @@ pub extern "C" fn start(_sp: usize) -> ! {
     }
 
     let mut failed = 0;
-    for pid in [half_server, backlog_server, half_client, recover_server, recover_client]
+    for pid in [
+        half_server,
+        backlog_server,
+        half_client,
+        recover_server,
+        recover_client,
+        quick_server,
+        quick_client,
+    ]
         .into_iter()
         .chain(client_pids)
     {

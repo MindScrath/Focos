@@ -248,6 +248,7 @@ fn admits(pending: usize, backlog: usize) -> bool {
 /// 半连接超时回收：一直停在 SYN-RECEIVED 的连接占着缓冲，超时就关掉。
 fn reap_pending(stack: &mut Stack) {
     let stamp = ticks();
+    let timeout = handshake_timeout_ticks();
     let mut registry = LISTENERS.lock();
     registry.retain(|entry| entry.0.strong_count() > 0);
     let mut dead = Vec::new();
@@ -262,23 +263,42 @@ fn reap_pending(stack: &mut Stack) {
         if !state.listening {
             continue;
         }
-        let mut index = 0;
-        while index < state.pending.len() {
-            let entry = &state.pending[index];
-            let handle = entry.handle;
-            let state_now = stack.sockets.get::<tcp::Socket>(handle).state();
-            if reap_decision(state_now, entry.since, stamp, handshake_timeout_ticks()) {
-                state.pending.remove(index);
-                dead.push(handle);
-            } else {
-                index += 1;
-            }
-        }
+        dead.extend(reap_entries(
+            &mut stack.sockets,
+            &mut state.pending,
+            stamp,
+            timeout,
+        ));
     }
     drop(registry);
     for handle in dead {
         close_and_remove(stack, handle);
     }
+}
+
+/// 从待接受队列里挑出该回收的连接。
+///
+/// 单独拆出来是为了能在宿主测试里用一条真实的 smoltcp socket 走这条路径：
+/// 构造一个停在 `SynReceived` 的半连接，推进受控时钟，看它是否被移除、
+/// 容量是否恢复。
+fn reap_entries(
+    sockets: &mut SocketSet<'_>,
+    pending: &mut VecDeque<PendingConnection>,
+    now: u64,
+    timeout: u64,
+) -> Vec<SocketHandle> {
+    let mut dead = Vec::new();
+    let mut index = 0;
+    while index < pending.len() {
+        let entry = &pending[index];
+        let state = sockets.get::<tcp::Socket>(entry.handle).state();
+        if reap_decision(state, entry.since, now, timeout) {
+            dead.push(pending.remove(index).expect("index in range").handle);
+        } else {
+            index += 1;
+        }
+    }
+    dead
 }
 
 fn with_stack<R>(f: impl FnOnce(&mut Stack) -> Result<R, isize>) -> Result<R, isize> {
@@ -429,10 +449,8 @@ impl Socket {
                     let handle = state.handle;
                     drop(inner);
                     return with_stack(|stack| {
-                        Ok(!matches!(
-                            stack.sockets.get::<tcp::Socket>(handle).state(),
-                            tcp::State::SynSent | tcp::State::SynReceived
-                        ))
+                        let state_now = stack.sockets.get::<tcp::Socket>(handle).state();
+                        Ok(connect_completed(state_now) || state_now == tcp::State::Closed)
                     })
                     .unwrap_or(false);
                 }
@@ -596,10 +614,13 @@ impl Socket {
         let handle = state.handle;
         drop(inner);
         let code = with_stack(|stack| {
-            Ok(match stack.sockets.get::<tcp::Socket>(handle).state() {
-                tcp::State::Established => 0,
-                tcp::State::Closed => ECONNREFUSED,
-                _ => EINPROGRESS,
+            let state = stack.sockets.get::<tcp::Socket>(handle).state();
+            Ok(if connect_completed(state) {
+                0
+            } else if state == tcp::State::Closed {
+                ECONNREFUSED
+            } else {
+                EINPROGRESS
             })
         })
         .unwrap_or(0);
@@ -859,7 +880,9 @@ pub fn connect(socket: &Socket, addr: IpAddress, port: u16) -> Result<(), isize>
                 for _ in 0..CONNECT_POLLS {
                     poll_locked(stack);
                     match stack.sockets.get::<tcp::Socket>(handle).state() {
-                        tcp::State::Established => return Ok(ConnectStage::Connected),
+                        state if connect_completed(state) => {
+                            return Ok(ConnectStage::Connected);
+                        }
                         tcp::State::Closed if resumed => return Ok(ConnectStage::Refused),
                         _ => {}
                     }
@@ -898,6 +921,17 @@ enum ConnectStage {
     Refused,
 }
 
+/// 主动连接是否已经完成握手。
+///
+/// 对端可能在建连之后、调用方还没读取结果之前就发了 FIN，本地直接进 CloseWait。
+/// 那同样算连接成功——调用方接着读就能拿到数据和 EOF，不能当成"还在连接中"。
+fn connect_completed(state: tcp::State) -> bool {
+    !matches!(
+        state,
+        tcp::State::Closed | tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived
+    )
+}
+
 /// connect 是否已经有结论。阻塞 connect 用它决定何时醒来。
 pub fn connect_settled(socket: &Socket) -> bool {
     let inner = socket.inner.borrow();
@@ -910,10 +944,8 @@ pub fn connect_settled(socket: &Socket) -> bool {
     let handle = state.handle;
     drop(inner);
     with_stack(|stack| {
-        Ok(matches!(
-            stack.sockets.get::<tcp::Socket>(handle).state(),
-            tcp::State::Established | tcp::State::Closed
-        ))
+        let state = stack.sockets.get::<tcp::Socket>(handle).state();
+        Ok(connect_completed(state) || state == tcp::State::Closed)
     })
     .unwrap_or(true)
 }
@@ -1028,6 +1060,126 @@ mod tests {
         // 回收一条之后又有位置。
         assert!(admits(0, backlog));
         assert!(admits(2, 4));
+    }
+
+    /// 用真实的 smoltcp socket 走一遍回收路径：喂一个 SYN 让监听槽停在
+    /// `SynReceived`，推进受控时钟后它要被移除，backlog 也要恢复。
+    #[test]
+    fn half_open_socket_reaped_and_capacity_restored() {
+        use smoltcp::iface::{Config, Interface, SocketSet};
+        use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+        use smoltcp::wire::{
+            HardwareAddress, IpAddress, IpProtocol, Ipv4Address, Ipv4Cidr, Ipv4Packet, Ipv4Repr,
+            TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+        };
+
+        struct ScriptedDevice {
+            rx: Vec<Vec<u8>>,
+        }
+        struct ScriptedRx(Vec<u8>);
+        struct ScriptedTx;
+
+        impl RxToken for ScriptedRx {
+            fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+                f(&self.0)
+            }
+        }
+        impl TxToken for ScriptedTx {
+            fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+                let mut buffer = vec![0u8; len];
+                f(&mut buffer)
+            }
+        }
+        impl Device for ScriptedDevice {
+            type RxToken<'a> = ScriptedRx;
+            type TxToken<'a> = ScriptedTx;
+            fn receive(&mut self, _: Instant) -> Option<(ScriptedRx, ScriptedTx)> {
+                self.rx.pop().map(|bytes| (ScriptedRx(bytes), ScriptedTx))
+            }
+            fn transmit(&mut self, _: Instant) -> Option<ScriptedTx> {
+                Some(ScriptedTx)
+            }
+            fn capabilities(&self) -> DeviceCapabilities {
+                let mut caps = DeviceCapabilities::default();
+                caps.medium = Medium::Ip;
+                caps.max_transmission_unit = 1500;
+                caps
+            }
+        }
+
+        // 构造一条 SYN：127.0.0.1:40000 -> 127.0.0.1:9000。
+        let src = Ipv4Address::new(127, 0, 0, 1);
+        let dst = Ipv4Address::new(127, 0, 0, 1);
+        let tcp_repr = TcpRepr {
+            src_port: 40000,
+            dst_port: 9000,
+            seq_number: TcpSeqNumber(1000),
+            ack_number: None,
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            payload: &[],
+            control: TcpControl::Syn,
+            timestamp: None,
+        };
+        let ip_repr = Ipv4Repr {
+            src_addr: src,
+            dst_addr: dst,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp_repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut bytes = vec![0u8; ip_repr.buffer_len() + ip_repr.payload_len];
+        let mut ip_packet = Ipv4Packet::new_unchecked(&mut bytes[..]);
+        ip_repr.emit(&mut ip_packet, &Default::default());
+        let mut tcp_packet = TcpPacket::new_unchecked(ip_packet.payload_mut());
+        tcp_repr.emit(
+            &mut tcp_packet,
+            &IpAddress::Ipv4(src),
+            &IpAddress::Ipv4(dst),
+            &Default::default(),
+        );
+
+        let mut device = ScriptedDevice { rx: vec![bytes] };
+        let mut config = Config::new(HardwareAddress::Ip);
+        config.random_seed = 1;
+        let mut iface = Interface::new(config, &mut device, Instant::ZERO);
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(src, 8)));
+        });
+        let mut sockets = SocketSet::new(vec![]);
+        let handle = sockets.add(new_tcp());
+        sockets
+            .get_mut::<tcp::Socket>(handle)
+            .listen(listen_endpoint(IpAddress::v4(127, 0, 0, 1), 9000))
+            .expect("listen");
+
+        // 吃掉这个 SYN：监听槽进入 SYN-RECEIVED，没有 ACK 来收尾。
+        let _ = iface.poll_ingress_single(Instant::ZERO, &mut device, &mut sockets);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::SynReceived
+        );
+
+        let mut pending: VecDeque<PendingConnection> = VecDeque::new();
+        pending.push_back(PendingConnection { handle, since: 0 });
+        let timeout = 1_000;
+
+        // 还没超时：不动。
+        assert!(reap_entries(&mut sockets, &mut pending, timeout - 1, timeout).is_empty());
+        assert_eq!(pending.len(), 1);
+        assert!(sockets.get::<tcp::Socket>(handle).is_open());
+
+        // 超时：走真实回收路径把它移除。
+        let dead = reap_entries(&mut sockets, &mut pending, timeout + 1, timeout);
+        assert_eq!(dead, vec![handle]);
+        assert!(pending.is_empty());
+        for handle in dead {
+            sockets.remove(handle);
+        }
+        assert!(admits(pending.len(), 1), "队列要能重新接客");
     }
 
     /// 待接受判定：握手中的不算建好，已建立和收到 FIN 的算建好。
