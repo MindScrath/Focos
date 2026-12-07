@@ -121,3 +121,15 @@ FOCOS_BOOT_OK
 **并行 UDP 卡在 "Connecting to host" 之后、测试开始之前**，单流 UDP 正常。最可能的原因：smoltcp 0.14 的 `udp::Socket` 没有 `connect()`，入站数据报只按本地端口匹配，iperf3 服务端为每条流各绑一个同一端口（5001）的 UDP socket，数据报会全投给第一个，其余流永远等不到。要解决需要按四元组分流，属于 smoltcp 接口缺口，要先定位确认再决定是否做窄补丁。
 
 **glibc 组全部失败在 `-D` 守护化**：`iperf3: error - unable to become a daemon: No such device`，之后 6 项都是 `Connection refused`。前台模式（不加 `-D`）同一份二进制能跑通（11.7 MBytes，`iperf Done.`），所以 TCP 通路没问题，问题只在守护化路径。内核侧加临时跟踪后没有任何 syscall 返回 `-ENODEV`，这个 errno 应该是 glibc 守护化内部留下的陈旧值，还需要进一步定位。musl 的 `-D` 是正常的（`BASIC_UDP`/`BASIC_TCP` 都 success）。
+
+## 清理路径与待接受判定（2026-12-07 修订）
+
+两个 P0：
+
+1. **清理会重入轮询。** `close_and_remove` 原来调 `poll_locked` 排空，而 `poll_locked` 的入站循环会调 `replenish_listeners`，后者正持有 `LISTENERS` 锁——backlog 满时直接自旋卡死。现在关闭只走 `poll_egress` 推 FIN，补位和回收拆成两阶段：先持锁改句柄归属，释放锁和借用后再关。`accept` 回收 Closed 句柄同样放到借用释放之后。
+2. **accept 前收到 FIN 的连接会被误判。** 原来只认 Established，`reap_pending` 还会把超时的 CloseWait 当半连接回收。现在统一用 `is_acceptable`：除 `Listen`/`SynReceived`/`Closed` 外都算建好，CloseWait 照常交付；超时只回收还停在 `SynReceived` 的半连接，时长按 `TIMEBASE_HZ` 换算成 tick。
+
+边界用例 `tests/process/net_edge.rs`：
+
+- 客户端建连、发 `hello`、立刻 `shutdown(SHUT_WR)`；服务端 300 ms 后才 accept，仍读到 `hello` 和 EOF。
+- `listen(1)` 下两条连接同时来：第一条正常接受并核对标记字节，第二条 `connect` 返回 `EINPROGRESS`（明确的"没建起来"），第一条取走后第三条能建连并被接受。
