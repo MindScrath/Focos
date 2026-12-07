@@ -24,6 +24,10 @@ const LOCAL: [u8; 4] = [127, 0, 0, 1];
 const PORT_HALFCLOSE: u16 = 5021;
 const PORT_BACKLOG: u16 = 5022;
 const SHUT_WR: usize = 1;
+const O_NONBLOCK: usize = 0x800;
+const F_GETFL: usize = 3;
+const F_SETFL: usize = 4;
+const POLLIN: i16 = 1;
 
 fn syscall(number: usize, args: [usize; 6]) -> isize {
     let result: isize;
@@ -137,6 +141,29 @@ fn accept(fd: isize) -> isize {
     call(202, fd as usize, 0, 0)
 }
 
+fn poll_in(fd: isize, timeout: i32) -> i16 {
+    let mut entry = [0u8; 8];
+    entry[..4].copy_from_slice(&(fd as i32).to_le_bytes());
+    entry[4..6].copy_from_slice(&POLLIN.to_le_bytes());
+    let mut spec = [0u8; 16];
+    spec[..8].copy_from_slice(&(timeout as i64).to_le_bytes());
+    let n = syscall(73, [entry.as_ptr() as usize, 1, spec.as_ptr() as usize, 0, 0, 0]);
+    if n <= 0 {
+        return 0;
+    }
+    i16::from_le_bytes([entry[6], entry[7]])
+}
+
+fn set_nonblocking(fd: isize, on: bool) {
+    let flags = call(25, fd as usize, F_GETFL, 0) as usize;
+    let flags = if on {
+        flags | O_NONBLOCK
+    } else {
+        flags & !O_NONBLOCK
+    };
+    let _ = call(25, fd as usize, F_SETFL, flags);
+}
+
 fn connect_to(port: u16) -> isize {
     let addr = sockaddr(port);
     let fd = socket();
@@ -161,6 +188,12 @@ fn server_halfclose() -> ! {
 
     // 故意晚一点才 accept，让客户端的 FIN 先到。
     nanosleep(300);
+    // 连接已经收到 FIN，监听 FD 仍然必须报可读，否则阻塞的 accept 醒不过来。
+    if poll_in(listener, 0) & POLLIN == 0 {
+        print("edge: halfclose listener not readable after FIN\n");
+        exit(1);
+    }
+    print("edge: halfclose listener readable\n");
     let mut connection = -1;
     for _ in 0..200 {
         let fd = accept(listener);
@@ -294,47 +327,75 @@ fn client_halfclose() -> ! {
 }
 
 fn client_backlog(tag: u8) -> ! {
-    let delay = match tag {
-        1 => 60,
-        2 => 120,
-        _ => 700,
+    let (delay, blocking) = match tag {
+        1 => (60, true),
+        2 => (110, true),
+        4 => (140, false),
+        _ => (700, false),
     };
     nanosleep(delay);
     let addr = sockaddr(PORT_BACKLOG);
     let fd = socket();
-    let rc = connect(fd, &addr);
-    if rc != 0 {
-        print_code("edge: backlog client rejected at connect #", tag as isize);
-        print_code("edge: backlog connect errno ", rc);
-        exit(0);
+    if !blocking {
+        set_nonblocking(fd, true);
     }
+    let mut rc = connect(fd, &addr);
     let mark = match tag {
         1 => b'A',
         2 => b'B',
         _ => b'C',
     };
-    let sent = send(fd, &[mark]);
-    if sent != 1 {
-        print_code("edge: backlog client send rejected #", tag as isize);
-        exit(0);
+    if !blocking {
+        // 非阻塞：先拿 EINPROGRESS，再重试到最终成功或失败。
+        let mut attempts = 0;
+        while rc == -115 && attempts < 400 {
+            nanosleep(5);
+            rc = connect(fd, &addr);
+            attempts += 1;
+        }
+        if rc == 0 {
+            print_code("edge: nonblocking connected #", tag as isize);
+        } else {
+            print_code("edge: nonblocking final errno #", rc);
+        }
     }
-    let mut reply = [0u8; 1];
-    let n = read_one(fd, &mut reply);
-    if tag == 2 {
-        // 第二条不要求区分是连接被拒还是连上后被关，只要不是静默挂着就算有明确结果。
-        if n == 0 {
-            print("edge: backlog overflow closed\n");
-            exit(0);
+    if rc != 0 {
+        match (tag, rc) {
+            // 阻塞的溢出连接必须拿到明确拒绝，不能是 EINPROGRESS 或别的模糊值。
+            (2, -111) => {
+                print("edge: blocking overflow refused\n");
+                exit(0);
+            }
+            // 非阻塞的溢出连接跟到终态后失败，也必须是一个确定错误。
+            (4, -111) | (4, -104) => {
+                print("edge: nonblocking overflow failed\n");
+                exit(0);
+            }
+            _ => {
+                print_code("edge: unexpected connect rc #", tag as isize);
+                print_code("edge: unexpected errno ", rc);
+                exit(1);
+            }
         }
-        if n < 0 {
-            print_code("edge: backlog overflow error ", n);
-            exit(0);
-        }
-        print("edge: backlog overflow unexpectedly served\n");
+    }
+    if send(fd, &[mark]) != 1 {
+        print_code("edge: backlog client send rejected #", tag as isize);
         exit(1);
     }
+    let mut reply = [0u8; 1];
+    // 非阻塞客户端先等 poll 报可读，再去读，跟真实程序的做法一致。
+    if !blocking {
+        let mut waited = 0;
+        while poll_in(fd, 20) & POLLIN == 0 && waited < 200 {
+            nanosleep(5);
+            waited += 1;
+        }
+    }
+    let n = read_one(fd, &mut reply);
     if n != 1 || reply[0] != mark + 32 {
-        print_code("edge: backlog client echo failed #", tag as isize);
+        print_code("edge: backlog client echo rc #", tag as isize);
+        print_code("edge: backlog client echo bytes ", n);
+        print_code("edge: backlog client echo value ", reply[0] as isize);
         exit(1);
     }
     print_code("edge: backlog client ok #", tag as isize);
@@ -355,15 +416,20 @@ pub extern "C" fn start(_sp: usize) -> ! {
     if half_client == 0 {
         client_halfclose();
     }
-    for tag in 1..=3u8 {
+    let mut client_pids = [0isize; 4];
+    for (index, tag) in [1u8, 2, 4, 3].into_iter().enumerate() {
         let pid = fork();
         if pid == 0 {
             client_backlog(tag);
         }
+        client_pids[index] = pid;
     }
 
     let mut failed = 0;
-    for pid in [half_server, backlog_server, half_client] {
+    for pid in [half_server, backlog_server, half_client]
+        .into_iter()
+        .chain(client_pids)
+    {
         if wait(pid) != 0 {
             failed += 1;
         }

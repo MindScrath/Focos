@@ -79,6 +79,13 @@ impl OpenFile {
     pub fn path(&self) -> Option<&str> {
         self.any_node().ok().map(|node| node.path_hint())
     }
+    /// connect 是否已经有结论（成功或失败），阻塞 connect 靠它唤醒。
+    pub fn connect_settled(&self) -> bool {
+        match &self.kind {
+            Kind::Socket(socket) => socket.connect_settled(),
+            _ => false,
+        }
+    }
     pub fn is_socket(&self) -> bool {
         matches!(&self.kind, Kind::Socket(_))
     }

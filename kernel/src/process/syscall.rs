@@ -681,12 +681,19 @@ impl Scheduler {
                 0
             }
             nr::CONNECT => {
-                let socket = task.fds.get(a)?.socket()?.clone();
+                let file = task.fds.get(a)?;
+                let socket = file.socket()?.clone();
                 let mem = task.memory.borrow();
                 let (addr, port) = sockaddr(&mem, b, c)?;
                 drop(mem);
-                crate::net::connect(&socket, addr, port)?;
-                0
+                match crate::net::connect(&socket, addr, port) {
+                    Ok(()) => 0,
+                    // 阻塞 socket 先挂起，握手定下来后再重入把结论返回。
+                    Err(crate::net::EINPROGRESS) if file.flags() & NONBLOCK == 0 => {
+                        return Ok(Action::Block(Wait::Connect(a)));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             nr::ACCEPT | nr::ACCEPT4 => {
                 let file = task.fds.get(a)?;

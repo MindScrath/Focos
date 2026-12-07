@@ -81,6 +81,8 @@ enum Inner {
 struct TcpState {
     /// 当前监听槽。一旦它离开 Listen，就移交给 `pending` 并在这里补一个新的。
     handle: SocketHandle,
+    /// 是否已经发起过 connect。用来区分"还没开始"和"连过又回到 Closed（失败）"。
+    connecting: bool,
     listening: bool,
     /// bind 过的本地地址和端口。补监听槽时要用同一个端口。
     local: Option<(IpAddress, u16)>,
@@ -327,6 +329,7 @@ impl Socket {
         Self {
             inner: RefCell::new(Inner::Tcp(TcpState {
                 handle,
+                connecting: false,
                 listening,
                 local,
                 backlog: 0,
@@ -360,7 +363,7 @@ impl Socket {
         )
     }
 
-    /// 有数据可读，或者对端已关闭（读会返回 0）；监听 socket 表示队列非空。
+    /// 有数据可读，或者对端已关闭（读会返回 0）；监听 socket 表示有连接可接受。
     pub fn read_ready(&self) -> bool {
         let inner = self.inner.borrow();
         match &*inner {
@@ -371,7 +374,7 @@ impl Socket {
                 drop(inner);
                 with_stack(|stack| {
                     Ok(handles.iter().any(|handle| {
-                        stack.sockets.get::<tcp::Socket>(*handle).state() == tcp::State::Established
+                        is_acceptable(stack.sockets.get::<tcp::Socket>(*handle).state())
                     }))
                 })
                 .unwrap_or(false)
@@ -545,6 +548,11 @@ impl Socket {
             stack.sockets.get_mut::<tcp::Socket>(handle).close();
             Ok(())
         })
+    }
+
+    /// connect 是否已经定下来（成功或失败）。
+    pub fn connect_settled(&self) -> bool {
+        connect_settled(self)
     }
 
     /// 本端地址；还没绑定时返回 `None`。
@@ -763,25 +771,31 @@ pub fn connect(socket: &Socket, addr: IpAddress, port: u16) -> Result<(), isize>
                 return Err(EINVAL);
             }
             let handle = state.handle;
+            let resumed = state.connecting;
+            state.connecting = true;
             drop(inner);
-            let local = next_port();
             with_stack(|stack| {
-                stack
-                    .sockets
-                    .get_mut::<tcp::Socket>(handle)
-                    .connect(
-                        stack.iface.context(),
-                        IpEndpoint::new(addr, port),
-                        listen_endpoint(IpAddress::v4(0, 0, 0, 0), local),
-                    )
-                    .map_err(|_| EINVAL)?;
-                // 回环上握手是同步推进的，转几轮就能定下来。
+                let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
+                // 只有第一次调用才真正发起握手；之后只是继续等结果。
+                if socket.state() == tcp::State::Closed {
+                    if resumed {
+                        return Err(ECONNREFUSED);
+                    }
+                    let local = next_port();
+                    socket
+                        .connect(
+                            stack.iface.context(),
+                            IpEndpoint::new(addr, port),
+                            listen_endpoint(IpAddress::v4(0, 0, 0, 0), local),
+                        )
+                        .map_err(|_| EINVAL)?;
+                }
+                // 回环上握手同步推进，转几轮就能定下来。
                 for _ in 0..CONNECT_POLLS {
                     poll_locked(stack);
-                    let state = stack.sockets.get::<tcp::Socket>(handle).state();
-                    match state {
+                    match stack.sockets.get::<tcp::Socket>(handle).state() {
                         tcp::State::Established => return Ok(()),
-                        tcp::State::Closed => return Err(ECONNREFUSED),
+                        tcp::State::Closed if resumed => return Err(ECONNREFUSED),
                         _ => {}
                     }
                 }
@@ -789,6 +803,26 @@ pub fn connect(socket: &Socket, addr: IpAddress, port: u16) -> Result<(), isize>
             })
         }
     }
+}
+
+/// connect 是否已经有结论。阻塞 connect 用它决定何时醒来。
+pub fn connect_settled(socket: &Socket) -> bool {
+    let inner = socket.inner.borrow();
+    let Inner::Tcp(state) = &*inner else {
+        return true;
+    };
+    if state.listening || !state.connecting {
+        return true;
+    }
+    let handle = state.handle;
+    drop(inner);
+    with_stack(|stack| {
+        Ok(matches!(
+            stack.sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::Established | tcp::State::Closed
+        ))
+    })
+    .unwrap_or(true)
 }
 
 fn next_port() -> u16 {
@@ -841,4 +875,32 @@ pub fn accept(socket: &Rc<Socket>) -> Result<Rc<Socket>, isize> {
         }
         result.ok_or(EAGAIN)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 半连接超时随平台时钟频率换算，不能写死某一个频率下的 tick 数。
+    #[test]
+    fn handshake_timeout_scales_with_timebase() {
+        TIMEBASE_HZ.store(10_000_000, Ordering::Relaxed);
+        assert_eq!(handshake_timeout_ticks(), 200_000_000);
+        TIMEBASE_HZ.store(1_000_000_000, Ordering::Relaxed);
+        assert_eq!(handshake_timeout_ticks(), 20_000_000_000);
+        TIMEBASE_HZ.store(1_000_000, Ordering::Relaxed);
+        assert_eq!(handshake_timeout_ticks(), 20_000_000);
+    }
+
+    /// 待接受判定：握手中的不算建好，已建立和收到 FIN 的算建好。
+    #[test]
+    fn acceptable_covers_close_wait() {
+        assert!(!is_acceptable(tcp::State::Listen));
+        assert!(!is_acceptable(tcp::State::SynReceived));
+        assert!(!is_acceptable(tcp::State::Closed));
+        assert!(is_acceptable(tcp::State::Established));
+        assert!(is_acceptable(tcp::State::CloseWait));
+        assert!(is_acceptable(tcp::State::FinWait1));
+        assert!(is_acceptable(tcp::State::LastAck));
+    }
 }

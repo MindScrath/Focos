@@ -351,6 +351,8 @@ impl TaskPath {
 
 enum Wait {
     Read(usize),
+    /// 阻塞 connect：等握手定下来（成功或失败）。
+    Connect(usize),
     SyslogRead(usize, usize),
     Pending(Pending),
     Child(ChildWait),
@@ -374,7 +376,7 @@ impl Wait {
             Self::Futex(f) => f.deadline.is_some(),
             Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
             // socket 的数据靠协议栈轮询到达，时钟 tick 会重新检查，算作有效唤醒源。
-            Self::Read(fd) => fds
+            Self::Read(fd) | Self::Connect(fd) => fds
                 .get(*fd)
                 .is_ok_and(|f| f.is_console_input() || f.is_socket()),
             Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
@@ -560,6 +562,7 @@ impl Scheduler {
             } else {
                 match wait {
                     Wait::Read(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()),
+                    Wait::Connect(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.connect_settled()),
                     Wait::SyslogRead(buf, len) => {
                         if crate::klog::size_unread() == 0 {
                             false

@@ -44,12 +44,15 @@ CASES = (
         "par: PASS": 1,
     }),
     ("net_edge.rs", "监听边界", {
+        "edge: halfclose listener readable": 1,
         "edge: halfclose payload ok": 1,
         "edge: halfclose EOF ok": 1,
         "edge: backlog first identified A": 1,
         "edge: backlog later identified C": 1,
         "edge: backlog client ok #1": 1,
         "edge: backlog client ok #3": 1,
+        "edge: blocking overflow refused": 1,
+        "edge: nonblocking overflow failed": 1,
         "edge: PASS": 1,
     }),
 )
