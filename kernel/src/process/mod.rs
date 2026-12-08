@@ -361,7 +361,7 @@ enum Wait {
     Read(usize),
     PipeWrite(usize),
     SyslogRead(usize, usize),
-    EventFdWrite(usize, u64),
+    EventFdWrite(Rc<fd::OpenFile>, u64),
     Pending(Pending),
     Child(ChildWait),
     Vfork(usize),
@@ -600,18 +600,12 @@ impl Scheduler {
                             }
                         }
                     }
-                    Wait::EventFdWrite(fd, val) => match task.fds.get(*fd) {
-                        Ok(file) => match file.write(&val.to_le_bytes()) {
-                            Ok(n) => {
-                                task.finish(n as isize);
-                                true
-                            }
-                            Err(EAGAIN) => false,
-                            Err(e) => {
-                                task.finish(-e);
-                                true
-                            }
-                        },
+                    Wait::EventFdWrite(file, val) => match file.write(&val.to_le_bytes()) {
+                        Ok(n) => {
+                            task.finish(n as isize);
+                            true
+                        }
+                        Err(EAGAIN) => false,
                         Err(e) => {
                             task.finish(-e);
                             true

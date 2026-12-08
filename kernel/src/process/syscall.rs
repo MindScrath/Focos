@@ -2349,7 +2349,7 @@ fn io(
             Ok(n) => n,
             Err(EAGAIN) if file.is_eventfd() && file.flags() & NONBLOCK == 0 && filled >= 8 => {
                 let val = u64::from_le_bytes(buf[..8].try_into().unwrap());
-                return Ok(Action::Block(Wait::EventFdWrite(fd, val)));
+                return Ok(Action::Block(Wait::EventFdWrite(file.clone(), val)));
             }
             Err(e) => return Err(e),
         }

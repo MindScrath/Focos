@@ -1867,9 +1867,150 @@ fn check_event_timer_epoll_posix_timers() {
             0
         );
         assert_eq!(call(111, cpu_tid as usize, 0, 0), 0);
+
+        // timer_delete 撤回队列中尚未投递的 SI_TIMER 信号。
+        let mask_usr1: u64 = 1 << (10 - 1);
+        assert_eq!(
+            call6(135, [0, (&mask_usr1 as *const u64) as usize, 0, 8, 0, 0]),
+            0
+        ); // SIG_BLOCK SIGUSR1
+        let default_act = KernelSigAction {
+            sa_handler: 0,
+            sa_flags: 0,
+            sa_mask: 0,
+        };
+        assert_eq!(
+            call6(
+                134,
+                [
+                    10,
+                    (&default_act as *const KernelSigAction) as usize,
+                    0,
+                    8,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        let mut del_tid = -1i32;
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev as *const Sigevent) as usize,
+                (&mut del_tid as *mut i32) as usize,
+            ),
+            0
+        );
+        let imm_spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 1,
+            },
+        };
+        assert_eq!(
+            call6(
+                110,
+                [
+                    del_tid as usize,
+                    1, // TIMER_ABSTIME: 已到期，立即入队 SI_TIMER
+                    (&imm_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        let mut pend = 0u64;
+        assert_eq!(call(136, (&mut pend as *mut u64) as usize, 8, 0), 0);
+        assert_ne!(pend & mask_usr1, 0);
+        assert_eq!(call(111, del_tid as usize, 0, 0), 0); // timer_delete 应撤回残留信号
+        pend = 0;
+        assert_eq!(call(136, (&mut pend as *mut u64) as usize, 8, 0), 0);
+        assert_eq!(pend & mask_usr1, 0);
         exit(0);
     }
     assert_eq!(wait(child), 0);
+
+    // EPOLLET 监听已到期但未 read 的单次 timerfd，再次 epoll_pwait(10ms) 应正常超时返回 0 不空转。
+    let et_ep = call(20, 0x80000, 0, 0);
+    let et_tf = call(85, 1, 0x80000, 0);
+    assert!(et_ep >= 0 && et_tf >= 0);
+    let et_ev = EpollEvent {
+        events: 1 | (1 << 31), // EPOLLIN | EPOLLET
+        _pad: 0,
+        data: 0x77,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                et_ep as usize,
+                1,
+                et_tf as usize,
+                (&et_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let fast_spec = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 5_000_000,
+        },
+    };
+    assert_eq!(
+        call6(
+            86,
+            [
+                et_tf as usize,
+                0,
+                (&fast_spec as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [
+                et_ep as usize,
+                out_ev.as_mut_ptr() as usize,
+                2,
+                -1isize as usize,
+                0,
+                0
+            ]
+        ),
+        1
+    );
+    assert_eq!(out_ev[0].data, 0x77);
+    // 未 read(et_tf) 再次 epoll_pwait(10ms)，应返回 0。
+    assert_eq!(
+        call6(
+            22,
+            [et_ep as usize, out_ev.as_mut_ptr() as usize, 2, 10, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(call(57, et_ep as usize, 0, 0), 0);
+    assert_eq!(call(57, et_tf as usize, 0, 0), 0);
+
     write(1, b"user: eventfd/timerfd/epoll/posix-timers ok\n");
 }
 
