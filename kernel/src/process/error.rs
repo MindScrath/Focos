@@ -32,6 +32,7 @@ pub const ERANGE: isize = 34;
 pub const EDEADLK: isize = 35;
 pub const ENAMETOOLONG: isize = 36;
 pub const ENOSYS: isize = 38;
+pub const ELOOP: isize = 40;
 pub const EOVERFLOW: isize = 75;
 pub const EOPNOTSUPP: isize = 95;
 pub const EAFNOSUPPORT: isize = 97;

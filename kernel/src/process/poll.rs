@@ -1,12 +1,14 @@
 //! ppoll/pselect6 共享文件就绪状态。阻塞时保存兴趣集合和绝对期限。
 use super::{
     Action, Pending, Task,
+    abi::{EpollEvent, Timespec},
     error::*,
-    fd::{FD_LIMIT, Fds},
+    fd::{Epoll, FD_LIMIT, Fds},
     memory::Memory,
 };
 use crate::hal;
-use alloc::vec::Vec;
+use alloc::{rc::Rc, vec::Vec};
+use core::cell::RefCell;
 
 pub(super) const IN: i16 = 1;
 const PRI: i16 = 2;
@@ -158,8 +160,18 @@ impl WaitSet {
         self.deadline().is_some()
             || self.entries.iter().any(|e| {
                 e.events & (IN | RDNORM) != 0
-                    && fds.get(e.fd as usize).is_ok_and(|f| f.is_console_input())
+                    && fds
+                        .get(e.fd as usize)
+                        .is_ok_and(|f| f.has_external_wakeup())
             })
+    }
+    pub(super) fn deadline_with_fds(&self, fds: &Fds) -> Option<u64> {
+        self.entries
+            .iter()
+            .filter(|e| e.events & (IN | RDNORM) != 0)
+            .filter_map(|e| fds.get(e.fd as usize).ok()?.timer_deadline_ticks())
+            .chain(self.deadline())
+            .min()
     }
     fn write_timeout(&self, mem: &Memory, now: u64, frequency: u64) -> Result<()> {
         if let Some((addr, deadline)) = self.timeout {
@@ -257,5 +269,121 @@ impl WaitSet {
         let count = count?;
         self.copy_result(&mem)?;
         Ok(Some(count))
+    }
+}
+
+pub(super) struct EpollWait {
+    epoll: Rc<RefCell<Epoll>>,
+    events_ptr: usize,
+    maxevents: usize,
+    deadline: Option<u64>,
+    saved_mask: Option<u64>,
+}
+
+pub(super) fn start_epoll(
+    task: &mut Task,
+    is_pwait2: bool,
+    args: [usize; 6],
+    frequency: u64,
+) -> Result<Action> {
+    let [
+        epfd,
+        events_ptr,
+        maxevents_raw,
+        timeout_arg,
+        mask_ptr,
+        mask_len,
+    ] = args;
+    let file = task.fds.get(epfd)?;
+    if file.is_path_only() {
+        return Err(EBADF);
+    }
+    let epoll = file.epoll()?.clone();
+    let max_i32 = maxevents_raw as i32;
+    if max_i32 <= 0 {
+        return Err(EINVAL);
+    }
+    let maxevents = max_i32 as usize;
+    let bytes = maxevents
+        .checked_mul(EpollEvent::SIZE)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(EINVAL)?;
+    let mem = task.memory.borrow();
+    mem.check(events_ptr, bytes, true)?;
+    let deadline = if is_pwait2 {
+        if timeout_arg == 0 {
+            None
+        } else {
+            let mut buf = [0u8; Timespec::SIZE];
+            mem.read(timeout_arg, &mut buf)?;
+            let ts = Timespec::from_bytes(&buf);
+            let _ = ts.checked_nonneg_ns().ok_or(EINVAL)?;
+            let ticks = ts.tv_sec as u128 * u128::from(frequency)
+                + (ts.tv_nsec as u128 * u128::from(frequency)).div_ceil(1_000_000_000);
+            Some(hal::read_time().saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX)))
+        }
+    } else {
+        let ms = timeout_arg as i32;
+        if ms < 0 {
+            None
+        } else if ms == 0 {
+            Some(hal::read_time())
+        } else {
+            let ticks = (ms as u128 * u128::from(frequency)).div_ceil(1000);
+            Some(hal::read_time().saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX)))
+        }
+    };
+    let mut saved_mask = None;
+    if mask_ptr != 0 {
+        if mask_len != 8 {
+            return Err(EINVAL);
+        }
+        let mut buf = [0u8; 8];
+        mem.read(mask_ptr, &mut buf)?;
+        let mask = u64::from_le_bytes(buf) & !super::abi::UNMASKABLE_SIGNALS;
+        saved_mask = Some(core::mem::replace(&mut task.signal_mask, mask));
+    }
+    drop(mem);
+    Pending::Epoll(EpollWait {
+        epoll,
+        events_ptr,
+        maxevents,
+        deadline,
+        saved_mask,
+    })
+    .start(task, frequency)
+}
+
+impl EpollWait {
+    pub(super) fn external_wakeup(&self) -> bool {
+        self.deadline.is_some() || self.epoll.borrow().external_wakeup(0)
+    }
+
+    pub(super) fn deadline(&self) -> Option<u64> {
+        let sub = self.epoll.borrow().next_deadline_ticks(0);
+        match (self.deadline, sub) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub(super) fn interrupt(&mut self, task: &mut Task) {
+        task.restore_mask = self.saved_mask.take();
+    }
+
+    pub(super) fn advance(&mut self, task: &mut Task) -> Result<Option<usize>> {
+        let ready = self.epoll.borrow_mut().collect(self.maxevents, 0);
+        let now = hal::read_time();
+        if ready.is_empty() && self.deadline.is_none_or(|d| now < d) {
+            return Ok(None);
+        }
+        if let Some(mask) = self.saved_mask.take() {
+            task.signal_mask = mask;
+        }
+        let mem = task.memory.borrow();
+        for (i, ev) in ready.iter().enumerate() {
+            mem.write(self.events_ptr + i * EpollEvent::SIZE, &ev.to_bytes())?;
+        }
+        Ok(Some(ready.len()))
     }
 }

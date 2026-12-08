@@ -56,6 +56,38 @@ impl Scheduler {
                 mem.write(a + len - 1, &[0])?;
                 len
             }
+            nr::EVENTFD2 => task.fds.eventfd(a as u32, b)?,
+            nr::EPOLL_CREATE1 => task.fds.epoll_create(a)?,
+            nr::EPOLL_CTL => {
+                const EPOLL_CTL_DEL: usize = 2;
+                let ep_file = task.fds.get(a)?;
+                let target = task.fds.get(c)?;
+                if ep_file.is_path_only() || target.is_path_only() {
+                    return Err(EBADF);
+                }
+                let ep = ep_file.epoll()?;
+                if !matches!(b, 1..=3) {
+                    return Err(EINVAL);
+                }
+                let (events, data) = if b == EPOLL_CTL_DEL {
+                    (0, 0)
+                } else {
+                    let mut raw = [0u8; abi::EpollEvent::SIZE];
+                    task.memory.borrow().read(d, &mut raw)?;
+                    let ev = abi::EpollEvent::from_bytes(&raw);
+                    (ev.events, ev.data)
+                };
+                ep.borrow_mut().ctl(&ep_file, b, c, &target, events, data)?;
+                0
+            }
+            nr::EPOLL_PWAIT | nr::EPOLL_PWAIT2 => {
+                return super::poll::start_epoll(
+                    task,
+                    number == nr::EPOLL_PWAIT2,
+                    args,
+                    self.timer.frequency,
+                );
+            }
             nr::DUP => task.fds.dup(a)?,
             nr::DUP3 => {
                 let replaced = (a != b)
@@ -570,6 +602,47 @@ impl Scheduler {
                 node.sync().map_err(FsError::to_errno)?;
                 0
             }
+            nr::TIMERFD_CREATE => task.fds.timerfd(a, b)?,
+            nr::TIMERFD_SETTIME => {
+                const TFD_TIMER_ABSTIME: usize = 1;
+                const TFD_TIMER_CANCEL_ON_SET: usize = 2;
+                if b & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
+                    return Err(EINVAL);
+                }
+                let file = task.fds.get(a)?;
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let tf = file.timerfd()?;
+                let mem = task.memory.borrow();
+                let mut raw = [0u8; abi::Itimerspec::SIZE];
+                mem.read(c, &mut raw)?;
+                let spec = abi::Itimerspec::from_bytes(&raw);
+                let iv_total = spec.it_interval.checked_nonneg_ns().ok_or(EINVAL)?;
+                let val_total = spec.it_value.checked_nonneg_ns().ok_or(EINVAL)?;
+                if d != 0 {
+                    mem.check(d, abi::Itimerspec::SIZE, true)?;
+                }
+                let (old_rem, old_iv) =
+                    tf.borrow_mut()
+                        .settime(b & TFD_TIMER_ABSTIME != 0, val_total, iv_total);
+                if d != 0 {
+                    let out = abi::Itimerspec::from_ns(old_iv, old_rem).to_bytes();
+                    mem.write(d, &out)?;
+                }
+                0
+            }
+            nr::TIMERFD_GETTIME => {
+                let file = task.fds.get(a)?;
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let tf = file.timerfd()?;
+                let (rem, iv) = tf.borrow_mut().gettime();
+                let out = abi::Itimerspec::from_ns(iv, rem).to_bytes();
+                task.memory.borrow().write(b, &out)?;
+                0
+            }
             nr::UMASK => core::mem::replace(&mut task.fs_context.borrow_mut().umask, a & 0o777),
             nr::PRCTL => match a {
                 1 => {
@@ -1051,6 +1124,11 @@ impl Scheduler {
             nr::GETITIMER | nr::SETITIMER => {
                 return task.itimer(number, a, b, c, self.timer.frequency);
             }
+            nr::TIMER_CREATE => self.timer_create(task, a as i32, b, c)?,
+            nr::TIMER_GETTIME => self.timer_gettime(task, a as i32, b)?,
+            nr::TIMER_GETOVERRUN => self.timer_getoverrun(task, a as i32)?,
+            nr::TIMER_SETTIME => self.timer_settime(task, a as i32, b, c, d)?,
+            nr::TIMER_DELETE => self.timer_delete(task, a as i32)?,
             nr::KILL | nr::TKILL | nr::TGKILL => return self.send_signal(task, number, a, b, c),
             nr::RT_SIGQUEUEINFO => {
                 let pid = a as i32;
@@ -1586,6 +1664,7 @@ impl Scheduler {
                 self.release_thread_words(task);
                 task.pid = task.tgid;
                 task.dead_threads.borrow_mut().leader_status = None;
+                task.group_signals.borrow_mut().clear_posix_timers();
                 task.robust_list = 0;
                 if Rc::strong_count(&task.memory) == 1 {
                     task.files.shm.detach_all(&mut task.memory.borrow_mut());
@@ -2254,6 +2333,10 @@ fn io(
             break;
         }
     }
+    let min_size = file.min_io_size();
+    if min_size > 0 && len < min_size {
+        return Err(EINVAL);
+    }
     if !write && len != 0 && !file.read_ready() {
         return if file.flags() & NONBLOCK != 0 {
             Err(EAGAIN)
@@ -2262,7 +2345,14 @@ fn io(
         };
     }
     let n = if write {
-        file.write(&buf[..filled])?
+        match file.write(&buf[..filled]) {
+            Ok(n) => n,
+            Err(EAGAIN) if file.is_eventfd() && file.flags() & NONBLOCK == 0 && filled >= 8 => {
+                let val = u64::from_le_bytes(buf[..8].try_into().unwrap());
+                return Ok(Action::Block(Wait::EventFdWrite(fd, val)));
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         let n = file.read(&mut buf[..filled])?;
         let mut copied = 0;

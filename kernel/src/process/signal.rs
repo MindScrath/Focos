@@ -1,7 +1,7 @@
 //! 单核进程信号、实时定时器和可中断等待。用户信号帧布局由 HAL 提供。
 use super::{
     Action, Pending, Scheduler, Task, Wait,
-    abi::{self, nr},
+    abi::{self, Itimerspec, Sigevent, nr},
     error::*,
 };
 use crate::{hal, mm::address::USER_END};
@@ -16,6 +16,7 @@ pub(super) struct Info {
     pub sig: usize,
     code: i32,
     sender: usize,
+    overrun: i32,
     value: usize,
 }
 
@@ -25,7 +26,17 @@ impl Info {
             sig,
             code: 128,
             sender: 0,
+            overrun: 0,
             value: 0,
+        }
+    }
+    pub fn timer(sig: usize, timer_id: i32, overrun: i32, value: usize) -> Self {
+        Self {
+            sig,
+            code: -2, // SI_TIMER
+            sender: timer_id as usize,
+            overrun,
+            value,
         }
     }
     pub fn child(pid: usize, status: i32) -> Self {
@@ -42,6 +53,7 @@ impl Info {
             sig: super::SIGCHLD,
             code,
             sender: pid,
+            overrun: 0,
             value: value as usize,
         }
     }
@@ -50,6 +62,7 @@ impl Info {
             sig,
             code: 1,
             sender: 0,
+            overrun: 0,
             value: address,
         }
     }
@@ -57,7 +70,12 @@ impl Info {
         let mut buf = [0; 128];
         buf[..4].copy_from_slice(&(self.sig as i32).to_le_bytes());
         buf[8..12].copy_from_slice(&self.code.to_le_bytes());
-        if matches!(self.sig, 4 | 5 | 7 | 8 | 11) && self.code > 0 {
+        if self.code == -2 {
+            // SI_TIMER: si_timerid (16..20), si_overrun (20..24), si_value (24..32)
+            buf[16..20].copy_from_slice(&(self.sender as i32).to_le_bytes());
+            buf[20..24].copy_from_slice(&self.overrun.to_le_bytes());
+            buf[24..32].copy_from_slice(&self.value.to_le_bytes());
+        } else if matches!(self.sig, 4 | 5 | 7 | 8 | 11) && self.code > 0 {
             buf[16..24].copy_from_slice(&self.value.to_le_bytes());
         } else {
             buf[16..20].copy_from_slice(&(self.sender as i32).to_le_bytes());
@@ -117,16 +135,117 @@ struct IntervalTimer {
     interval: u64,
 }
 
+#[derive(Clone, Copy)]
+struct PosixTimer {
+    clockid: i32,
+    owner_tid: usize,
+    notify: i32,
+    signo: usize,
+    value: usize,
+    target_tid: Option<usize>,
+    deadline_ns: Option<u64>,
+    interval_ns: u64,
+    overrun: i32,
+    last_overrun: i32,
+    pending_signal: bool,
+}
+
+pub(super) fn cpu_ticks_to_ns(ticks: u64) -> u64 {
+    let freq = super::runtime::timer_freq().max(1);
+    u64::try_from((u128::from(ticks) * 1_000_000_000) / u128::from(freq)).unwrap_or(u64::MAX)
+}
+
+impl PosixTimer {
+    fn now_ns(clockid: i32, proc_cpu_ns: u64, thread_cpu_ns: u64) -> u64 {
+        match clockid {
+            0 => super::runtime::realtime_ns().unwrap_or_else(super::runtime::monotonic_ns),
+            2 => proc_cpu_ns,
+            3 => thread_cpu_ns,
+            _ => super::runtime::monotonic_ns(),
+        }
+    }
+
+    fn deadline_ticks(&self) -> Option<u64> {
+        // CPU 时钟在任务阻塞休眠期间不推进，不注册墙钟硬件唤醒期限。
+        if matches!(self.clockid, 2 | 3) {
+            return None;
+        }
+        let dl = self.deadline_ns?;
+        let now_ticks = hal::read_time();
+        let now_ns = Self::now_ns(self.clockid, 0, 0);
+        if dl <= now_ns {
+            return Some(now_ticks);
+        }
+        let rem_ns = dl - now_ns;
+        let freq = super::runtime::timer_freq();
+        let rem_ticks = (u128::from(rem_ns) * u128::from(freq)).div_ceil(1_000_000_000);
+        Some(now_ticks.saturating_add(u64::try_from(rem_ticks).unwrap_or(u64::MAX)))
+    }
+
+    fn poll_fire(
+        &mut self,
+        current_tid: usize,
+        proc_cpu_ns: u64,
+        thread_cpu_ns: u64,
+    ) -> Option<(Option<usize>, Info)> {
+        if self.clockid == 3 && self.owner_tid != current_tid {
+            return None;
+        }
+        let dl = self.deadline_ns?;
+        let now = Self::now_ns(self.clockid, proc_cpu_ns, thread_cpu_ns);
+        if now < dl {
+            return None;
+        }
+        let extra = if let Some(q) = (now - dl).checked_div(self.interval_ns) {
+            let ticks = q + 1;
+            self.deadline_ns = Some(dl.saturating_add(ticks.saturating_mul(self.interval_ns)));
+            i32::try_from(q).unwrap_or(i32::MAX)
+        } else {
+            self.deadline_ns = None;
+            0
+        };
+        if self.notify == 1 {
+            // SIGEV_NONE：仅更新到期与 overrun，不投递信号。
+            self.overrun = self.overrun.saturating_add(extra);
+            self.last_overrun = self.overrun;
+            return None;
+        }
+        if self.pending_signal {
+            self.overrun = self.overrun.saturating_add(1).saturating_add(extra);
+            return None;
+        }
+        self.overrun = extra;
+        self.pending_signal = true;
+        Some((
+            self.target_tid,
+            Info::timer(self.signo, 0, self.overrun, self.value),
+        ))
+    }
+
+    fn remaining_and_interval(&self, proc_cpu_ns: u64, thread_cpu_ns: u64) -> (u64, u64) {
+        let Some(dl) = self.deadline_ns else {
+            return (0, 0);
+        };
+        let rem = dl.saturating_sub(Self::now_ns(self.clockid, proc_cpu_ns, thread_cpu_ns));
+        (rem, self.interval_ns)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct GroupSignals {
     pending: Signals,
     timers: [IntervalTimer; 3],
+    posix_timers: BTreeMap<i32, PosixTimer>,
+    next_timer_id: i32,
     pub stopped: bool,
     pub wait_status: Option<i32>,
     pub parent_notice: Option<i32>,
 }
 
 impl GroupSignals {
+    pub(super) fn clear_posix_timers(&mut self) {
+        self.posix_timers.clear();
+    }
     fn set_stopped(&mut self, stopped: bool, status: i32) {
         if self.stopped != stopped {
             self.stopped = stopped;
@@ -260,25 +379,48 @@ impl Task {
         self.take_signal(found.trailing_zeros() as usize + 1)
     }
     fn take_signal(&mut self, sig: usize) -> Option<Info> {
-        if self.claimed.is_some_and(|info| info.sig == sig) {
-            return self.claimed.take();
+        let mut info = if self.claimed.is_some_and(|info| info.sig == sig) {
+            self.claimed.take()
+        } else {
+            self.pending
+                .pop(sig)
+                .or_else(|| self.group_signals.borrow_mut().pending.pop(sig))
+        }?;
+        if info.code == -2 {
+            // SI_TIMER：消费信号时把最新累计的 overrun 写入 siginfo 并结算到 last_overrun。
+            let mut g = self.group_signals.borrow_mut();
+            if let Some(pt) = g.posix_timers.get_mut(&(info.sender as i32)) {
+                info.overrun = pt.overrun;
+                pt.last_overrun = pt.overrun;
+                pt.overrun = 0;
+                pt.pending_signal = false;
+            }
         }
-        self.pending
-            .pop(sig)
-            .or_else(|| self.group_signals.borrow_mut().pending.pop(sig))
+        Some(info)
     }
     pub(super) fn timer_deadline(&self) -> Option<u64> {
-        self.group_signals
-            .borrow()
-            .timers
-            .iter()
-            .filter_map(|t| t.deadline)
-            .min()
+        let g = self.group_signals.borrow();
+        let itimer_min = g.timers.iter().filter_map(|t| t.deadline).min();
+        let posix_min = g
+            .posix_timers
+            .values()
+            .filter_map(PosixTimer::deadline_ticks)
+            .min();
+        match (itimer_min, posix_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
-    pub(super) fn update_timer(&mut self) {
+    pub(super) fn update_timer(
+        &mut self,
+        proc_cpu_ns: u64,
+        thread_cpu_ns: u64,
+    ) -> alloc::vec::Vec<(usize, Info)> {
         const TIMER_SIGS: [usize; 3] = [14, 26, 27]; // SIGALRM, SIGVTALRM, SIGPROF
         let now = hal::read_time();
         let mut fired = [false; 3];
+        let mut posix_group = alloc::vec::Vec::new();
+        let mut posix_directed = alloc::vec::Vec::new();
         {
             let mut g = self.group_signals.borrow_mut();
             for (slot, hit) in g.timers.iter_mut().zip(fired.iter_mut()) {
@@ -293,12 +435,36 @@ impl Task {
                 };
                 *hit = true;
             }
+            for (&id, pt) in g.posix_timers.iter_mut() {
+                if let Some((target_tid, mut info)) =
+                    pt.poll_fire(self.pid, proc_cpu_ns, thread_cpu_ns)
+                {
+                    info.sender = id as usize;
+                    if let Some(tid) = target_tid {
+                        posix_directed.push((tid, info));
+                    } else {
+                        posix_group.push(info);
+                    }
+                }
+            }
         }
         for (hit, sig) in fired.into_iter().zip(TIMER_SIGS) {
             if hit {
                 let _ = self.queue_group_signal(Info::kernel(sig));
             }
         }
+        for info in posix_group {
+            let _ = self.queue_group_signal(info);
+        }
+        let mut remote = alloc::vec::Vec::new();
+        for (tid, info) in posix_directed {
+            if tid == self.pid {
+                let _ = self.queue_thread_signal(info);
+            } else {
+                remote.push((tid, info));
+            }
+        }
+        remote
     }
     pub(super) fn itimer(
         &mut self,
@@ -358,7 +524,11 @@ impl Task {
             .next_signal()
             .is_some_and(|s| self.signal_action(s).flags & abi::SA_RESTART != 0);
         match wait {
-            Wait::Child(_) | Wait::Read(_) | Wait::PipeWrite(_) | Wait::FileLock { .. }
+            Wait::Child(_)
+            | Wait::Read(_)
+            | Wait::PipeWrite(_)
+            | Wait::EventFdWrite(..)
+            | Wait::FileLock { .. }
                 if restart =>
             {
                 return;
@@ -374,6 +544,9 @@ impl Task {
                     self.finish(-error);
                     return;
                 }
+            }
+            Wait::Pending(Pending::Epoll(e)) => {
+                e.interrupt(self);
             }
             Wait::Until(end, rem) if *rem != 0 => {
                 let b = pair(end.saturating_sub(hal::read_time()), 1_000_000_000, hz);
@@ -605,6 +778,7 @@ impl Scheduler {
             sig: sig as usize,
             code,
             sender,
+            overrun: 0,
             value,
         };
         let mut found = false;
@@ -654,5 +828,206 @@ impl Scheduler {
             return Err(ESRCH);
         }
         Ok(Action::Return(0))
+    }
+
+    pub(super) fn dispatch_directed_timer_signals(
+        &mut self,
+        pending: alloc::vec::Vec<(usize, Info)>,
+    ) {
+        for (tid, info) in pending {
+            if let Some(target) = self
+                .ready
+                .iter_mut()
+                .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                .find(|t| t.pid == tid)
+            {
+                let _ = target.queue_thread_signal(info);
+            }
+        }
+    }
+
+    pub(super) fn timer_create(
+        &self,
+        task: &Task,
+        clockid: i32,
+        sevp: usize,
+        timerid_ptr: usize,
+    ) -> Result<usize> {
+        match clockid {
+            0 | 1 | 2 | 3 | 7 => {}
+            4..=6 => return Err(EOPNOTSUPP),
+            _ => return Err(EINVAL),
+        }
+        let mem = task.memory.borrow();
+        mem.check(timerid_ptr, 4, true)?;
+        let (notify, signo, value, target_tid, use_id_as_value) = if sevp == 0 {
+            (0i32, 14usize, 0usize, None, true)
+        } else {
+            let mut raw = [0u8; Sigevent::SIZE];
+            mem.read(sevp, &mut raw)?;
+            let ev = Sigevent::from_bytes(&raw);
+            let val = ev.sigev_value as usize;
+            let sig = ev.sigev_signo;
+            let notify = ev.sigev_notify;
+            let tid = ev.sigev_notify_tid;
+            match notify {
+                0 => {
+                    // SIGEV_SIGNAL
+                    if !(1..=64).contains(&sig) {
+                        return Err(EINVAL);
+                    }
+                    (notify, sig as usize, val, None, false)
+                }
+                1 => (notify, 0usize, val, None, false), // SIGEV_NONE
+                4 => {
+                    // SIGEV_THREAD_ID
+                    if !(1..=64).contains(&sig) || tid <= 0 {
+                        return Err(EINVAL);
+                    }
+                    let tid = tid as usize;
+                    let valid =
+                        tid == task.pid || self.live().any(|t| t.pid == tid && t.tgid == task.tgid);
+                    if !valid {
+                        return Err(EINVAL);
+                    }
+                    (notify, sig as usize, val, Some(tid), false)
+                }
+                _ => return Err(EINVAL),
+            }
+        };
+        let mut g = task.group_signals.borrow_mut();
+        if g.posix_timers.len() >= 1024 {
+            return Err(EAGAIN);
+        }
+        let mut id = g.next_timer_id;
+        while g.posix_timers.contains_key(&id) {
+            id = id.wrapping_add(1);
+            if id < 0 {
+                id = 0;
+            }
+        }
+        g.next_timer_id = if id == i32::MAX { 0 } else { id + 1 };
+        let final_val = if use_id_as_value { id as usize } else { value };
+        g.posix_timers.insert(
+            id,
+            PosixTimer {
+                clockid,
+                owner_tid: task.pid,
+                notify,
+                signo,
+                value: final_val,
+                target_tid,
+                deadline_ns: None,
+                interval_ns: 0,
+                overrun: 0,
+                last_overrun: 0,
+                pending_signal: false,
+            },
+        );
+        drop(g);
+        mem.write(timerid_ptr, &id.to_le_bytes())?;
+        Ok(0)
+    }
+
+    pub(super) fn timer_settime(
+        &mut self,
+        task: &mut Task,
+        timerid: i32,
+        flags: usize,
+        new_ptr: usize,
+        old_ptr: usize,
+    ) -> Result<usize> {
+        const TIMER_ABSTIME: usize = 1;
+        if flags & !TIMER_ABSTIME != 0 || new_ptr == 0 {
+            return Err(EINVAL);
+        }
+        let mem = task.memory.borrow();
+        let mut raw = [0u8; Itimerspec::SIZE];
+        mem.read(new_ptr, &mut raw)?;
+        let spec = Itimerspec::from_bytes(&raw);
+        let iv_total = spec.it_interval.checked_nonneg_ns().ok_or(EINVAL)?;
+        let val_total = spec.it_value.checked_nonneg_ns().ok_or(EINVAL)?;
+        if old_ptr != 0 {
+            mem.check(old_ptr, Itimerspec::SIZE, true)?;
+        }
+        let owner_tid = task
+            .group_signals
+            .borrow()
+            .posix_timers
+            .get(&timerid)
+            .ok_or(EINVAL)?
+            .owner_tid;
+        let (proc_cpu_ns, thread_cpu_ns) = self.task_cpu_clocks_ns_for_tid(task, owner_tid);
+        let (old_rem, old_iv) = {
+            let mut g = task.group_signals.borrow_mut();
+            let pt = g.posix_timers.get_mut(&timerid).ok_or(EINVAL)?;
+            let old = pt.remaining_and_interval(proc_cpu_ns, thread_cpu_ns);
+            pt.overrun = 0;
+            pt.last_overrun = 0;
+            pt.pending_signal = false;
+            if val_total == 0 {
+                pt.deadline_ns = None;
+                pt.interval_ns = 0;
+            } else {
+                let dl = if flags & TIMER_ABSTIME != 0 {
+                    val_total
+                } else {
+                    PosixTimer::now_ns(pt.clockid, proc_cpu_ns, thread_cpu_ns)
+                        .saturating_add(val_total)
+                };
+                pt.deadline_ns = Some(dl);
+                pt.interval_ns = iv_total;
+            }
+            old
+        };
+        if old_ptr != 0 {
+            let out = Itimerspec::from_ns(old_iv, old_rem).to_bytes();
+            mem.write(old_ptr, &out)?;
+        }
+        drop(mem);
+        // 若设置的绝对时间已到期，立即刷新投递。
+        let (cur_proc_ns, cur_thread_ns) = self.task_cpu_clocks_ns(task);
+        let directed = task.update_timer(cur_proc_ns, cur_thread_ns);
+        self.dispatch_directed_timer_signals(directed);
+        Ok(0)
+    }
+
+    pub(super) fn timer_gettime(
+        &mut self,
+        task: &mut Task,
+        timerid: i32,
+        curr_ptr: usize,
+    ) -> Result<usize> {
+        let (cur_proc_ns, cur_thread_ns) = self.task_cpu_clocks_ns(task);
+        let directed = task.update_timer(cur_proc_ns, cur_thread_ns);
+        self.dispatch_directed_timer_signals(directed);
+        let owner_tid = task
+            .group_signals
+            .borrow()
+            .posix_timers
+            .get(&timerid)
+            .ok_or(EINVAL)?
+            .owner_tid;
+        let (proc_cpu_ns, thread_cpu_ns) = self.task_cpu_clocks_ns_for_tid(task, owner_tid);
+        let (rem, iv) = {
+            let g = task.group_signals.borrow();
+            let pt = g.posix_timers.get(&timerid).ok_or(EINVAL)?;
+            pt.remaining_and_interval(proc_cpu_ns, thread_cpu_ns)
+        };
+        let out = Itimerspec::from_ns(iv, rem).to_bytes();
+        task.memory.borrow().write(curr_ptr, &out)?;
+        Ok(0)
+    }
+
+    pub(super) fn timer_getoverrun(&self, task: &Task, timerid: i32) -> Result<usize> {
+        let g = task.group_signals.borrow();
+        let pt = g.posix_timers.get(&timerid).ok_or(EINVAL)?;
+        Ok(pt.last_overrun as usize)
+    }
+
+    pub(super) fn timer_delete(&self, task: &Task, timerid: i32) -> Result<usize> {
+        let mut g = task.group_signals.borrow_mut();
+        g.posix_timers.remove(&timerid).ok_or(EINVAL)?;
+        Ok(0)
     }
 }
