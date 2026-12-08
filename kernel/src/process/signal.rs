@@ -138,6 +138,7 @@ struct IntervalTimer {
 #[derive(Clone, Copy)]
 struct PosixTimer {
     clockid: i32,
+    owner_tid: usize,
     notify: i32,
     signo: usize,
     value: usize,
@@ -149,19 +150,29 @@ struct PosixTimer {
     pending_signal: bool,
 }
 
+pub(super) fn cpu_ticks_to_ns(ticks: u64) -> u64 {
+    let freq = super::runtime::timer_freq().max(1);
+    u64::try_from((u128::from(ticks) * 1_000_000_000) / u128::from(freq)).unwrap_or(u64::MAX)
+}
+
 impl PosixTimer {
-    fn now_ns(clockid: i32) -> u64 {
-        if clockid == 0 {
-            super::runtime::realtime_ns().unwrap_or_else(super::runtime::monotonic_ns)
-        } else {
-            super::runtime::monotonic_ns()
+    fn now_ns(clockid: i32, proc_cpu_ns: u64, thread_cpu_ns: u64) -> u64 {
+        match clockid {
+            0 => super::runtime::realtime_ns().unwrap_or_else(super::runtime::monotonic_ns),
+            2 => proc_cpu_ns,
+            3 => thread_cpu_ns,
+            _ => super::runtime::monotonic_ns(),
         }
     }
 
     fn deadline_ticks(&self) -> Option<u64> {
+        // CPU 时钟在任务阻塞休眠期间不推进，不注册墙钟硬件唤醒期限。
+        if matches!(self.clockid, 2 | 3) {
+            return None;
+        }
         let dl = self.deadline_ns?;
         let now_ticks = hal::read_time();
-        let now_ns = Self::now_ns(self.clockid);
+        let now_ns = Self::now_ns(self.clockid, 0, 0);
         if dl <= now_ns {
             return Some(now_ticks);
         }
@@ -171,9 +182,17 @@ impl PosixTimer {
         Some(now_ticks.saturating_add(u64::try_from(rem_ticks).unwrap_or(u64::MAX)))
     }
 
-    fn poll_fire(&mut self) -> Option<(Option<usize>, Info)> {
+    fn poll_fire(
+        &mut self,
+        current_tid: usize,
+        proc_cpu_ns: u64,
+        thread_cpu_ns: u64,
+    ) -> Option<(Option<usize>, Info)> {
+        if self.clockid == 3 && self.owner_tid != current_tid {
+            return None;
+        }
         let dl = self.deadline_ns?;
-        let now = Self::now_ns(self.clockid);
+        let now = Self::now_ns(self.clockid, proc_cpu_ns, thread_cpu_ns);
         if now < dl {
             return None;
         }
@@ -204,11 +223,11 @@ impl PosixTimer {
         ))
     }
 
-    fn remaining_and_interval(&self) -> (u64, u64) {
+    fn remaining_and_interval(&self, proc_cpu_ns: u64, thread_cpu_ns: u64) -> (u64, u64) {
         let Some(dl) = self.deadline_ns else {
             return (0, 0);
         };
-        let rem = dl.saturating_sub(Self::now_ns(self.clockid));
+        let rem = dl.saturating_sub(Self::now_ns(self.clockid, proc_cpu_ns, thread_cpu_ns));
         (rem, self.interval_ns)
     }
 }
@@ -393,7 +412,11 @@ impl Task {
             (a, b) => a.or(b),
         }
     }
-    pub(super) fn update_timer(&mut self) -> alloc::vec::Vec<(usize, Info)> {
+    pub(super) fn update_timer(
+        &mut self,
+        proc_cpu_ns: u64,
+        thread_cpu_ns: u64,
+    ) -> alloc::vec::Vec<(usize, Info)> {
         const TIMER_SIGS: [usize; 3] = [14, 26, 27]; // SIGALRM, SIGVTALRM, SIGPROF
         let now = hal::read_time();
         let mut fired = [false; 3];
@@ -414,7 +437,9 @@ impl Task {
                 *hit = true;
             }
             for (&id, pt) in g.posix_timers.iter_mut() {
-                if let Some((target_tid, mut info)) = pt.poll_fire() {
+                if let Some((target_tid, mut info)) =
+                    pt.poll_fire(self.pid, proc_cpu_ns, thread_cpu_ns)
+                {
                     info.sender = id as usize;
                     if let Some(tid) = target_tid {
                         posix_directed.push((tid, info));
@@ -887,6 +912,7 @@ impl Scheduler {
             id,
             PosixTimer {
                 clockid,
+                owner_tid: task.pid,
                 notify,
                 signo,
                 value: final_val,
@@ -938,10 +964,11 @@ impl Scheduler {
         let val_total = (val_sec as u64)
             .saturating_mul(1_000_000_000)
             .saturating_add(val_ns as u64);
+        let (proc_cpu_ns, thread_cpu_ns) = self.task_cpu_clocks_ns(task);
         let (old_rem, old_iv) = {
             let mut g = task.group_signals.borrow_mut();
             let pt = g.posix_timers.get_mut(&timerid).ok_or(EINVAL)?;
-            let old = pt.remaining_and_interval();
+            let old = pt.remaining_and_interval(proc_cpu_ns, thread_cpu_ns);
             pt.overrun = 0;
             pt.last_overrun = 0;
             pt.pending_signal = false;
@@ -952,7 +979,8 @@ impl Scheduler {
                 let dl = if flags & TIMER_ABSTIME != 0 {
                     val_total
                 } else {
-                    PosixTimer::now_ns(pt.clockid).saturating_add(val_total)
+                    PosixTimer::now_ns(pt.clockid, proc_cpu_ns, thread_cpu_ns)
+                        .saturating_add(val_total)
                 };
                 pt.deadline_ns = Some(dl);
                 pt.interval_ns = iv_total;
@@ -969,7 +997,7 @@ impl Scheduler {
         }
         drop(mem);
         // 若设置的绝对时间已到期，立即刷新投递。
-        let directed = task.update_timer();
+        let directed = task.update_timer(proc_cpu_ns, thread_cpu_ns);
         self.dispatch_directed_timer_signals(directed);
         Ok(0)
     }
@@ -980,12 +1008,13 @@ impl Scheduler {
         timerid: i32,
         curr_ptr: usize,
     ) -> Result<usize> {
-        let directed = task.update_timer();
+        let (proc_cpu_ns, thread_cpu_ns) = self.task_cpu_clocks_ns(task);
+        let directed = task.update_timer(proc_cpu_ns, thread_cpu_ns);
         self.dispatch_directed_timer_signals(directed);
         let (rem, iv) = {
             let g = task.group_signals.borrow();
             let pt = g.posix_timers.get(&timerid).ok_or(EINVAL)?;
-            pt.remaining_and_interval()
+            pt.remaining_and_interval(proc_cpu_ns, thread_cpu_ns)
         };
         let mut out = [0u8; 32];
         out[0..8].copy_from_slice(&(iv / 1_000_000_000).to_le_bytes());

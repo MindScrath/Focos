@@ -3981,6 +3981,112 @@ fn check_pid1_proc_sysv_mknod_splice() {
         0
     );
 
+    // (e) EPOLLET 读空后再写不丢边沿；
+    let ep = call(20, 0, 0, 0); // epoll_create1
+    assert!(ep >= 0);
+    let mut ep_p = [0i32; 2];
+    assert_eq!(call(59, ep_p.as_mut_ptr() as usize, 0, 0), 0);
+    let mut ev_in = [0u8; 12];
+    ev_in[0..4].copy_from_slice(&(1u32 | (1u32 << 31)).to_le_bytes()); // EPOLLIN | EPOLLET
+    ev_in[4..12].copy_from_slice(&0x1234u64.to_le_bytes());
+    assert_eq!(
+        call6(
+            21,
+            [
+                ep as usize,
+                1,
+                ep_p[0] as usize,
+                ev_in.as_ptr() as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(write(ep_p[1] as usize, b"a"), 1);
+    let mut ev_out = [0u8; 12];
+    assert_eq!(
+        call6(22, [ep as usize, ev_out.as_mut_ptr() as usize, 1, 0, 0, 0]),
+        1
+    );
+    let mut one = [0u8; 1];
+    assert_eq!(read(ep_p[0] as usize, &mut one), 1);
+    assert_eq!(write(ep_p[1] as usize, b"b"), 1);
+    assert_eq!(
+        call6(22, [ep as usize, ev_out.as_mut_ptr() as usize, 1, 0, 0, 0]),
+        1
+    );
+    assert_eq!(read(ep_p[0] as usize, &mut one), 1);
+    assert_eq!(one[0], b'b');
+    assert_eq!(
+        call6(22, [ep as usize, ev_out.as_mut_ptr() as usize, 1, 0, 0, 0]),
+        0
+    );
+    assert_eq!(call(57, ep as usize, 0, 0), 0);
+    assert_eq!(call(57, ep_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, ep_p[1] as usize, 0, 0), 0);
+
+    // (f) F_SETPIPE_SZ 负数 EINVAL、0 夹到单页、root 可超 pipe-max-size；
+    let mut sz_p = [0i32; 2];
+    assert_eq!(call(59, sz_p.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(25, sz_p[1] as usize, 1031, 0xffff_ffff), -22);
+    assert_eq!(call(25, sz_p[1] as usize, 1031, 0), 4096);
+    assert_eq!(
+        call(25, sz_p[1] as usize, 1031, 2 * 1024 * 1024),
+        2 * 1024 * 1024
+    );
+    assert_eq!(call(57, sz_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, sz_p[1] as usize, 0, 0), 0);
+
+    // (g) splice/tee/vmsplice 未知 flags 返回 EINVAL，vmsplice EFAULT 不丢管道字节；
+    let mut vm_p = [0i32; 2];
+    assert_eq!(call(59, vm_p.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(write(vm_p[1] as usize, b"safe"), 4);
+    assert_eq!(
+        call6(76, [vm_p[0] as usize, 0, vm_p[1] as usize, 0, 4, 0x100]),
+        -22
+    );
+    assert_eq!(
+        call6(77, [vm_p[0] as usize, vm_p[1] as usize, 4, 0x100, 0, 0]),
+        -22
+    );
+    let bad_iov = [0usize, 4usize];
+    assert_eq!(
+        call6(
+            75,
+            [vm_p[0] as usize, bad_iov.as_ptr() as usize, 1, 0x100, 0, 0]
+        ),
+        -22
+    );
+    assert_eq!(
+        call6(
+            75,
+            [vm_p[0] as usize, bad_iov.as_ptr() as usize, 1, 0, 0, 0]
+        ),
+        -14
+    );
+    let mut safe_buf = [0u8; 4];
+    assert_eq!(read(vm_p[0] as usize, &mut safe_buf), 4);
+    assert_eq!(&safe_buf, b"safe");
+    assert_eq!(call(57, vm_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, vm_p[1] as usize, 0, 0), 0);
+
+    // (h) SysV shm 属主与权限校验（SHM_STAT 拒非授权，SHM_STAT_ANY 放行，IPC_RMID 拒非属主）；
+    let shmid = call(194, 0, 4096, 0o1600); // IPC_PRIVATE | IPC_CREAT | 0600
+    assert!(shmid > 0);
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(147, 1000, 1000, 1000), 0);
+        let mut ds = [0u8; 112];
+        assert_eq!(call(195, shmid as usize, 2, ds.as_mut_ptr() as usize), -13);
+        assert_eq!(call(195, 0, 13, ds.as_mut_ptr() as usize), -13);
+        assert!(call(195, 0, 15, ds.as_mut_ptr() as usize) >= 0);
+        assert_eq!(call(195, shmid as usize, 0, 0), -1);
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(call(195, shmid as usize, 0, 0), 0);
+
     write(1, b"user: pid1/proc/sysv/mknod/splice ok\n");
 }
 

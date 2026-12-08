@@ -1,6 +1,8 @@
 //! 单 hart System V 共享内存（shmget/shmat/shmdt/shmctl），复用共享匿名物理帧。
+use super::Creds;
 use super::error::*;
 use super::memory::Memory;
+use super::sysv_ipc::IpcPerm;
 use crate::mm::{self, FrameTracker, PAGE_SIZE};
 use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
 use core::cell::RefCell;
@@ -25,9 +27,8 @@ const SHMMNI: u64 = 4096;
 
 struct ShmSegment {
     id: i32,
-    key: i32,
+    perm: IpcPerm,
     size: usize,
-    mode: u16,
     frames: Vec<Rc<FrameTracker>>,
     nattach: usize,
     marked_remove: bool,
@@ -56,19 +57,30 @@ pub(super) struct ShmTable {
 }
 
 impl ShmTable {
-    pub fn shmget(&self, key: i32, size: usize, shmflg: usize, pid: usize) -> Result<usize> {
+    pub fn shmget(
+        &self,
+        key: i32,
+        size: usize,
+        shmflg: usize,
+        creds: &Creds,
+        pid: usize,
+    ) -> Result<usize> {
         let mut inner = self.inner.borrow_mut();
         if key != IPC_PRIVATE
             && let Some(seg) = inner
                 .segments
                 .values()
-                .find(|s| !s.marked_remove && s.key == key)
+                .find(|s| !s.marked_remove && s.perm.key == key)
         {
             if shmflg & (IPC_CREAT | IPC_EXCL) == (IPC_CREAT | IPC_EXCL) {
                 return Err(EEXIST);
             }
             if size > seg.size {
                 return Err(EINVAL);
+            }
+            let req = (((shmflg & 0o600) >> 6) | ((shmflg & 0o060) >> 3) | (shmflg & 0o006)) as u16;
+            if req != 0 {
+                seg.perm.check_perm(creds, req)?;
             }
             return Ok(seg.id as usize);
         }
@@ -93,9 +105,16 @@ impl ShmTable {
             id,
             ShmSegment {
                 id,
-                key,
+                perm: IpcPerm {
+                    key,
+                    uid: creds.euid,
+                    gid: creds.egid,
+                    cuid: creds.euid,
+                    cgid: creds.egid,
+                    mode: (shmflg & 0o777) as u16,
+                    seq: (id as u16) & 0x7fff,
+                },
                 size,
-                mode: (shmflg & 0o777) as u16,
                 frames,
                 nattach: 0,
                 marked_remove: false,
@@ -115,10 +134,14 @@ impl ShmTable {
         shmid: i32,
         shmaddr: usize,
         shmflg: usize,
+        creds: &Creds,
         pid: usize,
     ) -> Result<usize> {
         let mut inner = self.inner.borrow_mut();
         let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
+        let writable = shmflg & SHM_RDONLY == 0;
+        seg.perm
+            .check_perm(creds, if writable { 0o6 } else { 0o4 })?;
         let addr_hint = if shmaddr != 0 {
             if shmflg & SHM_RND != 0 {
                 shmaddr & !(PAGE_SIZE - 1)
@@ -130,7 +153,6 @@ impl ShmTable {
         } else {
             0
         };
-        let writable = shmflg & SHM_RDONLY == 0;
         let start = memory
             .map_shared_frames(addr_hint, shmaddr != 0, writable, &seg.frames)
             .map_err(|e| if e == EEXIST { EINVAL } else { e })?;
@@ -163,12 +185,22 @@ impl ShmTable {
         Ok(())
     }
 
-    pub fn shmctl(&self, memory: &Memory, shmid: i32, cmd: usize, buf: usize) -> Result<usize> {
+    pub fn shmctl(
+        &self,
+        memory: &Memory,
+        shmid: i32,
+        cmd: usize,
+        buf: usize,
+        creds: &Creds,
+    ) -> Result<usize> {
         let mut inner = self.inner.borrow_mut();
         let cmd = cmd & !0x100; // 忽略 IPC_64 兼容标志
         match cmd {
             IPC_RMID => {
                 let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
+                if !seg.perm.is_owner(creds.euid) {
+                    return Err(EPERM);
+                }
                 seg.marked_remove = true;
                 if seg.nattach == 0 {
                     inner.segments.remove(&shmid);
@@ -177,12 +209,16 @@ impl ShmTable {
             }
             IPC_STAT => {
                 let seg = inner.segments.get(&shmid).ok_or(EINVAL)?;
+                seg.perm.check_perm(creds, 0o4)?;
                 Self::write_shmid_ds(memory, buf, seg)?;
                 Ok(0)
             }
             SHM_STAT | SHM_STAT_ANY => {
                 let idx = usize::try_from(shmid).map_err(|_| EINVAL)?;
                 let seg = inner.segments.values().nth(idx).ok_or(EINVAL)?;
+                if cmd == SHM_STAT {
+                    seg.perm.check_perm(creds, 0o4)?;
+                }
                 Self::write_shmid_ds(memory, buf, seg)?;
                 Ok(seg.id as usize)
             }
@@ -209,21 +245,32 @@ impl ShmTable {
                 Ok(inner.segments.len().saturating_sub(1))
             }
             SHM_LOCK => {
+                if creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
-                seg.mode |= SHM_LOCKED;
+                seg.perm.mode |= SHM_LOCKED;
                 Ok(0)
             }
             SHM_UNLOCK => {
+                if creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
-                seg.mode &= !SHM_LOCKED;
+                seg.perm.mode &= !SHM_LOCKED;
                 Ok(0)
             }
             IPC_SET => {
-                let mut perm = [0u8; 24];
+                let mut perm = [0u8; 48];
                 memory.read(buf, &mut perm)?;
-                let mode = u32::from_le_bytes(perm[20..24].try_into().unwrap()) as u16;
                 let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
-                seg.mode = (seg.mode & !0o777) | (mode & 0o777);
+                if !seg.perm.is_owner(creds.euid) {
+                    return Err(EPERM);
+                }
+                seg.perm.uid = u32::from_le_bytes(perm[4..8].try_into().unwrap());
+                seg.perm.gid = u32::from_le_bytes(perm[8..12].try_into().unwrap());
+                let mode = u32::from_le_bytes(perm[20..24].try_into().unwrap()) as u16;
+                seg.perm.mode = (seg.perm.mode & !0o777) | (mode & 0o777);
                 seg.ctime = now_secs();
                 Ok(0)
             }
@@ -234,8 +281,7 @@ impl ShmTable {
     fn write_shmid_ds(memory: &Memory, buf: usize, seg: &ShmSegment) -> Result<()> {
         // Linux RV64 struct shmid_ds (112 bytes)
         let mut raw = [0u8; 112];
-        raw[0..4].copy_from_slice(&seg.key.to_le_bytes());
-        raw[20..24].copy_from_slice(&u32::from(seg.mode).to_le_bytes());
+        seg.perm.encode(&mut raw[0..48]);
         raw[48..56].copy_from_slice(&(seg.size as u64).to_le_bytes());
         raw[56..64].copy_from_slice(&seg.atime.to_le_bytes());
         raw[64..72].copy_from_slice(&seg.dtime.to_le_bytes());

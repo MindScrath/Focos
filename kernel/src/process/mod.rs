@@ -561,9 +561,23 @@ impl Scheduler {
         let mut wrote = self.flush_parent_notices(running);
         let mut directed = Vec::new();
         while i < self.blocked.len() {
+            let (proc_ns, thread_ns) = {
+                let task = &self.blocked[i].0;
+                let mut sum = self.group_usage(task, false);
+                if let Some(r) = running
+                    && r.tgid == task.tgid
+                    && r.pid != task.pid
+                {
+                    sum.accumulate(r.usage);
+                }
+                (
+                    signal::cpu_ticks_to_ns(sum.user.saturating_add(sum.system)),
+                    signal::cpu_ticks_to_ns(task.usage.user.saturating_add(task.usage.system)),
+                )
+            };
             let (task, wait) = &mut self.blocked[i];
             task.sync_memory_limits();
-            directed.extend(task.update_timer());
+            directed.extend(task.update_timer(proc_ns, thread_ns));
             let wanted_signal =
                 matches!(wait, Wait::SignalSet(set, ..) if task.pending_mask() & *set != 0);
             if !wanted_signal
@@ -1240,6 +1254,14 @@ impl Scheduler {
         sum
     }
 
+    pub(super) fn task_cpu_clocks_ns(&self, current: &Task) -> (u64, u64) {
+        let sum = self.group_usage(current, false);
+        (
+            signal::cpu_ticks_to_ns(sum.user.saturating_add(sum.system)),
+            signal::cpu_ticks_to_ns(current.usage.user.saturating_add(current.usage.system)),
+        )
+    }
+
     fn end_thread(&mut self, task: &Task) {
         self.release_vfork(task.pid);
         self.release_thread_words(task);
@@ -1418,7 +1440,8 @@ impl Scheduler {
             };
             loop {
                 task.sync_memory_limits();
-                let directed = task.update_timer();
+                let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
+                let directed = task.update_timer(proc_ns, thread_ns);
                 self.dispatch_directed_timer_signals(directed);
                 self.check_cpu_rlimit(&task, None);
                 if let Some(status) = task.deliver_signal() {

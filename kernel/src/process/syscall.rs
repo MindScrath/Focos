@@ -100,7 +100,7 @@ impl Scheduler {
                 if matches!(b, 5..=7) {
                     return self.fcntl_record_lock(task, a, b, c);
                 } else {
-                    task.fds.fcntl(a, b, c)?
+                    task.fds.fcntl(a, b, c, task.creds.euid)?
                 }
             }
             nr::IOCTL => handle_ioctl(task, a, b as u32, c)?,
@@ -1690,22 +1690,29 @@ impl Scheduler {
                     zcnt,
                 )?
             }
-            nr::SHMGET => task.files.shm.shmget(a as i32, b, c, task.tgid)?,
-            nr::SHMAT => {
-                task.files
-                    .shm
-                    .shmat(&mut task.memory.borrow_mut(), a as i32, b, c, task.tgid)?
-            }
+            nr::SHMGET => task
+                .files
+                .shm
+                .shmget(a as i32, b, c, &task.creds, task.tgid)?,
+            nr::SHMAT => task.files.shm.shmat(
+                &mut task.memory.borrow_mut(),
+                a as i32,
+                b,
+                c,
+                &task.creds,
+                task.tgid,
+            )?,
             nr::SHMDT => {
                 task.files
                     .shm
                     .shmdt(&mut task.memory.borrow_mut(), a, task.tgid)?;
                 0
             }
-            nr::SHMCTL => task
-                .files
-                .shm
-                .shmctl(&task.memory.borrow(), a as i32, b, c)?,
+            nr::SHMCTL => {
+                task.files
+                    .shm
+                    .shmctl(&task.memory.borrow(), a as i32, b, c, &task.creds)?
+            }
             nr::SOCKETPAIR => {
                 if a != 1 {
                     return Err(EAFNOSUPPORT);
@@ -3747,7 +3754,11 @@ fn handle_splice(
     flags: usize,
 ) -> Result<Action> {
     const SPLICE_F_NONBLOCK: usize = 2;
+    const SPLICE_KNOWN_FLAGS: usize = 0x0f;
     const O_APPEND: usize = 0x400;
+    if flags & !SPLICE_KNOWN_FLAGS != 0 {
+        return Err(EINVAL);
+    }
     let src = task.fds.get(fd_in)?;
     let dst = task.fds.get(fd_out)?;
     if !src.can_read() || !dst.can_write() {
@@ -3797,6 +3808,7 @@ fn handle_splice(
 
     let mut buf = [0u8; 4096];
     let mut total = 0usize;
+    let peek_src_pipe = src.is_pipe() && !dst.is_pipe();
     while total < len {
         let mut want = (len - total).min(buf.len());
         if dst.is_pipe() {
@@ -3834,6 +3846,8 @@ fn handle_splice(
                 .map_err(|_| EINVAL)?
                 .read_at(off, &mut buf[..want])
                 .map_err(FsError::to_errno)
+        } else if peek_src_pipe {
+            src.pipe_peek(&mut buf[..want])
         } else {
             src.read(&mut buf[..want])
         };
@@ -3872,12 +3886,30 @@ fn handle_splice(
         let written = match write_res {
             Ok(n) => n,
             Err(EPIPE) if total == 0 => {
+                if !src.is_pipe() && off_in.is_none() {
+                    let _ = src.seek(-(got as i64), 1);
+                }
                 task.queue_thread_signal(super::signal::Info::kernel(13))?;
                 return Err(EPIPE);
             }
-            Err(_) if total > 0 => break,
-            Err(e) => return Err(e),
+            Err(_) if total > 0 => {
+                if !src.is_pipe() && off_in.is_none() {
+                    let _ = src.seek(-(got as i64), 1);
+                }
+                break;
+            }
+            Err(e) => {
+                if !src.is_pipe() && off_in.is_none() {
+                    let _ = src.seek(-(got as i64), 1);
+                }
+                return Err(e);
+            }
         };
+        if peek_src_pipe {
+            src.pipe_consume(written);
+        } else if written < got && !src.is_pipe() && off_in.is_none() {
+            let _ = src.seek(-((got - written) as i64), 1);
+        }
         if let Some(off) = off_in.as_mut() {
             *off = off.saturating_add(written as u64);
         }
@@ -3918,6 +3950,10 @@ fn handle_tee(
     flags: usize,
 ) -> Result<Action> {
     const SPLICE_F_NONBLOCK: usize = 2;
+    const SPLICE_KNOWN_FLAGS: usize = 0x0f;
+    if flags & !SPLICE_KNOWN_FLAGS != 0 {
+        return Err(EINVAL);
+    }
     let src = task.fds.get(fd_in)?;
     let dst = task.fds.get(fd_out)?;
     let nonblock = (flags & SPLICE_F_NONBLOCK != 0)
@@ -3945,6 +3981,10 @@ fn handle_vmsplice(
     flags: usize,
 ) -> Result<Action> {
     const SPLICE_F_NONBLOCK: usize = 2;
+    const SPLICE_KNOWN_FLAGS: usize = 0x0f;
+    if flags & !SPLICE_KNOWN_FLAGS != 0 {
+        return Err(EINVAL);
+    }
     let file = task.fds.get(fd)?;
     if !file.is_pipe() {
         return Err(EBADF);
@@ -3961,7 +4001,13 @@ fn handle_vmsplice(
             let mut cur = addr;
             while rem > 0 {
                 let n = rem.min(buf.len());
-                task.memory.borrow().read(cur, &mut buf[..n])?;
+                if let Err(e) = task.memory.borrow().read(cur, &mut buf[..n]) {
+                    return if total > 0 {
+                        Ok(Action::Return(total))
+                    } else {
+                        Err(e)
+                    };
+                }
                 match file.write(&buf[..n]) {
                     Ok(w) => {
                         total += w;
@@ -3987,6 +4033,14 @@ fn handle_vmsplice(
             let mut cur = addr;
             while rem > 0 {
                 let n = rem.min(buf.len());
+                // 先校验用户写缓冲，避免 EFAULT 时消耗管道字节。
+                if let Err(e) = task.memory.borrow().check(cur, n, true) {
+                    return if total > 0 {
+                        Ok(Action::Return(total))
+                    } else {
+                        Err(e)
+                    };
+                }
                 match file.read(&mut buf[..n]) {
                     Ok(0) => return Ok(Action::Return(total)),
                     Ok(r) => {

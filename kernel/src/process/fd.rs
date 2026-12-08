@@ -37,12 +37,16 @@ struct Pipe {
     capacity: usize,
     reader: bool,
     writer: bool,
+    read_gen: u64,
+    write_gen: u64,
 }
 
 struct EventFd {
     ino: u64,
     count: u64,
     semaphore: bool,
+    read_gen: u64,
+    write_gen: u64,
 }
 
 pub(super) struct TimerFd {
@@ -51,6 +55,7 @@ pub(super) struct TimerFd {
     deadline_ns: Option<u64>,
     interval_ns: u64,
     expirations: u64,
+    read_gen: u64,
 }
 
 impl TimerFd {
@@ -74,9 +79,11 @@ impl TimerFd {
             let ticks = q + 1;
             self.expirations = self.expirations.saturating_add(ticks);
             self.deadline_ns = Some(dl.saturating_add(ticks.saturating_mul(self.interval_ns)));
+            self.read_gen = self.read_gen.wrapping_add(1);
         } else {
             self.expirations = self.expirations.saturating_add(1);
             self.deadline_ns = None;
+            self.read_gen = self.read_gen.wrapping_add(1);
         }
     }
 
@@ -130,7 +137,30 @@ struct EpollEntry {
     events: u32,
     data: u64,
     last_ready: i16,
+    last_read_gen: u64,
+    last_write_gen: u64,
     disabled: bool,
+}
+
+impl EpollEntry {
+    fn et_deliver(&self, ready: i16, read_gen: u64, write_gen: u64) -> i16 {
+        use super::poll::{ERR, HUP, IN, OUT, RDNORM, WRNORM};
+        let read_mask = IN | RDNORM;
+        let write_mask = OUT | WRNORM;
+        let mut edge = ready & !self.last_ready;
+        if (ready & read_mask) != 0 && read_gen != self.last_read_gen {
+            edge |= ready & read_mask;
+        }
+        if (ready & write_mask) != 0 && write_gen != self.last_write_gen {
+            edge |= ready & write_mask;
+        }
+        if (ready & (HUP | ERR)) != 0
+            && (read_gen != self.last_read_gen || write_gen != self.last_write_gen)
+        {
+            edge |= ready & (HUP | ERR);
+        }
+        edge
+    }
 }
 
 pub(super) struct Epoll {
@@ -237,6 +267,8 @@ impl Epoll {
                         events,
                         data,
                         last_ready: 0,
+                        last_read_gen: u64::MAX,
+                        last_write_gen: u64::MAX,
                         disabled: false,
                     },
                 );
@@ -258,6 +290,8 @@ impl Epoll {
                 entry.events = events;
                 entry.data = data;
                 entry.last_ready = 0;
+                entry.last_read_gen = u64::MAX;
+                entry.last_write_gen = u64::MAX;
                 entry.disabled = false;
                 Ok(())
             }
@@ -293,12 +327,17 @@ impl Epoll {
             };
             let req = (entry.events & 0x7fff) as i16;
             let ready = target.poll_events_depth(req, depth + 1);
+            let (read_gen, write_gen) = target.epoll_event_gens();
             let deliver = if entry.events & EPOLLET != 0 {
-                let edge = ready & !entry.last_ready;
+                let edge = entry.et_deliver(ready, read_gen, write_gen);
                 entry.last_ready = ready;
+                entry.last_read_gen = read_gen;
+                entry.last_write_gen = write_gen;
                 edge
             } else {
                 entry.last_ready = ready;
+                entry.last_read_gen = read_gen;
+                entry.last_write_gen = write_gen;
                 ready
             };
             if deliver != 0 {
@@ -329,7 +368,8 @@ impl Epoll {
             let req = (entry.events & 0x7fff) as i16;
             let ready = target.poll_events_depth(req, depth + 1);
             if entry.events & EPOLLET != 0 {
-                if ready & !entry.last_ready != 0 {
+                let (read_gen, write_gen) = target.epoll_event_gens();
+                if entry.et_deliver(ready, read_gen, write_gen) != 0 {
                     return true;
                 }
             } else if ready != 0 {
@@ -396,11 +436,27 @@ pub struct OpenFile {
 impl Drop for OpenFile {
     fn drop(&mut self) {
         match &self.kind {
-            Kind::ReadPipe(p) => p.borrow_mut().reader = false,
-            Kind::WritePipe(p) => p.borrow_mut().writer = false,
+            Kind::ReadPipe(p) => {
+                let mut p = p.borrow_mut();
+                p.reader = false;
+                p.write_gen = p.write_gen.wrapping_add(1);
+            }
+            Kind::WritePipe(p) => {
+                let mut p = p.borrow_mut();
+                p.writer = false;
+                p.read_gen = p.read_gen.wrapping_add(1);
+            }
             Kind::SocketPair { rx, tx } => {
-                rx.borrow_mut().reader = false;
-                tx.borrow_mut().writer = false;
+                {
+                    let mut r = rx.borrow_mut();
+                    r.reader = false;
+                    r.write_gen = r.write_gen.wrapping_add(1);
+                }
+                {
+                    let mut t = tx.borrow_mut();
+                    t.writer = false;
+                    t.read_gen = t.read_gen.wrapping_add(1);
+                }
             }
             _ => {}
         }
@@ -502,6 +558,20 @@ impl OpenFile {
         } else {
             Err(EPIPE)
         })
+    }
+
+    fn epoll_event_gens(&self) -> (u64, u64) {
+        match &self.kind {
+            Kind::ReadPipe(p) => (p.borrow().read_gen, 0),
+            Kind::WritePipe(p) => (0, p.borrow().write_gen),
+            Kind::SocketPair { rx, tx } => (rx.borrow().read_gen, tx.borrow().write_gen),
+            Kind::EventFd(ev) => {
+                let e = ev.borrow();
+                (e.read_gen, e.write_gen)
+            }
+            Kind::TimerFd(tf) => (tf.borrow().read_gen, 0),
+            _ => (0, 0),
+        }
     }
 
     pub fn poll_events(&self, requested: i16) -> i16 {
@@ -621,7 +691,42 @@ impl OpenFile {
         for &b in src.bytes.iter().take(n) {
             out.bytes.push_back(b);
         }
+        if n > 0 {
+            out.read_gen = out.read_gen.wrapping_add(1);
+        }
         Ok(n)
+    }
+    /// 非破坏性查看管道头部字节（用于 `splice(pipe -> file)` 避免写失败丢字节）。
+    pub fn pipe_peek(&self, dst: &mut [u8]) -> Result<usize> {
+        let pipe = match &self.kind {
+            Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => p,
+            _ => return Err(EBADF),
+        };
+        let p = pipe.borrow();
+        if p.bytes.is_empty() && p.writer && !dst.is_empty() {
+            return Err(EAGAIN);
+        }
+        let n = dst.len().min(p.bytes.len());
+        for (out, &byte) in dst[..n].iter_mut().zip(p.bytes.iter()) {
+            *out = byte;
+        }
+        Ok(n)
+    }
+    /// 消费管道头部已成功写出的字节并推进写端事件序号。
+    pub fn pipe_consume(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let pipe = match &self.kind {
+            Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => p,
+            _ => return,
+        };
+        let mut p = pipe.borrow_mut();
+        let n = count.min(p.bytes.len());
+        p.bytes.drain(..n);
+        if n > 0 {
+            p.write_gen = p.write_gen.wrapping_add(1);
+        }
     }
     pub fn read_ready(&self) -> bool {
         match &self.kind {
@@ -657,6 +762,9 @@ impl OpenFile {
                 for (out, byte) in dst[..n].iter_mut().zip(p.bytes.drain(..n)) {
                     *out = byte;
                 }
+                if n > 0 {
+                    p.write_gen = p.write_gen.wrapping_add(1);
+                }
                 Ok(n)
             }
             Kind::EventFd(ev) => {
@@ -675,6 +783,7 @@ impl OpenFile {
                     e.count = 0;
                     v
                 };
+                e.write_gen = e.write_gen.wrapping_add(1);
                 dst[..8].copy_from_slice(&val.to_le_bytes());
                 Ok(8)
             }
@@ -722,6 +831,9 @@ impl OpenFile {
                     return Err(EAGAIN);
                 }
                 p.bytes.extend(&data[..n]);
+                if n > 0 {
+                    p.read_gen = p.read_gen.wrapping_add(1);
+                }
                 Ok(n)
             }
             Kind::EventFd(ev) => {
@@ -737,6 +849,9 @@ impl OpenFile {
                     return Err(EAGAIN);
                 }
                 e.count += val;
+                if val > 0 {
+                    e.read_gen = e.read_gen.wrapping_add(1);
+                }
                 Ok(8)
             }
             Kind::TimerFd(_) | Kind::Epoll(_) => Err(EINVAL),
@@ -1027,7 +1142,7 @@ impl Fds {
             .dup3(old, new, flags != 0)
             .map_err(FsError::to_errno)
     }
-    pub fn fcntl(&mut self, fd: usize, cmd: usize, arg: usize) -> Result<usize> {
+    pub fn fcntl(&mut self, fd: usize, cmd: usize, arg: usize, euid: u32) -> Result<usize> {
         let file = self.get(fd)?;
         match cmd {
             0 | 1030 => self.dup_from(fd, arg, cmd == 1030),
@@ -1050,16 +1165,23 @@ impl Fds {
                 Ok(0)
             }
             1031 => {
-                // F_SETPIPE_SZ：真实调整管道缓冲容量（按页对齐，不小于当前缓冲字节数且不超过上限）。
+                // F_SETPIPE_SZ：按 Linux ABI 将 arg 解释为有符号 int，0 夹到单页，仅非 root 受 pipe-max-size 限制。
                 let pipe = match &file.kind {
                     Kind::ReadPipe(p) | Kind::WritePipe(p) => p,
                     _ => return Err(EINVAL),
                 };
-                if arg == 0 {
+                let raw = arg as i32;
+                if raw < 0 {
                     return Err(EINVAL);
                 }
-                let target = arg.checked_next_multiple_of(PIPE_BUF).ok_or(EINVAL)?;
-                if target > PIPE_MAX_SZ {
+                let target = if raw == 0 {
+                    PIPE_BUF
+                } else {
+                    (raw as usize)
+                        .checked_next_multiple_of(PIPE_BUF)
+                        .ok_or(EINVAL)?
+                };
+                if euid != 0 && target > PIPE_MAX_SZ {
                     return Err(EPERM);
                 }
                 let mut p = pipe.borrow_mut();
@@ -1092,6 +1214,8 @@ impl Fds {
             ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
             count: u64::from(initval),
             semaphore: flags & EFD_SEMAPHORE != 0,
+            read_gen: 0,
+            write_gen: 0,
         }));
         self.add(
             OpenFile::new(Kind::EventFd(ev), 0o600, 2 | (flags & NONBLOCK)),
@@ -1110,6 +1234,7 @@ impl Fds {
             deadline_ns: None,
             interval_ns: 0,
             expirations: 0,
+            read_gen: 0,
         }));
         self.add(
             OpenFile::new(Kind::TimerFd(tf), 0o600, flags & NONBLOCK),
@@ -1147,6 +1272,8 @@ impl Fds {
             capacity: PIPE_BUF,
             reader: true,
             writer: true,
+            read_gen: 0,
+            write_gen: 0,
         }));
         let r = self.add(
             OpenFile::new(Kind::ReadPipe(shared.clone()), 0o010400, flags & NONBLOCK),
@@ -1178,6 +1305,8 @@ impl Fds {
                 capacity: PIPE_BUF,
                 reader: true,
                 writer: true,
+                read_gen: 0,
+                write_gen: 0,
             })))
         };
         let a_to_b = make_pipe()?;

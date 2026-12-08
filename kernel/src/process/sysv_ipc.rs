@@ -53,18 +53,18 @@ fn now_secs() -> i64 {
 }
 
 #[derive(Clone, Copy)]
-struct IpcPerm {
-    key: i32,
-    uid: u32,
-    gid: u32,
-    cuid: u32,
-    cgid: u32,
-    mode: u16,
-    seq: u16,
+pub(super) struct IpcPerm {
+    pub key: i32,
+    pub uid: u32,
+    pub gid: u32,
+    pub cuid: u32,
+    pub cgid: u32,
+    pub mode: u16,
+    pub seq: u16,
 }
 
 impl IpcPerm {
-    fn encode(&self, dst: &mut [u8]) {
+    pub fn encode(&self, dst: &mut [u8]) {
         dst[0..4].copy_from_slice(&self.key.to_le_bytes());
         dst[4..8].copy_from_slice(&self.uid.to_le_bytes());
         dst[8..12].copy_from_slice(&self.gid.to_le_bytes());
@@ -74,7 +74,7 @@ impl IpcPerm {
         dst[24..26].copy_from_slice(&self.seq.to_le_bytes());
     }
 
-    fn check_perm(&self, creds: &Creds, req_bits: u16) -> Result<()> {
+    pub fn check_perm(&self, creds: &Creds, req_bits: u16) -> Result<()> {
         if creds.euid == 0 {
             return Ok(());
         }
@@ -92,7 +92,7 @@ impl IpcPerm {
         }
     }
 
-    fn is_owner(&self, euid: u32) -> bool {
+    pub fn is_owner(&self, euid: u32) -> bool {
         euid == 0 || euid == self.uid || euid == self.cuid
     }
 }

@@ -485,6 +485,8 @@ const PROC_PIPE_MAX_SIZE_INO: u64 = 19;
 const PROC_SHMMAX_INO: u64 = 20;
 const PROC_SHMALL_INO: u64 = 21;
 const PROC_SHMMNI_INO: u64 = 22;
+const PROC_SELF_MAPS_INO: u64 = 23;
+const PROC_SELF_FD_INO: u64 = 24;
 const PROC_PID_DIR_BASE: u64 = 0x10000;
 const PROC_PID_STAT_BASE: u64 = 0x20000;
 const PROC_PID_STATUS_BASE: u64 = 0x30000;
@@ -642,15 +644,6 @@ impl ProcFs {
                 Ok(format!(
                     "Name:\tfocos\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nVmLck:\t0 kB\nThreads:\t1\n"
                 ))
-            }
-            ino if (PROC_PID_MOUNTS_BASE + 1..=PROC_PID_MOUNTS_BASE + PROC_PID_LIMIT)
-                .contains(&ino) =>
-            {
-                let pid = ino - PROC_PID_MOUNTS_BASE;
-                if !self.provider.pid_exists(pid) {
-                    return Err(FsError::NotFound);
-                }
-                Ok(self.provider.mounts_text())
             }
             _ => Err(FsError::NotFound),
         }
@@ -829,7 +822,8 @@ impl Filesystem for ProcFs {
                 entry(PROC_SELF_STAT_INO, NodeKind::RegularFile, "stat"),
                 entry(PROC_SELF_MOUNTS_INO, NodeKind::RegularFile, "mounts"),
                 entry(PROC_SELF_STATUS_INO, NodeKind::RegularFile, "status"),
-                entry(PROC_SELF_MOUNTS_INO, NodeKind::RegularFile, "mounts"),
+                entry(PROC_SELF_MAPS_INO, NodeKind::RegularFile, "maps"),
+                entry(PROC_SELF_FD_INO, NodeKind::Directory, "fd"),
             ]),
             p if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) => {
                 let pid = p - PROC_PID_DIR_BASE;
