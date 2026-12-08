@@ -405,17 +405,15 @@ impl Scheduler {
                     })?;
                 let mut modified = false;
                 if b == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) {
-                    static ZEROS: [u8; 4096] = [0u8; 4096];
                     let hole_end = end.min(size);
-                    let mut cur = off as u64;
-                    while cur < hole_end {
-                        let chunk = (hole_end - cur).min(ZEROS.len() as u64) as usize;
-                        task.files.mappings.wrote(node, cur, &ZEROS[..chunk]);
-                        cur += chunk as u64;
+                    if (off as u64) < hole_end {
+                        task.files.mappings.zero_range(node, off as u64, hole_end);
                         modified = true;
                     }
-                } else if end > size {
-                    task.files.mappings.truncated(node, end);
+                } else {
+                    if end > size {
+                        task.files.mappings.truncated(node, end);
+                    }
                     modified = true;
                 }
                 if modified {
@@ -2895,9 +2893,6 @@ fn copy_between_fds(
     if !src.can_read() || !dst.can_write() {
         return Err(EBADF);
     }
-    if src.node().is_ok_and(|n| n.kind() == NodeKind::Directory) {
-        return Err(EINVAL);
-    }
     let src_node = src.node().map_err(|_| EINVAL)?;
     if src_node.kind() == NodeKind::Directory {
         return Err(EISDIR);
@@ -3214,9 +3209,6 @@ fn handle_splice(
     }
     let src = task.fds.get(fd_in)?;
     let dst = task.fds.get(fd_out)?;
-    if !src.can_read() || !dst.can_write() {
-        return Err(EBADF);
-    }
     if !src.can_read() || !dst.can_write() {
         return Err(EBADF);
     }
