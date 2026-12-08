@@ -287,6 +287,19 @@ pub trait Filesystem: Send + Sync {
     }
     fn truncate(&self, ino: u64, size: u64) -> Result<(), FsError>;
     fn create_file(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError>;
+    fn create_special(
+        &self,
+        _parent: u64,
+        _name: &str,
+        _kind: NodeKind,
+        _mode: u16,
+    ) -> Result<Metadata, FsError> {
+        if self.is_read_only() {
+            Err(FsError::ReadOnly)
+        } else {
+            Err(FsError::Unsupported)
+        }
+    }
     fn create_dir(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError>;
     fn create_symlink(&self, parent: u64, name: &str, target: &str) -> Result<Metadata, FsError>;
     fn read_symlink(&self, ino: u64) -> Result<String, FsError>;
@@ -2059,6 +2072,41 @@ impl Vfs {
             ns.augment_dir_with_mounts(&node.mount, node.meta.ino, &mut entries);
         }
         Ok(entries)
+    }
+
+    pub fn mknod_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        kind: NodeKind,
+        mode: u16,
+        creds: &FsCreds,
+    ) -> Result<Metadata, FsError> {
+        let cwd = cwd.into();
+        let _op = self.lock_paths([cwd]);
+        let (parent, name) = self.vacant_entry_as(cwd, path, false, creds)?;
+        parent.mount.check_writable()?;
+        creds.check_access(&parent.meta, MAY_WRITE | MAY_EXEC)?;
+        let (child_gid, mut child_mode) = if parent.meta.mode & 0o2000 != 0 {
+            (parent.meta.gid, mode & 0o7777)
+        } else {
+            (creds.gid, mode & 0o7777)
+        };
+        if child_mode & 0o2000 != 0 && !creds.in_group(child_gid) && creds.uid != 0 {
+            child_mode &= !0o2000;
+        }
+        let meta = if kind == NodeKind::RegularFile {
+            parent
+                .mount
+                .fs
+                .create_file(parent.meta.ino, &name, child_mode)?
+        } else {
+            parent
+                .mount
+                .fs
+                .create_special(parent.meta.ino, &name, kind, child_mode)?
+        };
+        init_child_owner(&parent.mount, meta, creds.uid, child_gid)
     }
 
     pub fn mkdir<'a>(

@@ -359,6 +359,7 @@ impl TaskPath {
 
 enum Wait {
     Read(usize),
+    PipeWrite(usize),
     SyslogRead(usize, usize),
     Pending(Pending),
     Child(ChildWait),
@@ -567,6 +568,10 @@ impl Scheduler {
             } else {
                 match wait {
                     Wait::Read(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()),
+                    Wait::PipeWrite(fd) => !task
+                        .fds
+                        .get(*fd)
+                        .is_ok_and(|f| matches!(f.pipe_space(), Some(Ok(0)))),
                     Wait::SyslogRead(buf, len) => {
                         if crate::klog::size_unread() == 0 {
                             false
