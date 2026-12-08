@@ -109,19 +109,10 @@ impl Scheduler {
                 let kind = match ftype {
                     0 | 0o100000 => NodeKind::RegularFile,
                     0o010000 => NodeKind::Fifo,
+                    0o020000 => NodeKind::CharDevice,
+                    0o040000 => return Err(EPERM),
+                    0o060000 => NodeKind::BlockDevice,
                     0o140000 => NodeKind::Socket,
-                    0o020000 => {
-                        if task.creds.euid != 0 {
-                            return Err(EPERM);
-                        }
-                        NodeKind::CharDevice
-                    }
-                    0o060000 => {
-                        if task.creds.euid != 0 {
-                            return Err(EPERM);
-                        }
-                        NodeKind::BlockDevice
-                    }
                     _ => return Err(EINVAL),
                 };
                 let perm = (c & !task.fs_context.borrow().umask & 0o7777) as u16;
@@ -370,16 +361,19 @@ impl Scheduler {
             nr::FALLOCATE => {
                 const FALLOC_FL_KEEP_SIZE: usize = 1;
                 const FALLOC_FL_PUNCH_HOLE: usize = 2;
+                let fd = task.fds.get(a)?;
+                if fd.is_path_only() {
+                    return Err(EBADF);
+                }
                 let off = c as i64;
                 let len = d as i64;
                 if off < 0 || len <= 0 {
                     return Err(EINVAL);
                 }
-                let end = off.checked_add(len).ok_or(EFBIG)? as u64;
-                let fd = task.fds.get(a)?;
-                if fd.is_path_only() || !fd.can_write() {
+                if !fd.can_write() {
                     return Err(EBADF);
                 }
+                let end = off.checked_add(len).ok_or(EFBIG)? as u64;
                 let Ok(node) = fd.node() else {
                     let kind = fd.metadata()?.kind;
                     return Err(if kind == NodeKind::Fifo {
@@ -401,27 +395,26 @@ impl Scheduler {
                     return Err(EOPNOTSUPP);
                 }
                 let size = node.stat().map_err(FsError::to_errno)?.size;
+                if b == 0 && end > size {
+                    check_fsize_truncate(task, node, end)?;
+                }
+                node.fallocate(b as u32, off as u64, len as u64)
+                    .map_err(|e| match e {
+                        FsError::Unsupported => EOPNOTSUPP,
+                        other => other.to_errno(),
+                    })?;
                 let mut modified = false;
                 if b == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) {
-                    // 打洞仅在既有文件长度内清零，不增大文件，不受 RLIMIT_FSIZE 拦截。
                     static ZEROS: [u8; 4096] = [0u8; 4096];
                     let hole_end = end.min(size);
                     let mut cur = off as u64;
                     while cur < hole_end {
                         let chunk = (hole_end - cur).min(ZEROS.len() as u64) as usize;
-                        let n = node
-                            .write_at(cur, &ZEROS[..chunk])
-                            .map_err(FsError::to_errno)?;
-                        if n == 0 {
-                            break;
-                        }
+                        task.files.mappings.wrote(node, cur, &ZEROS[..chunk]);
+                        cur += chunk as u64;
                         modified = true;
-                        task.files.mappings.wrote(node, cur, &ZEROS[..n]);
-                        cur += n as u64;
                     }
                 } else if end > size {
-                    check_fsize_truncate(task, node, end)?;
-                    node.truncate(end).map_err(FsError::to_errno)?;
                     task.files.mappings.truncated(node, end);
                     modified = true;
                 }
@@ -2902,6 +2895,9 @@ fn copy_between_fds(
     if !src.can_read() || !dst.can_write() {
         return Err(EBADF);
     }
+    if src.node().is_ok_and(|n| n.kind() == NodeKind::Directory) {
+        return Err(EINVAL);
+    }
     let src_node = src.node().map_err(|_| EINVAL)?;
     if src_node.kind() == NodeKind::Directory {
         return Err(EISDIR);
@@ -3221,6 +3217,12 @@ fn handle_splice(
     if !src.can_read() || !dst.can_write() {
         return Err(EBADF);
     }
+    if !src.can_read() || !dst.can_write() {
+        return Err(EBADF);
+    }
+    if src.node().is_ok_and(|n| n.kind() == NodeKind::Directory) {
+        return Err(EINVAL);
+    }
     if dst.flags() & O_APPEND != 0 {
         return Err(EINVAL);
     }
@@ -3450,6 +3452,9 @@ fn handle_tee(
     }
     let src = task.fds.get(fd_in)?;
     let dst = task.fds.get(fd_out)?;
+    if !src.can_read() || !dst.can_write() {
+        return Err(EBADF);
+    }
     let nonblock = (flags & SPLICE_F_NONBLOCK != 0)
         || (src.flags() & super::fd::NONBLOCK != 0)
         || (dst.flags() & super::fd::NONBLOCK != 0);
@@ -3484,6 +3489,13 @@ fn handle_vmsplice(
         return Err(EBADF);
     }
     let vectors = read_iovecs(&task.memory.borrow(), iov_ptr, nr_segs)?;
+    let mut sum = 0usize;
+    for &(_, seg_len) in &vectors {
+        sum = sum
+            .checked_add(seg_len)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(EINVAL)?;
+    }
     if vectors.is_empty() {
         return Ok(Action::Return(0));
     }

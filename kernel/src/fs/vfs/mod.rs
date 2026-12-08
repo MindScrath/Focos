@@ -286,6 +286,13 @@ pub trait Filesystem: Send + Sync {
         Ok((end.saturating_add(n as u64), n))
     }
     fn truncate(&self, ino: u64, size: u64) -> Result<(), FsError>;
+    fn fallocate(&self, _ino: u64, _mode: u32, _offset: u64, _len: u64) -> Result<(), FsError> {
+        if self.is_read_only() {
+            Err(FsError::ReadOnly)
+        } else {
+            Err(FsError::Unsupported)
+        }
+    }
     fn create_file(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError>;
     fn create_special(
         &self,
@@ -2087,6 +2094,9 @@ impl Vfs {
         let (parent, name) = self.vacant_entry_as(cwd, path, false, creds)?;
         parent.mount.check_writable()?;
         creds.check_access(&parent.meta, MAY_WRITE | MAY_EXEC)?;
+        if matches!(kind, NodeKind::CharDevice | NodeKind::BlockDevice) && creds.uid != 0 {
+            return Err(FsError::NotPermitted);
+        }
         let (child_gid, mut child_mode) = if parent.meta.mode & 0o2000 != 0 {
             (parent.meta.gid, mode & 0o7777)
         } else {

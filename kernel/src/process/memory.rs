@@ -1171,19 +1171,18 @@ impl Memory {
         if !addr.is_multiple_of(PAGE_SIZE) {
             return Err(EINVAL);
         }
-        if len == 0 {
-            return Ok(());
-        }
         let end = addr
             .checked_add(len)
             .filter(|v| *v <= SIGNAL_RETURN)
             .ok_or(ENOMEM)?;
+        if len == 0 {
+            return Ok(());
+        }
         let end_aligned = end.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
         if !self.is_range_covered(addr, end_aligned) {
             return Err(ENOMEM);
         }
         let count = (end_aligned - addr) / PAGE_SIZE;
-        self.check(vec_ptr, count, true)?;
         let mut out = Vec::new();
         out.try_reserve_exact(count).map_err(|_| ENOMEM)?;
         let pages = self.pages.borrow();

@@ -279,6 +279,13 @@ impl OpenFile {
             2 => SeekFrom::End(offset),
             3 | 4 => {
                 let st = f.stat().map_err(FsError::to_errno)?;
+                if f.console_io().is_some() || matches!(st.kind, NodeKind::Fifo | NodeKind::Socket)
+                {
+                    return Err(ESPIPE);
+                }
+                if st.kind == NodeKind::Directory {
+                    return Err(EINVAL);
+                }
                 let off = u64::try_from(offset).map_err(|_| ENXIO)?;
                 if off >= st.size {
                     return Err(ENXIO);
@@ -462,22 +469,20 @@ impl Fds {
                 Ok(0)
             }
             1031 => {
-                // F_SETPIPE_SZ：按 Linux ABI 将 arg 解释为有符号 int，0 夹到单页，仅非 root 受 pipe-max-size 限制。
+                // F_SETPIPE_SZ：非管道返回 EBADF，按不小于单页的 2 的幂向上取整，仅非 root 受 pipe-max-size 限制。
                 let pipe = match &file.kind {
                     Kind::ReadPipe(p) | Kind::WritePipe(p) => p,
-                    _ => return Err(EINVAL),
+                    _ => return Err(EBADF),
                 };
                 let raw = arg as i32;
                 if raw < 0 {
                     return Err(EINVAL);
                 }
-                let target = if raw == 0 {
-                    PIPE_BUF
-                } else {
-                    (raw as usize)
-                        .checked_next_multiple_of(PIPE_BUF)
-                        .ok_or(EINVAL)?
-                };
+                let target = (raw as usize)
+                    .max(PIPE_BUF)
+                    .checked_next_power_of_two()
+                    .filter(|&v| v <= (1usize << 31))
+                    .ok_or(EINVAL)?;
                 if euid != 0 && target > PIPE_MAX_SZ {
                     return Err(EPERM);
                 }
@@ -496,7 +501,7 @@ impl Fds {
                 // F_GETPIPE_SZ
                 let pipe = match &file.kind {
                     Kind::ReadPipe(p) | Kind::WritePipe(p) => p,
-                    _ => return Err(EINVAL),
+                    _ => return Err(EBADF),
                 };
                 Ok(pipe.borrow().capacity)
             }
