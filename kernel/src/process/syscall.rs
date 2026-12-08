@@ -404,19 +404,19 @@ impl Scheduler {
                 let mut modified = false;
                 if b == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) {
                     // 打洞仅在既有文件长度内清零，不增大文件，不受 RLIMIT_FSIZE 拦截。
+                    static ZEROS: [u8; 4096] = [0u8; 4096];
                     let hole_end = end.min(size);
                     let mut cur = off as u64;
-                    let zeros = [0u8; 4096];
                     while cur < hole_end {
-                        let chunk = (hole_end - cur).min(zeros.len() as u64) as usize;
+                        let chunk = (hole_end - cur).min(ZEROS.len() as u64) as usize;
                         let n = node
-                            .write_at(cur, &zeros[..chunk])
+                            .write_at(cur, &ZEROS[..chunk])
                             .map_err(FsError::to_errno)?;
                         if n == 0 {
                             break;
                         }
                         modified = true;
-                        task.files.mappings.wrote(node, cur, &zeros[..n]);
+                        task.files.mappings.wrote(node, cur, &ZEROS[..n]);
                         cur += n as u64;
                     }
                 } else if end > size {
@@ -3242,7 +3242,9 @@ fn handle_splice(
 
     let mut off_in = if off_in_ptr != 0 {
         let mut raw = [0u8; 8];
-        task.memory.borrow().read(off_in_ptr, &mut raw)?;
+        let mem = task.memory.borrow();
+        mem.check(off_in_ptr, 8, true)?;
+        mem.read(off_in_ptr, &mut raw)?;
         let v = i64::from_le_bytes(raw);
         if v < 0 {
             return Err(EINVAL);
@@ -3253,7 +3255,9 @@ fn handle_splice(
     };
     let mut off_out = if off_out_ptr != 0 {
         let mut raw = [0u8; 8];
-        task.memory.borrow().read(off_out_ptr, &mut raw)?;
+        let mem = task.memory.borrow();
+        mem.check(off_out_ptr, 8, true)?;
+        mem.read(off_out_ptr, &mut raw)?;
         let v = i64::from_le_bytes(raw);
         if v < 0 {
             return Err(EINVAL);
@@ -3263,7 +3267,7 @@ fn handle_splice(
         None
     };
 
-    let mut buf = [0u8; 4096];
+    let mut buf = io_buffer(PIPE_BUF)?;
     let mut total = 0usize;
     let peek_src_pipe = src.is_pipe() && !dst.is_pipe();
     while total < len {
@@ -3317,6 +3321,14 @@ fn handle_splice(
             }
             Err(e) => return Err(e),
         };
+        if let Ok(src_node) = src.node()
+            && src_node.kind() == NodeKind::RegularFile
+        {
+            let read_off = off_in.unwrap_or_else(|| src_node.offset().saturating_sub(got as u64));
+            task.files
+                .mappings
+                .overlay_read(src_node, read_off, &mut buf[..got]);
+        }
         let mut to_write = got;
         if let Ok(dst_node) = dst.node()
             && dst_node.kind() == NodeKind::RegularFile
@@ -3399,7 +3411,7 @@ fn handle_splice(
             *off = off.saturating_add(written as u64);
         }
         total += written;
-        if written < got || src.is_pipe() || dst.is_pipe() {
+        if written < got {
             break;
         }
     }
@@ -3477,7 +3489,7 @@ fn handle_vmsplice(
     }
     let nonblock = (flags & SPLICE_F_NONBLOCK != 0) || (file.flags() & super::fd::NONBLOCK != 0);
     let mut total = 0usize;
-    let mut buf = [0u8; 4096];
+    let mut buf = io_buffer(PIPE_BUF)?;
     if file.is_write_pipe() {
         for (addr, mut rem) in vectors {
             let mut cur = addr;

@@ -1762,6 +1762,55 @@ fn check_proc_file_pipe_primitives() {
     assert_eq!(call(57, vm_p[0] as usize, 0, 0), 0);
     assert_eq!(call(57, vm_p[1] as usize, 0, 0), 0);
 
+    // 扩容后单次 splice 超过 4 KiB（8192 字节）应一次性搬完，不截断在 4096；只读 off_out_ptr 预检报 EFAULT 且不丢管道字节。
+    let mut big_p = [0i32; 2];
+    assert_eq!(call(59, big_p.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(25, big_p[1] as usize, 1031, 8192), 8192);
+    let big_fd = open_at(AT_FDCWD, b"/tmp/sp_big\0", 0o100 | 0o1000 | 2, 0o600);
+    assert!(big_fd >= 0);
+    let big_src = [0x5au8; 8192];
+    assert_eq!(write(big_p[1] as usize, &big_src), 8192);
+    let ro_page = syscall(222, [0, 4096, 1, 0x22, usize::MAX, 0]); // PROT_READ | MAP_PRIVATE | MAP_ANON
+    assert!(ro_page > 0);
+    assert_eq!(
+        call6(
+            76,
+            [
+                big_p[0] as usize,
+                0,
+                big_fd as usize,
+                ro_page as usize,
+                8192,
+                0
+            ]
+        ),
+        -14
+    ); // EFAULT on read-only off_out_ptr without consuming pipe
+    assert_eq!(call(215, ro_page as usize, 4096, 0), 0);
+    let mut big_off = 0i64;
+    assert_eq!(
+        call6(
+            76,
+            [
+                big_p[0] as usize,
+                0,
+                big_fd as usize,
+                (&mut big_off as *mut i64) as usize,
+                8192,
+                0,
+            ]
+        ),
+        8192
+    );
+    assert_eq!(big_off, 8192);
+    let mut big_back = [0u8; 8192];
+    assert_eq!(read(big_fd as usize, &mut big_back), 8192);
+    assert_eq!(big_back, big_src);
+    assert_eq!(call(57, big_fd as usize, 0, 0), 0);
+    assert_eq!(call(35, AT_FDCWD, b"/tmp/sp_big\0".as_ptr() as usize, 0), 0);
+    assert_eq!(call(57, big_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, big_p[1] as usize, 0, 0), 0);
+
     write(1, b"user: proc/file/pipe primitives ok\n");
 }
 
