@@ -342,7 +342,7 @@ impl Memory {
         use core::fmt::Write;
         // 收集所有页级/区间级 (start, end, flags, shared) 并按地址排序合并相邻同权限段。
         let mut segs: Vec<(usize, usize, Flags, bool)> = Vec::new();
-        for (&vpn, page) in self.pages.borrow().iter() {
+        for (&vpn, page) in self.pages.borrow().range(..VirtAddr(SIGNAL_RETURN).floor()) {
             let start = vpn.start_addr().0;
             let shared = matches!(
                 page.frame,
@@ -1188,7 +1188,7 @@ impl Memory {
         }
         let end = addr
             .checked_add(len)
-            .filter(|v| *v <= USER_END)
+            .filter(|v| *v <= SIGNAL_RETURN)
             .ok_or(ENOMEM)?;
         let start = addr & !(PAGE_SIZE - 1);
         let end_aligned = end.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
@@ -1226,7 +1226,7 @@ impl Memory {
         }
         let end = addr
             .checked_add(len)
-            .filter(|v| *v <= USER_END)
+            .filter(|v| *v <= SIGNAL_RETURN)
             .ok_or(ENOMEM)?;
         let end_aligned = end.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
         if !self.is_range_covered(addr, end_aligned) {

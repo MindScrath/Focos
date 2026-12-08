@@ -964,7 +964,14 @@ impl Scheduler {
         let val_total = (val_sec as u64)
             .saturating_mul(1_000_000_000)
             .saturating_add(val_ns as u64);
-        let (proc_cpu_ns, thread_cpu_ns) = self.task_cpu_clocks_ns(task);
+        let owner_tid = task
+            .group_signals
+            .borrow()
+            .posix_timers
+            .get(&timerid)
+            .ok_or(EINVAL)?
+            .owner_tid;
+        let (proc_cpu_ns, thread_cpu_ns) = self.task_cpu_clocks_ns_for_tid(task, owner_tid);
         let (old_rem, old_iv) = {
             let mut g = task.group_signals.borrow_mut();
             let pt = g.posix_timers.get_mut(&timerid).ok_or(EINVAL)?;
@@ -997,7 +1004,8 @@ impl Scheduler {
         }
         drop(mem);
         // 若设置的绝对时间已到期，立即刷新投递。
-        let directed = task.update_timer(proc_cpu_ns, thread_cpu_ns);
+        let (cur_proc_ns, cur_thread_ns) = self.task_cpu_clocks_ns(task);
+        let directed = task.update_timer(cur_proc_ns, cur_thread_ns);
         self.dispatch_directed_timer_signals(directed);
         Ok(0)
     }
@@ -1008,9 +1016,17 @@ impl Scheduler {
         timerid: i32,
         curr_ptr: usize,
     ) -> Result<usize> {
-        let (proc_cpu_ns, thread_cpu_ns) = self.task_cpu_clocks_ns(task);
-        let directed = task.update_timer(proc_cpu_ns, thread_cpu_ns);
+        let (cur_proc_ns, cur_thread_ns) = self.task_cpu_clocks_ns(task);
+        let directed = task.update_timer(cur_proc_ns, cur_thread_ns);
         self.dispatch_directed_timer_signals(directed);
+        let owner_tid = task
+            .group_signals
+            .borrow()
+            .posix_timers
+            .get(&timerid)
+            .ok_or(EINVAL)?
+            .owner_tid;
+        let (proc_cpu_ns, thread_cpu_ns) = self.task_cpu_clocks_ns_for_tid(task, owner_tid);
         let (rem, iv) = {
             let g = task.group_signals.borrow();
             let pt = g.posix_timers.get(&timerid).ok_or(EINVAL)?;

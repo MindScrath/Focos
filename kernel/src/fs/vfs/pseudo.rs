@@ -491,6 +491,8 @@ const PROC_PID_DIR_BASE: u64 = 0x10000;
 const PROC_PID_STAT_BASE: u64 = 0x20000;
 const PROC_PID_STATUS_BASE: u64 = 0x30000;
 const PROC_PID_MOUNTS_BASE: u64 = 0x40000;
+const PROC_PID_MAPS_BASE: u64 = 0x50000;
+const PROC_PID_FD_BASE: u64 = 0x60000;
 const PROC_PID_LIMIT: u64 = 32768;
 const PROC_NGROUPS_LIMIT: usize = 65536;
 const PROC_PIPE_MAX_SZ: usize = 1024 * 1024;
@@ -579,8 +581,14 @@ impl ProcFs {
     fn is_dir_ino(ino: u64) -> bool {
         matches!(
             ino,
-            PROC_ROOT_INO | PROC_SYS_INO | PROC_SYS_KERNEL_INO | PROC_SYS_FS_INO | PROC_SELF_INO
+            PROC_ROOT_INO
+                | PROC_SYS_INO
+                | PROC_SYS_KERNEL_INO
+                | PROC_SYS_FS_INO
+                | PROC_SELF_INO
+                | PROC_SELF_FD_INO
         ) || (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&ino)
+            || (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&ino)
     }
 
     fn render_file(&self, ino: u64) -> Result<String, FsError> {
@@ -619,6 +627,16 @@ impl ProcFs {
                 || "Name:\tfocos\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nVmLck:\t0 kB\nThreads:\t1\n".into(),
                 |status| status.render_status(),
             )),
+            PROC_SELF_MAPS_INO => Ok(String::new()),
+            ino if (PROC_PID_MAPS_BASE + 1..=PROC_PID_MAPS_BASE + PROC_PID_LIMIT)
+                .contains(&ino) =>
+            {
+                let pid = ino - PROC_PID_MAPS_BASE;
+                if !self.provider.pid_exists(pid) {
+                    return Err(FsError::NotFound);
+                }
+                Ok(String::new())
+            }
             ino if (PROC_PID_STAT_BASE + 1..=PROC_PID_STAT_BASE + PROC_PID_LIMIT).contains(&ino) => {
                 let pid = ino - PROC_PID_STAT_BASE;
                 if let Some(status) = self.provider.pid_status(pid) {
@@ -690,6 +708,11 @@ impl Filesystem for ProcFs {
         {
             return Err(FsError::NotFound);
         }
+        if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&ino)
+            && !self.provider.pid_exists(ino - PROC_PID_FD_BASE)
+        {
+            return Err(FsError::NotFound);
+        }
         if Self::is_dir_ino(ino) {
             return Ok(Self::proc_meta(ino, NodeKind::Directory, 0o040555, 0));
         }
@@ -711,10 +734,21 @@ impl Filesystem for ProcFs {
         {
             return Err(FsError::NotFound);
         }
+        if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&parent)
+            && !self.provider.pid_exists(parent - PROC_PID_FD_BASE)
+        {
+            return Err(FsError::NotFound);
+        }
         let ino = match (parent, name) {
             (p, ".") => p,
             (PROC_ROOT_INO | PROC_SYS_INO | PROC_SELF_INO, "..") => PROC_ROOT_INO,
             (PROC_SYS_KERNEL_INO | PROC_SYS_FS_INO, "..") => PROC_SYS_INO,
+            (PROC_SELF_FD_INO, "..") => PROC_SELF_INO,
+            (p, "..")
+                if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                PROC_PID_DIR_BASE + (p - PROC_PID_FD_BASE)
+            }
             (p, "..")
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
             {
@@ -758,6 +792,8 @@ impl Filesystem for ProcFs {
                 };
             }
             (PROC_SELF_INO, "status") => PROC_SELF_STATUS_INO,
+            (PROC_SELF_INO, "maps") => PROC_SELF_MAPS_INO,
+            (PROC_SELF_INO, "fd") => PROC_SELF_FD_INO,
             (p, "stat")
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
             {
@@ -767,6 +803,16 @@ impl Filesystem for ProcFs {
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
             {
                 PROC_PID_STATUS_BASE + (p - PROC_PID_DIR_BASE)
+            }
+            (p, "maps")
+                if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                PROC_PID_MAPS_BASE + (p - PROC_PID_DIR_BASE)
+            }
+            (p, "fd")
+                if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                PROC_PID_FD_BASE + (p - PROC_PID_DIR_BASE)
             }
             _ => return Ok(None),
         };
@@ -825,6 +871,20 @@ impl Filesystem for ProcFs {
                 entry(PROC_SELF_MAPS_INO, NodeKind::RegularFile, "maps"),
                 entry(PROC_SELF_FD_INO, NodeKind::Directory, "fd"),
             ]),
+            PROC_SELF_FD_INO => Ok(vec![
+                entry(PROC_SELF_FD_INO, NodeKind::Directory, "."),
+                entry(PROC_SELF_INO, NodeKind::Directory, ".."),
+            ]),
+            p if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&p) => {
+                let pid = p - PROC_PID_FD_BASE;
+                if !self.provider.pid_exists(pid) {
+                    return Err(FsError::NotFound);
+                }
+                Ok(vec![
+                    entry(p, NodeKind::Directory, "."),
+                    entry(PROC_PID_DIR_BASE + pid, NodeKind::Directory, ".."),
+                ])
+            }
             p if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) => {
                 let pid = p - PROC_PID_DIR_BASE;
                 if !self.provider.pid_exists(pid) {
@@ -835,6 +895,8 @@ impl Filesystem for ProcFs {
                     entry(PROC_ROOT_INO, NodeKind::Directory, ".."),
                     entry(PROC_PID_STAT_BASE + pid, NodeKind::RegularFile, "stat"),
                     entry(PROC_PID_STATUS_BASE + pid, NodeKind::RegularFile, "status"),
+                    entry(PROC_PID_MAPS_BASE + pid, NodeKind::RegularFile, "maps"),
+                    entry(PROC_PID_FD_BASE + pid, NodeKind::Directory, "fd"),
                 ];
                 if self.provider.pid_mounts_text(pid).is_some() {
                     entries.push(entry(

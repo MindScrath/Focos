@@ -420,6 +420,7 @@ impl Scheduler {
                     let zeros = [0u8; 4096];
                     while cur < hole_end {
                         let chunk = (hole_end - cur).min(zeros.len() as u64) as usize;
+                        let chunk = clamp_fsize_write(task, cur, chunk)?;
                         let n = node
                             .write_at(cur, &zeros[..chunk])
                             .map_err(FsError::to_errno)?;
@@ -429,8 +430,12 @@ impl Scheduler {
                         modified = true;
                         task.files.mappings.wrote(node, cur, &zeros[..n]);
                         cur += n as u64;
+                        if cur >= fsize_limit(task) && cur < hole_end {
+                            return Err(fsize_exceeded(task));
+                        }
                     }
                 } else if end > size {
+                    check_fsize_truncate(task, node, end)?;
                     node.truncate(end).map_err(FsError::to_errno)?;
                     task.files.mappings.truncated(node, end);
                     modified = true;
@@ -731,6 +736,25 @@ impl Scheduler {
                 } else {
                     task.real_fs_creds()
                 };
+                let proc_text = path.proc_path.as_deref().unwrap_or(&path.name);
+                if task.is_proc_self_file_trailing_slash(proc_text, "/maps") {
+                    return Err(ENOTDIR);
+                }
+                if task.is_proc_self_suffix(proc_text, "/maps") {
+                    if c & usize::from(MAY_WRITE) != 0 {
+                        return Err(EROFS);
+                    }
+                    if c & usize::from(MAY_EXEC) != 0 {
+                        return Err(EACCES);
+                    }
+                    return Ok(Action::Return(0));
+                }
+                if task.is_proc_self_dir(proc_text, "/fd") {
+                    if c & usize::from(MAY_WRITE) != 0 {
+                        return Err(EROFS);
+                    }
+                    return Ok(Action::Return(0));
+                }
                 let info = volume.info_at_as(path.base(), &path.name, follow, &creds)?;
                 if c & usize::from(MAY_WRITE) != 0
                     && info.kind.writes_filesystem_data()
@@ -779,6 +803,9 @@ impl Scheduler {
             nr::OPENAT => {
                 let mut path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 let proc_text = path.proc_path.as_deref().unwrap_or(&path.name);
+                if task.is_proc_self_file_trailing_slash(proc_text, "/maps") {
+                    return Err(ENOTDIR);
+                }
                 if task.is_proc_self_suffix(proc_text, "/maps") {
                     let bytes = task.memory.borrow().format_maps().into_bytes();
                     let ino = 0x50000 + task.tgid as u64;
@@ -789,7 +816,7 @@ impl Scheduler {
                         c,
                     )?));
                 }
-                if task.is_proc_self_suffix(proc_text, "/fd") {
+                if task.is_proc_self_dir(proc_text, "/fd") {
                     let base_ino = 0x60000 + (task.tgid as u64) * 2048;
                     let mut entries = alloc::vec![
                         crate::fs::DirEntry {
@@ -1709,9 +1736,15 @@ impl Scheduler {
                 0
             }
             nr::SHMCTL => {
-                task.files
-                    .shm
-                    .shmctl(&task.memory.borrow(), a as i32, b, c, &task.creds)?
+                let memlock_limit = task.rlimits.borrow()[abi::RLIMIT_MEMLOCK][0];
+                task.files.shm.shmctl(
+                    &task.memory.borrow(),
+                    a as i32,
+                    b,
+                    c,
+                    &task.creds,
+                    memlock_limit,
+                )?
             }
             nr::SOCKETPAIR => {
                 if a != 1 {
@@ -2094,6 +2127,9 @@ impl Scheduler {
             };
         }
         let proc_text = path.proc_path.as_deref().unwrap_or(&path.name);
+        if task.is_proc_self_file_trailing_slash(proc_text, "/maps") {
+            return Err(ENOTDIR);
+        }
         if task.is_proc_self_suffix(proc_text, "/maps") {
             let size = task.memory.borrow().format_maps().len() as u64;
             return Ok(Metadata {
@@ -2111,7 +2147,7 @@ impl Scheduler {
                 ctime: 0,
             });
         }
-        if task.is_proc_self_suffix(proc_text, "/fd") {
+        if task.is_proc_self_dir(proc_text, "/fd") {
             return Ok(Metadata {
                 dev: 3,
                 ino: 0x60000 + (task.tgid as u64) * 2048,
@@ -3860,10 +3896,35 @@ fn handle_splice(
             }
             Err(e) => return Err(e),
         };
+        let mut to_write = got;
+        if let Ok(dst_node) = dst.node()
+            && dst_node.kind() == NodeKind::RegularFile
+            && fsize_limit(task) != u64::MAX
+        {
+            let offset = match off_out {
+                Some(offset) => offset,
+                None => write_offset(&dst, dst_node)?,
+            };
+            if total > 0 && offset >= fsize_limit(task) {
+                if !src.is_pipe() && off_in.is_none() {
+                    let _ = src.seek(-(got as i64), 1);
+                }
+                break;
+            }
+            match clamp_fsize_write(task, offset, got) {
+                Ok(n) => to_write = n,
+                Err(e) => {
+                    if !src.is_pipe() && off_in.is_none() {
+                        let _ = src.seek(-(got as i64), 1);
+                    }
+                    return Err(e);
+                }
+            }
+        }
         let write_res = if let Some(off) = off_out {
             let dst_node = dst.node().map_err(|_| EINVAL)?;
             dst_node
-                .write_at(off, &buf[..got])
+                .write_at(off, &buf[..to_write])
                 .map_err(FsError::to_errno)
                 .inspect(|&n| {
                     if dst_node.kind() == NodeKind::RegularFile {
@@ -3871,7 +3932,7 @@ fn handle_splice(
                     }
                 })
         } else {
-            dst.write(&buf[..got]).inspect(|&n| {
+            dst.write(&buf[..to_write]).inspect(|&n| {
                 if let Ok(dst_node) = dst.node()
                     && dst_node.kind() == NodeKind::RegularFile
                 {

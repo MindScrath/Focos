@@ -319,6 +319,14 @@ impl Task {
             == Some(self.tgid)
     }
 
+    fn is_proc_self_dir(&self, path: &str, suffix: &str) -> bool {
+        self.is_proc_self_suffix(path.trim_end_matches('/'), suffix)
+    }
+
+    fn is_proc_self_file_trailing_slash(&self, path: &str, suffix: &str) -> bool {
+        path.ends_with('/') && self.is_proc_self_suffix(path.trim_end_matches('/'), suffix)
+    }
+
     fn finish(&mut self, value: isize) {
         self.context.set_result(value);
         self.context.finish_syscall();
@@ -1255,10 +1263,25 @@ impl Scheduler {
     }
 
     pub(super) fn task_cpu_clocks_ns(&self, current: &Task) -> (u64, u64) {
+        self.task_cpu_clocks_ns_for_tid(current, current.pid)
+    }
+
+    pub(super) fn task_cpu_clocks_ns_for_tid(
+        &self,
+        current: &Task,
+        owner_tid: usize,
+    ) -> (u64, u64) {
         let sum = self.group_usage(current, false);
+        let thread_usage = if owner_tid == current.pid {
+            current.usage
+        } else {
+            self.live()
+                .find(|t| t.pid == owner_tid && t.tgid == current.tgid)
+                .map_or(Usage::default(), |t| t.usage)
+        };
         (
             signal::cpu_ticks_to_ns(sum.user.saturating_add(sum.system)),
-            signal::cpu_ticks_to_ns(current.usage.user.saturating_add(current.usage.system)),
+            signal::cpu_ticks_to_ns(thread_usage.user.saturating_add(thread_usage.system)),
         )
     }
 
@@ -1581,7 +1604,9 @@ impl Scheduler {
                             .usage
                             .system
                             .saturating_add(hal::read_time().wrapping_sub(trap_time));
-                        task.update_timer();
+                        let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
+                        let directed = task.update_timer(proc_ns, thread_ns);
+                        self.dispatch_directed_timer_signals(directed);
                         self.check_cpu_rlimit(&task, None);
                         if self.trace {
                             match &result {

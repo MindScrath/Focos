@@ -385,9 +385,10 @@ impl Epoll {
         }
         self.entries.values().any(|entry| {
             !entry.disabled
-                && entry.target.upgrade().is_some_and(|t| {
-                    t.is_console_input() || t.timer_deadline_ticks_depth(depth + 1).is_some()
-                })
+                && entry
+                    .target
+                    .upgrade()
+                    .is_some_and(|t| t.has_external_wakeup_depth(depth + 1))
         })
     }
 
@@ -533,19 +534,22 @@ impl OpenFile {
         }
     }
     pub fn has_external_wakeup(&self) -> bool {
+        self.has_external_wakeup_depth(0)
+    }
+    fn has_external_wakeup_depth(&self, depth: usize) -> bool {
+        if depth >= EPOLL_MAX_DEPTH {
+            return false;
+        }
         match &self.kind {
             Kind::Node(f) => f.readable() && f.console_io().is_some(),
             Kind::TimerFd(t) => t.borrow_mut().deadline_ticks().is_some(),
-            Kind::Epoll(e) => e.borrow().external_wakeup(0),
+            Kind::Epoll(e) => e.borrow().external_wakeup(depth),
             _ => false,
         }
     }
 
     pub fn path(&self) -> Option<&str> {
         self.any_node().ok().map(|node| node.path_hint())
-    }
-    pub fn is_console_input(&self) -> bool {
-        matches!(&self.kind, Kind::Node(f) if f.readable() && f.console_io().is_some())
     }
     pub fn pipe_space(&self) -> Option<Result<usize>> {
         let pipe = match &self.kind {
@@ -1013,6 +1017,10 @@ impl Fds {
         ino: u64,
         flags: usize,
     ) -> Result<usize> {
+        const O_DIRECTORY: usize = 0x10000;
+        if flags & O_DIRECTORY != 0 {
+            return Err(ENOTDIR);
+        }
         let acc = flags & 3;
         if acc != 0 {
             return Err(EACCES);

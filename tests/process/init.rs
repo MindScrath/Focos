@@ -3981,14 +3981,14 @@ fn check_pid1_proc_sysv_mknod_splice() {
         0
     );
 
-    // (e) EPOLLET 读空后再写不丢边沿；
+    // (e) EPOLLET 读空后再写不丢边沿（RV64 struct epoll_event 为 16 字节）；
     let ep = call(20, 0, 0, 0); // epoll_create1
     assert!(ep >= 0);
     let mut ep_p = [0i32; 2];
     assert_eq!(call(59, ep_p.as_mut_ptr() as usize, 0, 0), 0);
-    let mut ev_in = [0u8; 12];
+    let mut ev_in = [0u8; 16];
     ev_in[0..4].copy_from_slice(&(1u32 | (1u32 << 31)).to_le_bytes()); // EPOLLIN | EPOLLET
-    ev_in[4..12].copy_from_slice(&0x1234u64.to_le_bytes());
+    ev_in[8..16].copy_from_slice(&0x1234u64.to_le_bytes());
     assert_eq!(
         call6(
             21,
@@ -4004,10 +4004,14 @@ fn check_pid1_proc_sysv_mknod_splice() {
         0
     );
     assert_eq!(write(ep_p[1] as usize, b"a"), 1);
-    let mut ev_out = [0u8; 12];
+    let mut ev_out = [0u8; 16];
     assert_eq!(
         call6(22, [ep as usize, ev_out.as_mut_ptr() as usize, 1, 0, 0, 0]),
         1
+    );
+    assert_eq!(
+        u64::from_le_bytes(ev_out[8..16].try_into().unwrap()),
+        0x1234
     );
     let mut one = [0u8; 1];
     assert_eq!(read(ep_p[0] as usize, &mut one), 1);
@@ -4025,6 +4029,24 @@ fn check_pid1_proc_sysv_mknod_splice() {
     assert_eq!(call(57, ep as usize, 0, 0), 0);
     assert_eq!(call(57, ep_p[0] as usize, 0, 0), 0);
     assert_eq!(call(57, ep_p[1] as usize, 0, 0), 0);
+
+    // (e2) /proc/self 目录项、末尾斜杠、O_DIRECTORY 与 faccessat 一致性；
+    assert_eq!(
+        open_at(AT_FDCWD, b"/proc/self/maps\0", 0x10000, 0),
+        -20 // O_DIRECTORY -> ENOTDIR
+    );
+    assert_eq!(open_at(AT_FDCWD, b"/proc/self/maps/\0", 0, 0), -20);
+    let fd_slash = open_at(AT_FDCWD, b"/proc/self/fd/\0", 0x10000, 0);
+    assert!(fd_slash >= 0);
+    assert_eq!(call(57, fd_slash as usize, 0, 0), 0);
+    assert_eq!(
+        call(48, AT_FDCWD, b"/proc/self/fd/\0".as_ptr() as usize, 5),
+        0 // R_OK | X_OK
+    );
+    assert_eq!(
+        call(48, AT_FDCWD, b"/proc/self/maps\0".as_ptr() as usize, 4),
+        0 // R_OK
+    );
 
     // (f) F_SETPIPE_SZ 负数 EINVAL、0 夹到单页、root 可超 pipe-max-size；
     let mut sz_p = [0i32; 2];
@@ -4082,6 +4104,7 @@ fn check_pid1_proc_sysv_mknod_splice() {
         assert_eq!(call(195, 0, 13, ds.as_mut_ptr() as usize), -13);
         assert!(call(195, 0, 15, ds.as_mut_ptr() as usize) >= 0);
         assert_eq!(call(195, shmid as usize, 0, 0), -1);
+        assert_eq!(call(195, (-1isize) as usize, 11, 0), -22); // SHM_LOCK invalid shmid -> EINVAL
         exit(0);
     }
     assert_eq!(wait(child), 0);

@@ -192,6 +192,7 @@ impl ShmTable {
         cmd: usize,
         buf: usize,
         creds: &Creds,
+        memlock_limit: usize,
     ) -> Result<usize> {
         let mut inner = self.inner.borrow_mut();
         let cmd = cmd & !0x100; // 忽略 IPC_64 兼容标志
@@ -245,18 +246,27 @@ impl ShmTable {
                 Ok(inner.segments.len().saturating_sub(1))
             }
             SHM_LOCK => {
-                if creds.euid != 0 {
+                let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
+                if !seg.perm.is_owner(creds.euid) {
                     return Err(EPERM);
                 }
-                let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
+                if creds.euid != 0 {
+                    if memlock_limit == 0 {
+                        return Err(EPERM);
+                    }
+                    let bytes = seg.frames.len().saturating_mul(PAGE_SIZE);
+                    if bytes > memlock_limit {
+                        return Err(ENOMEM);
+                    }
+                }
                 seg.perm.mode |= SHM_LOCKED;
                 Ok(0)
             }
             SHM_UNLOCK => {
-                if creds.euid != 0 {
+                let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
+                if !seg.perm.is_owner(creds.euid) {
                     return Err(EPERM);
                 }
-                let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
                 seg.perm.mode &= !SHM_LOCKED;
                 Ok(0)
             }
