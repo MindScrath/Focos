@@ -925,7 +925,7 @@ impl Scheduler {
             limit
         };
         if !vm {
-            task.files.shm.on_fork(&memory.borrow());
+            task.files.shm.on_fork(&memory.borrow(), pid);
         }
         self.next_pid = next;
         let mount_ns = if new_mount_ns {
@@ -1302,7 +1302,9 @@ impl Scheduler {
             task.dead_threads.borrow_mut().leader_status = Some(status);
         }
         if Rc::strong_count(&task.memory) == 1 {
-            task.files.shm.detach_all(&mut task.memory.borrow_mut());
+            task.files
+                .shm
+                .detach_all(&mut task.memory.borrow_mut(), task.tgid);
         }
         let peer = |t: &&Task| t.tgid == task.tgid;
         let survivor = self
@@ -1401,12 +1403,8 @@ impl Scheduler {
 
     fn run(&mut self) -> Result<i32> {
         loop {
-            let wrote = self.wake(None);
+            while self.wake(None) {}
             let Some(mut task) = self.ready.pop_front() else {
-                // 晚扫描的写者可能刚填入数据，先让所有读者重新检查一次。
-                if wrote {
-                    continue;
-                }
                 if !self.blocked.iter().any(|(task, w)| {
                     if task.group_signals.borrow().stopped {
                         task.stopped_wake_timer_deadline(|tid| self.live().any(|t| t.pid == tid))
@@ -1871,7 +1869,9 @@ pub unsafe fn run(
     let ready = core::iter::from_fn(|| sched.ready.pop_front());
     for task in ready.chain(sched.blocked.drain(..).map(|(task, _)| task)) {
         if Rc::strong_count(&task.memory) == 1 {
-            task.files.shm.detach_all(&mut task.memory.borrow_mut());
+            task.files
+                .shm
+                .detach_all(&mut task.memory.borrow_mut(), task.tgid);
         }
     }
     sched.zombies.clear();

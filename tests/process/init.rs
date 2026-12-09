@@ -6801,6 +6801,7 @@ fn check_sysv_ipc() {
         0
     );
     assert_ne!(shds.shm_perm.mode & 0o1000, 0); // SHM_DEST
+    assert_eq!(shds.shm_perm.key, 0); // IPC_RMID 清 key 为 IPC_PRIVATE
     assert_eq!(call(NR_SHMGET, skey, 4096, 0o600), -2); // ENOENT
     let addr2 = call(NR_SHMAT, shmid as usize, 0, 0);
     assert!(addr2 > 0);
@@ -6816,4 +6817,354 @@ fn check_sysv_ipc() {
         ),
         -22
     ); // 已彻底回收
+
+    // 4. 边界回归：cmd=0x100 拒 EINVAL、IPC_SET 拒 u32::MAX、MSG_COPY、阻塞后收紧权限不踢错、
+    //    ipcperms 0o100 与 EACCES 优先、semtimedop 校验顺序与大 tv_sec、shm exit dtime 与跨段 SHM_LOCK。
+    const MSG_COPY: usize = 0o40000;
+    let q_edge = call(NR_MSGGET, 0x51a0_0004usize, IPC_CREAT | 0o600, 0);
+    assert!(q_edge > 0);
+    // cmd = 0x100 不得剥离为 IPC_RMID
+    assert_eq!(call(NR_MSGCTL, q_edge as usize, 0x100, 0), -22);
+    let mut bad_mds = Msqid64Ds::default();
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            q_edge as usize,
+            IPC_STAT,
+            (&mut bad_mds as *mut Msqid64Ds) as usize
+        ),
+        0
+    );
+    bad_mds.msg_perm.uid = u32::MAX;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            q_edge as usize,
+            IPC_SET,
+            (&bad_mds as *const Msqid64Ds) as usize
+        ),
+        -22
+    );
+    // MSG_COPY 校验与非破坏性按索引读取
+    let mc1 = MsgBuf16 {
+        mtype: 11,
+        mtext: *b"copy-first\0\0\0\0\0\0",
+    };
+    let mc2 = MsgBuf16 {
+        mtype: 22,
+        mtext: *b"copy-second\0\0\0\0\0",
+    };
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                q_edge as usize,
+                (&mc1 as *const MsgBuf16) as usize,
+                10,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                q_edge as usize,
+                (&mc2 as *const MsgBuf16) as usize,
+                11,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    let mut cbuf = MsgBuf16 {
+        mtype: 0,
+        mtext: [0; 16],
+    };
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                0,
+                MSG_COPY,
+                0,
+            ]
+        ),
+        -22
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                0,
+                MSG_COPY | IPC_NOWAIT | MSG_EXCEPT,
+                0,
+            ]
+        ),
+        -22
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                1,
+                MSG_COPY | IPC_NOWAIT,
+                0,
+            ]
+        ),
+        11
+    );
+    assert_eq!(cbuf.mtype, 22);
+    assert_eq!(&cbuf.mtext[..11], b"copy-second");
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                2,
+                MSG_COPY | IPC_NOWAIT,
+                0,
+            ]
+        ),
+        -42
+    ); // ENOMSG
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            q_edge as usize,
+            IPC_STAT,
+            (&mut bad_mds as *mut Msqid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(bad_mds.msg_qnum, 2); // MSG_COPY 未消耗消息
+    // 消费两条消息后验证：非 root 阻塞在 msgrcv 期间 root 收紧权限为 0o000，唤醒仍成功
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                0,
+                IPC_NOWAIT,
+                0,
+            ]
+        ),
+        10
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                0,
+                IPC_NOWAIT,
+                0,
+            ]
+        ),
+        11
+    );
+    bad_mds.msg_perm.mode = 0o666;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            q_edge as usize,
+            IPC_SET,
+            (&bad_mds as *const Msqid64Ds) as usize
+        ),
+        0
+    );
+    let mut p_perm = [-1i32; 2];
+    assert_eq!(call(59, p_perm.as_mut_ptr() as usize, 0, 0), 0);
+    let perm_waiter = fork();
+    if perm_waiter == 0 {
+        call(57, p_perm[0] as usize, 0, 0);
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        // 既有对象检 0o100 位返 EACCES
+        assert_eq!(call(NR_MSGGET, 0x51a0_0004usize, 0o100, 0), -13);
+        assert_eq!(write(p_perm[1] as usize, b"P"), 1);
+        call(57, p_perm[1] as usize, 0, 0);
+        let mut r = MsgBuf16 {
+            mtype: 0,
+            mtext: [0; 16],
+        };
+        assert_eq!(
+            syscall(
+                NR_MSGRCV,
+                [
+                    q_edge as usize,
+                    (&mut r as *mut MsgBuf16) as usize,
+                    16,
+                    11,
+                    0,
+                    0
+                ]
+            ),
+            10
+        );
+        assert_eq!(&r.mtext[..10], b"copy-first");
+        exit(0);
+    }
+    call(57, p_perm[1] as usize, 0, 0);
+    assert_eq!(read(p_perm[0] as usize, &mut tok), 1);
+    call(57, p_perm[0] as usize, 0, 0);
+    for _ in 0..8 {
+        call(124, 0, 0, 0);
+    }
+    bad_mds.msg_perm.mode = 0o000;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            q_edge as usize,
+            IPC_SET,
+            (&bad_mds as *const Msqid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                q_edge as usize,
+                (&mc1 as *const MsgBuf16) as usize,
+                10,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(wait(perm_waiter), 0);
+    assert_eq!(call(NR_MSGCTL, q_edge as usize, IPC_RMID, 0), 0);
+
+    // semop(-1, NULL, 1) -> EINVAL，semtimedop bad_ts 先于 NULL sops -> EINVAL，大 tv_sec 不报 EOVERFLOW，cmd=0x100 -> EINVAL
+    let s_edge = call(NR_SEMGET, 0x51a0_0005usize, 1, IPC_CREAT | 0o600);
+    assert!(s_edge > 0);
+    assert_eq!(call(NR_SEMOP, (-1isize) as usize, 0, 1), -22);
+    let bad_ts = Timespec {
+        tv_sec: -1,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        syscall(
+            NR_SEMTIMEDOP,
+            [
+                s_edge as usize,
+                0,
+                1,
+                (&bad_ts as *const Timespec) as usize,
+                0,
+                0,
+            ]
+        ),
+        -22
+    );
+    let huge_ts = Timespec {
+        tv_sec: i64::MAX,
+        tv_nsec: 0,
+    };
+    let op_wait0 = [SemBuf {
+        sem_num: 0,
+        sem_op: 0,
+        sem_flg: 0,
+    }];
+    assert_eq!(
+        syscall(
+            NR_SEMTIMEDOP,
+            [
+                s_edge as usize,
+                op_wait0.as_ptr() as usize,
+                1,
+                (&huge_ts as *const Timespec) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_edge as usize, 0, 0x100, 0, 0, 0]),
+        -22
+    );
+    // 非 root semget(key, 超大 nsems, 0o400) 优先返 EACCES 而非 EINVAL
+    let sem_perm_child = fork();
+    if sem_perm_child == 0 {
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        assert_eq!(call(NR_SEMGET, 0x51a0_0005usize, 10, 0o400), -13);
+        exit(0);
+    }
+    assert_eq!(wait(sem_perm_child), 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_edge as usize, 0, IPC_RMID, 0, 0, 0]),
+        0
+    );
+
+    // shm：exit(0) 更新 dtime/lpid、shmget EACCES 优先于 size>seg.size、cmd=0x100 -> EINVAL、跨段 SHM_LOCK 累计 RLIMIT_MEMLOCK
+    let sh_edge = call(NR_SHMGET, 0x51a0_0006usize, 4096, IPC_CREAT | 0o600);
+    assert!(sh_edge > 0);
+    assert_eq!(call(NR_SHMCTL, sh_edge as usize, 0x100, 0), -22);
+    let sh_exit_child = fork();
+    if sh_exit_child == 0 {
+        let a = call(NR_SHMAT, sh_edge as usize, 0, 0);
+        assert!(a > 0);
+        exit(0);
+    }
+    assert_eq!(wait(sh_exit_child), 0);
+    let mut sh_after = Shmid64Ds::default();
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            sh_edge as usize,
+            IPC_STAT,
+            (&mut sh_after as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(sh_after.shm_lpid, sh_exit_child as i32);
+    assert_eq!(sh_after.shm_nattch, 0);
+    let sh_lock_child = fork();
+    if sh_lock_child == 0 {
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        // 无权限叠加超大 size 优先返 EACCES
+        assert_eq!(call(NR_SHMGET, 0x51a0_0006usize, 8192, 0o400), -13);
+        // RLIMIT_MEMLOCK = 4096 时，两段 4 KiB shm 仅能锁定一段，重复锁同一段成功，锁第二段返 ENOMEM
+        let lim = [4096usize, 4096usize];
+        assert_eq!(syscall(261, [0, 8, lim.as_ptr() as usize, 0, 0, 0]), 0);
+        let s1 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+        let s2 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+        assert!(s1 > 0 && s2 > 0);
+        assert_eq!(call(NR_SHMCTL, s1 as usize, SHM_LOCK, 0), 0);
+        assert_eq!(call(NR_SHMCTL, s1 as usize, SHM_LOCK, 0), 0);
+        assert_eq!(call(NR_SHMCTL, s2 as usize, SHM_LOCK, 0), -12); // ENOMEM
+        assert_eq!(call(NR_SHMCTL, s1 as usize, SHM_UNLOCK, 0), 0);
+        assert_eq!(call(NR_SHMCTL, s2 as usize, SHM_LOCK, 0), 0);
+        assert_eq!(call(NR_SHMCTL, s1 as usize, IPC_RMID, 0), 0);
+        assert_eq!(call(NR_SHMCTL, s2 as usize, IPC_RMID, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(sh_lock_child), 0);
+    assert_eq!(call(NR_SHMCTL, sh_edge as usize, IPC_RMID, 0), 0);
 }

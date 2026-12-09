@@ -22,6 +22,7 @@ const IPC_INFO: usize = 3;
 
 const MSG_NOERROR: usize = 0o10000;
 const MSG_EXCEPT: usize = 0o20000;
+const MSG_COPY: usize = 0o40000;
 const MSG_STAT: usize = 11;
 const MSG_INFO: usize = 12;
 const MSG_STAT_ANY: usize = 13;
@@ -49,7 +50,13 @@ const SEMMNS: usize = 32000;
 const SEMOPM: usize = 500;
 
 fn now_secs() -> i64 {
-    (super::runtime::realtime_ns().unwrap_or(0) / 1_000_000_000) as i64
+    let ns = super::runtime::realtime_ns().unwrap_or_else(super::runtime::monotonic_ns);
+    (ns / 1_000_000_000) as i64
+}
+
+/// 按 Linux `ipcperms()` 规则提取 `msgget`/`semget`/`shmget` 请求的权限位（含 `0o111`）。
+pub(super) fn ipc_req_mode(flg: usize) -> u16 {
+    (((flg & 0o700) >> 6) | ((flg & 0o070) >> 3) | (flg & 0o007)) as u16
 }
 
 /// RV64 Linux `struct ipc64_perm`（`include/uapi/asm-generic/ipcbuf.h`，48 字节）。
@@ -665,7 +672,7 @@ impl SysvIpcTable {
             if msgflg & (IPC_CREAT | IPC_EXCL) == (IPC_CREAT | IPC_EXCL) {
                 return Err(EEXIST);
             }
-            let req = (((msgflg & 0o600) >> 6) | ((msgflg & 0o060) >> 3) | (msgflg & 0o006)) as u16;
+            let req = ipc_req_mode(msgflg);
             if req != 0 {
                 q.perm.check_perm(creds, req)?;
             }
@@ -720,7 +727,9 @@ impl SysvIpcTable {
             .msg_queues
             .get_mut(&msqid)
             .ok_or(if from_wait { EIDRM } else { EINVAL })?;
-        q.perm.check_perm(creds, 0o2)?;
+        if !from_wait {
+            q.perm.check_perm(creds, 0o2)?;
+        }
         if q.cbytes.saturating_add(data.len()) > q.qbytes
             || q.messages.len().saturating_add(1) > q.qbytes
         {
@@ -729,6 +738,7 @@ impl SysvIpcTable {
         let mut owned = Vec::new();
         owned.try_reserve_exact(data.len()).map_err(|_| ENOMEM)?;
         owned.extend_from_slice(data);
+        q.messages.try_reserve(1).map_err(|_| ENOMEM)?;
         q.cbytes += owned.len();
         q.messages.push_back(MsgEntry { mtype, data: owned });
         q.stime = now_secs();
@@ -777,14 +787,31 @@ impl SysvIpcTable {
         if msqid < 0 || msgsz > isize::MAX as usize {
             return Err(EINVAL);
         }
+        let msg_copy = msgflg & MSG_COPY != 0;
+        if msg_copy && (msgflg & IPC_NOWAIT == 0 || msgflg & MSG_EXCEPT != 0) {
+            return Err(EINVAL);
+        }
         let mut inner = self.inner.borrow_mut();
         let q = inner
             .msg_queues
             .get_mut(&msqid)
             .ok_or(if from_wait { EIDRM } else { EINVAL })?;
-        q.perm.check_perm(creds, 0o4)?;
-        let Some(idx) = q.find_msg_index(msgtyp, msgflg) else {
-            return Ok(None);
+        if !from_wait {
+            q.perm.check_perm(creds, 0o4)?;
+        }
+        let idx = if msg_copy {
+            let Ok(i) = usize::try_from(msgtyp) else {
+                return Ok(None);
+            };
+            if i >= q.messages.len() {
+                return Ok(None);
+            }
+            i
+        } else {
+            let Some(i) = q.find_msg_index(msgtyp, msgflg) else {
+                return Ok(None);
+            };
+            i
         };
         let msg_len = q.messages[idx].data.len();
         if msg_len > msgsz && msgflg & MSG_NOERROR == 0 {
@@ -802,10 +829,12 @@ impl SysvIpcTable {
                 &q.messages[idx].data[..copy_len],
             )?;
         }
-        let removed = q.messages.remove(idx).unwrap();
-        q.cbytes = q.cbytes.saturating_sub(removed.data.len());
-        q.rtime = now_secs();
-        q.lrpid = pid as i32;
+        if !msg_copy {
+            let removed = q.messages.remove(idx).unwrap();
+            q.cbytes = q.cbytes.saturating_sub(removed.data.len());
+            q.rtime = now_secs();
+            q.lrpid = pid as i32;
+        }
         Ok(Some(copy_len))
     }
 
@@ -818,7 +847,7 @@ impl SysvIpcTable {
         creds: &Creds,
     ) -> Result<usize> {
         let mut inner = self.inner.borrow_mut();
-        let cmd = cmd & !0x100;
+        let cmd = (cmd as u32) as usize;
         match cmd {
             IPC_RMID => {
                 let q = inner.msg_queues.get(&msqid).ok_or(EINVAL)?;
@@ -850,6 +879,9 @@ impl SysvIpcTable {
                 let q = inner.msg_queues.get_mut(&msqid).ok_or(EINVAL)?;
                 if !q.perm.is_owner(creds.euid) {
                     return Err(EPERM);
+                }
+                if ds.msg_perm.uid == u32::MAX || ds.msg_perm.gid == u32::MAX {
+                    return Err(EINVAL);
                 }
                 let new_qbytes = ds.msg_qbytes as usize;
                 if new_qbytes > MSGMNB && creds.euid != 0 {
@@ -908,12 +940,12 @@ impl SysvIpcTable {
             if semflg & (IPC_CREAT | IPC_EXCL) == (IPC_CREAT | IPC_EXCL) {
                 return Err(EEXIST);
             }
-            if nsems as usize > set.sems.len() {
-                return Err(EINVAL);
-            }
-            let req = (((semflg & 0o600) >> 6) | ((semflg & 0o060) >> 3) | (semflg & 0o006)) as u16;
+            let req = ipc_req_mode(semflg);
             if req != 0 {
                 set.perm.check_perm(creds, req)?;
+            }
+            if nsems as usize > set.sems.len() {
+                return Err(EINVAL);
             }
             return Ok(set.id as usize);
         }
@@ -1007,7 +1039,7 @@ impl SysvIpcTable {
         if need_write {
             req |= 0o2;
         }
-        if req != 0 {
+        if !from_wait && req != 0 {
             set.perm.check_perm(creds, req)?;
         }
 
@@ -1098,7 +1130,7 @@ impl SysvIpcTable {
         zcnt: usize,
     ) -> Result<usize> {
         let mut inner = self.inner.borrow_mut();
-        let cmd = cmd & !0x100;
+        let cmd = (cmd as u32) as usize;
         match cmd {
             IPC_RMID => {
                 let set = inner.sem_sets.get(&semid).ok_or(EINVAL)?;
@@ -1130,6 +1162,9 @@ impl SysvIpcTable {
                 let set = inner.sem_sets.get_mut(&semid).ok_or(EINVAL)?;
                 if !set.perm.is_owner(creds.euid) {
                     return Err(EPERM);
+                }
+                if ds.sem_perm.uid == u32::MAX || ds.sem_perm.gid == u32::MAX {
+                    return Err(EINVAL);
                 }
                 set.perm.uid = ds.sem_perm.uid;
                 set.perm.gid = ds.sem_perm.gid;

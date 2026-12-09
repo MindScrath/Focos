@@ -2,7 +2,7 @@
 use super::Creds;
 use super::error::*;
 use super::memory::Memory;
-use super::sysv_ipc::{IpcPerm, ShmInfo, ShmInfo64, Shmid64Ds};
+use super::sysv_ipc::{IpcPerm, ShmInfo, ShmInfo64, Shmid64Ds, ipc_req_mode};
 use crate::mm::{self, FrameTracker, PAGE_SIZE};
 use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
 use core::cell::RefCell;
@@ -38,10 +38,12 @@ struct ShmSegment {
     atime: i64,
     dtime: i64,
     ctime: i64,
+    locked_uid: Option<u32>,
 }
 
 fn now_secs() -> i64 {
-    (super::runtime::realtime_ns().unwrap_or(0) / 1_000_000_000) as i64
+    let ns = super::runtime::realtime_ns().unwrap_or_else(super::runtime::monotonic_ns);
+    (ns / 1_000_000_000) as i64
 }
 
 #[derive(Default)]
@@ -75,12 +77,12 @@ impl ShmTable {
             if shmflg & (IPC_CREAT | IPC_EXCL) == (IPC_CREAT | IPC_EXCL) {
                 return Err(EEXIST);
             }
-            if size > seg.size {
-                return Err(EINVAL);
-            }
-            let req = (((shmflg & 0o600) >> 6) | ((shmflg & 0o060) >> 3) | (shmflg & 0o006)) as u16;
+            let req = ipc_req_mode(shmflg);
             if req != 0 {
                 seg.perm.check_perm(creds, req)?;
+            }
+            if size > seg.size {
+                return Err(EINVAL);
             }
             return Ok(seg.id as usize);
         }
@@ -126,6 +128,7 @@ impl ShmTable {
                 atime: 0,
                 dtime: 0,
                 ctime: now_secs(),
+                locked_uid: None,
             },
         );
         Ok(id as usize)
@@ -172,7 +175,7 @@ impl ShmTable {
         };
         memory.unmap_shm_ranges(&ranges);
         let extra = memory.take_detached_shm();
-        self.release_ids(&extra);
+        self.release_ids(&extra, pid);
         let mut inner = self.inner.borrow_mut();
         let remove = if let Some(seg) = inner.segments.get_mut(&shmid) {
             seg.nattach = seg.nattach.saturating_sub(1);
@@ -198,7 +201,7 @@ impl ShmTable {
         memlock_limit: usize,
     ) -> Result<usize> {
         let mut inner = self.inner.borrow_mut();
-        let cmd = cmd & !0x100; // 忽略 IPC_64 兼容标志
+        let cmd = (cmd as u32) as usize;
         match cmd {
             IPC_RMID => {
                 let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
@@ -207,6 +210,7 @@ impl ShmTable {
                 }
                 seg.marked_remove = true;
                 seg.perm.mode |= SHM_DEST;
+                seg.perm.key = IPC_PRIVATE;
                 if seg.nattach == 0 {
                     inner.segments.remove(&shmid);
                 }
@@ -252,20 +256,38 @@ impl ShmTable {
                 Ok(inner.segments.len().saturating_sub(1))
             }
             SHM_LOCK => {
+                let already_locked_bytes: usize = inner
+                    .segments
+                    .values()
+                    .filter(|s| s.locked_uid == Some(creds.euid))
+                    .map(|s| s.frames.len().saturating_mul(PAGE_SIZE))
+                    .fold(0usize, usize::saturating_add);
                 let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
                 if !seg.perm.is_owner(creds.euid) {
                     return Err(EPERM);
+                }
+                if seg.perm.mode & SHM_LOCKED != 0 {
+                    return Ok(0);
                 }
                 if creds.euid != 0 {
                     if memlock_limit == 0 {
                         return Err(EPERM);
                     }
+                    let vmlck = memory
+                        .locked_bytes_counter()
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                        as usize;
                     let bytes = seg.frames.len().saturating_mul(PAGE_SIZE);
-                    if bytes > memlock_limit {
+                    if already_locked_bytes
+                        .saturating_add(vmlck)
+                        .saturating_add(bytes)
+                        > memlock_limit
+                    {
                         return Err(ENOMEM);
                     }
                 }
                 seg.perm.mode |= SHM_LOCKED;
+                seg.locked_uid = Some(creds.euid);
                 Ok(0)
             }
             SHM_UNLOCK => {
@@ -274,6 +296,7 @@ impl ShmTable {
                     return Err(EPERM);
                 }
                 seg.perm.mode &= !SHM_LOCKED;
+                seg.locked_uid = None;
                 Ok(0)
             }
             IPC_SET => {
@@ -283,6 +306,9 @@ impl ShmTable {
                 let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
                 if !seg.perm.is_owner(creds.euid) {
                     return Err(EPERM);
+                }
+                if ds.shm_perm.uid == u32::MAX || ds.shm_perm.gid == u32::MAX {
+                    return Err(EINVAL);
                 }
                 seg.perm.uid = ds.shm_perm.uid;
                 seg.perm.gid = ds.shm_perm.gid;
@@ -310,23 +336,29 @@ impl ShmTable {
         memory.write(buf, &ds.to_bytes())
     }
 
-    pub fn on_fork(&self, memory: &Memory) {
+    pub fn on_fork(&self, memory: &Memory, pid: usize) {
         let mut inner = self.inner.borrow_mut();
+        let mut now = None;
         for shmid in memory.shm_attached_ids() {
             if let Some(seg) = inner.segments.get_mut(&shmid) {
                 seg.nattach = seg.nattach.saturating_add(1);
+                seg.lpid = pid;
+                seg.atime = *now.get_or_insert_with(now_secs);
             }
         }
     }
 
-    pub fn release_ids(&self, shmids: &[i32]) {
+    pub fn release_ids(&self, shmids: &[i32], pid: usize) {
         if shmids.is_empty() {
             return;
         }
         let mut inner = self.inner.borrow_mut();
+        let now = now_secs();
         for &shmid in shmids {
             let remove = if let Some(seg) = inner.segments.get_mut(&shmid) {
                 seg.nattach = seg.nattach.saturating_sub(1);
+                seg.lpid = pid;
+                seg.dtime = now;
                 seg.marked_remove && seg.nattach == 0
             } else {
                 false
@@ -337,10 +369,10 @@ impl ShmTable {
         }
     }
 
-    pub fn detach_all(&self, memory: &mut Memory) {
+    pub fn detach_all(&self, memory: &mut Memory, pid: usize) {
         let mut shmids = memory.take_detached_shm();
         shmids.extend(memory.drain_shm_attachments());
-        self.release_ids(&shmids);
+        self.release_ids(&shmids, pid);
     }
 
     pub fn clear_all(&self) {

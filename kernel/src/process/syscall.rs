@@ -1593,14 +1593,29 @@ impl Scheduler {
                 .msgctl(&task.memory.borrow(), a as i32, b, c, &task.creds)?,
             nr::SEMGET => self.sysv.semget(a as i32, b as i32, c, &task.creds)?,
             nr::SEMOP | nr::SEMTIMEDOP => {
-                let ops = self.sysv.read_semops(&task.memory.borrow(), b, c)?;
                 let deadline = if number == nr::SEMTIMEDOP && d != 0 {
-                    let ticks =
-                        super::signal::timespec(&task.memory.borrow(), d, self.timer.frequency)?;
+                    let mut raw = [0u8; abi::Timespec::SIZE];
+                    task.memory.borrow().read(d, &mut raw)?;
+                    let ns = abi::Timespec::from_bytes(&raw)
+                        .checked_nonneg_ns()
+                        .ok_or(EINVAL)?;
+                    let ticks = (u128::from(ns) * u128::from(self.timer.frequency))
+                        .div_ceil(1_000_000_000)
+                        .min(u128::from(u64::MAX)) as u64;
                     Some(hal::read_time().saturating_add(ticks))
                 } else {
                     None
                 };
+                if c == 0 {
+                    return Err(EINVAL);
+                }
+                if c > 500 {
+                    return Err(E2BIG);
+                }
+                if (a as i32) < 0 {
+                    return Err(EINVAL);
+                }
+                let ops = self.sysv.read_semops(&task.memory.borrow(), b, c)?;
                 if let super::sysv_ipc::SemOpOutcome::Blocked { num, for_zero } = self
                     .sysv
                     .try_semop(a as i32, &ops, &task.creds, task.tgid, false)?
@@ -1698,7 +1713,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.files.shm.release_ids(&detached);
+                task.files.shm.release_ids(&detached, task.tgid);
                 result
             }
             nr::MUNMAP => {
@@ -1707,7 +1722,7 @@ impl Scheduler {
                     mem.munmap(a, b)?;
                     mem.take_detached_shm()
                 };
-                task.files.shm.release_ids(&detached);
+                task.files.shm.release_ids(&detached, task.tgid);
                 task.files.mappings.reap()?;
                 0
             }
@@ -1719,7 +1734,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.files.shm.release_ids(&detached);
+                task.files.shm.release_ids(&detached, task.tgid);
                 let _ = task.files.mappings.reap();
                 result?
             }
@@ -1792,7 +1807,9 @@ impl Scheduler {
                 task.clear_posix_timers();
                 task.robust_list = 0;
                 if Rc::strong_count(&task.memory) == 1 {
-                    task.files.shm.detach_all(&mut task.memory.borrow_mut());
+                    task.files
+                        .shm
+                        .detach_all(&mut task.memory.borrow_mut(), task.tgid);
                 }
                 task.memory = Rc::new(RefCell::new(program.memory));
                 let _ = task.files.mappings.reap();
@@ -1841,7 +1858,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.files.shm.release_ids(&detached);
+                task.files.shm.release_ids(&detached, task.tgid);
                 // 即使其他 inode 的延迟写回失败，已经安装的映射仍需返回给调用者。
                 let _ = task.files.mappings.reap();
                 result?
