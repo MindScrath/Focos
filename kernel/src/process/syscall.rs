@@ -1613,9 +1613,15 @@ impl Scheduler {
                     return Err(E2BIG);
                 }
                 let ops = self.sysv.read_semops(&task.memory.borrow(), b, c)?;
-                if let super::sysv_ipc::SemOpOutcome::Blocked { num, for_zero } = self
-                    .sysv
-                    .try_semop(a as i32, &ops, &task.creds, task.tgid, false)?
+                if let super::sysv_ipc::SemOpOutcome::Blocked { num, for_zero } =
+                    self.sysv.try_semop(
+                        a as i32,
+                        &ops,
+                        &task.creds,
+                        task.tgid,
+                        *task.sem_undo_id,
+                        false,
+                    )?
                 {
                     if deadline.is_some_and(|dl| hal::read_time() >= dl) {
                         return Err(EAGAIN);

@@ -259,7 +259,7 @@ impl ShmTable {
                 let already_locked_bytes: usize = inner
                     .segments
                     .values()
-                    .filter(|s| s.locked_uid == Some(creds.euid))
+                    .filter(|s| s.locked_uid == Some(creds.uid))
                     .map(|s| s.frames.len().saturating_mul(PAGE_SIZE))
                     .fold(0usize, usize::saturating_add);
                 let seg = inner.segments.get_mut(&shmid).ok_or(EINVAL)?;
@@ -279,7 +279,7 @@ impl ShmTable {
                     }
                 }
                 seg.perm.mode |= SHM_LOCKED;
-                seg.locked_uid = Some(creds.euid);
+                seg.locked_uid = Some(creds.uid);
                 Ok(0)
             }
             SHM_UNLOCK => {

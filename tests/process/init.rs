@@ -7167,4 +7167,151 @@ fn check_sysv_ipc() {
     }
     assert_eq!(wait(sh_lock_child), 0);
     assert_eq!(call(NR_SHMCTL, sh_edge as usize, IPC_RMID, 0), 0);
+
+    // 5. Codex 评审 3 项回归：CLONE_SYSVSEM 共享 SEM_UNDO、0200 混合 semop 仅检写权限、SHM_LOCK 按 ruid 累计。
+    let s_share = call(NR_SEMGET, 0, 1, IPC_CREAT | 0o600);
+    assert!(s_share > 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_share as usize, 0, SEM_SETVAL, 1, 0, 0]),
+        0
+    );
+    let holder = fork();
+    if holder == 0 {
+        // CLONE_SYSVSEM (0x40000) | SIGCHLD (17)
+        let sub = call(220, 0x40000 | 17, 0, 0);
+        assert!(sub >= 0);
+        if sub == 0 {
+            let dec = [SemBuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: SEM_UNDO,
+            }];
+            assert_eq!(
+                call(NR_SEMOP, s_share as usize, dec.as_ptr() as usize, 1),
+                0
+            );
+            exit(0);
+        }
+        assert_eq!(wait(sub), 0);
+        // 共享撤销表仍有存活持有者，子进程退出后信号量必须保持为 0
+        assert_eq!(
+            syscall(NR_SEMCTL, [s_share as usize, 0, SEM_GETVAL, 0, 0, 0]),
+            0
+        );
+        exit(0);
+    }
+    assert_eq!(wait(holder), 0);
+    // 最后一个持有者退出后才回滚恢复为 1
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_share as usize, 0, SEM_GETVAL, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_share as usize, 0, IPC_RMID, 0, 0, 0]),
+        0
+    );
+
+    // 非 root 仅 0200 写权限：混合 [+1, -1, 0] 成功，纯 [0] 返 EACCES
+    let w_child = fork();
+    if w_child == 0 {
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        let sw = call(NR_SEMGET, 0, 1, IPC_CREAT | 0o200);
+        assert!(sw > 0);
+        let mix = [
+            SemBuf {
+                sem_num: 0,
+                sem_op: 1,
+                sem_flg: 0,
+            },
+            SemBuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: 0,
+            },
+            SemBuf {
+                sem_num: 0,
+                sem_op: 0,
+                sem_flg: 0,
+            },
+        ];
+        assert_eq!(call(NR_SEMOP, sw as usize, mix.as_ptr() as usize, 3), 0);
+        let only_zero = [SemBuf {
+            sem_num: 0,
+            sem_op: 0,
+            sem_flg: 0,
+        }];
+        assert_eq!(
+            call(NR_SEMOP, sw as usize, only_zero.as_ptr() as usize, 1),
+            -13
+        );
+        assert_eq!(syscall(NR_SEMCTL, [sw as usize, 0, IPC_RMID, 0, 0, 0]), 0);
+        exit(0);
+    }
+    assert_eq!(wait(w_child), 0);
+
+    // 同真实 UID (1000)、不同有效 UID (1001 vs 1002) 跨段 SHM_LOCK 共享 4096 额度
+    let ruid_s1 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+    let ruid_s2 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+    assert!(ruid_s1 > 0 && ruid_s2 > 0);
+    let mut ds1 = Shmid64Ds::default();
+    let mut ds2 = Shmid64Ds::default();
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            ruid_s1 as usize,
+            IPC_STAT,
+            (&mut ds1 as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            ruid_s2 as usize,
+            IPC_STAT,
+            (&mut ds2 as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    ds1.shm_perm.uid = 1001;
+    ds2.shm_perm.uid = 1002;
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            ruid_s1 as usize,
+            IPC_SET,
+            (&ds1 as *const Shmid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            ruid_s2 as usize,
+            IPC_SET,
+            (&ds2 as *const Shmid64Ds) as usize
+        ),
+        0
+    );
+    let lock_e1 = fork();
+    if lock_e1 == 0 {
+        let lim = [4096usize, 4096usize];
+        assert_eq!(syscall(261, [0, 8, lim.as_ptr() as usize, 0, 0, 0]), 0);
+        assert_eq!(call(147, 1000, 1001, 1000), 0); // setresuid(1000, 1001, 1000)
+        assert_eq!(call(NR_SHMCTL, ruid_s1 as usize, SHM_LOCK, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(lock_e1), 0);
+    let lock_e2 = fork();
+    if lock_e2 == 0 {
+        let lim = [4096usize, 4096usize];
+        assert_eq!(syscall(261, [0, 8, lim.as_ptr() as usize, 0, 0, 0]), 0);
+        assert_eq!(call(147, 1000, 1002, 1000), 0); // setresuid(1000, 1002, 1000)
+        assert_eq!(call(NR_SHMCTL, ruid_s2 as usize, SHM_LOCK, 0), -12); // 同 ruid 超额 ENOMEM
+        exit(0);
+    }
+    assert_eq!(wait(lock_e2), 0);
+    assert_eq!(call(NR_SHMCTL, ruid_s1 as usize, IPC_RMID, 0), 0);
+    assert_eq!(call(NR_SHMCTL, ruid_s2 as usize, IPC_RMID, 0), 0);
 }

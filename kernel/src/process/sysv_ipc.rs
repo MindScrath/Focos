@@ -601,7 +601,7 @@ struct SemSet {
     otime: i64,
     ctime: i64,
     sems: Vec<SemEntry>,
-    /// 按进程 TGID 记录每个信号量的 SEM_UNDO 累计调整值。
+    /// 按共享撤销列表 ID（随 `CLONE_SYSVSEM` 引用计数共享）记录每个信号量的 `SEM_UNDO` 累计调整值。
     undo: BTreeMap<usize, Vec<i32>>,
 }
 
@@ -1013,6 +1013,7 @@ impl SysvIpcTable {
         ops: &[SemBuf],
         creds: &Creds,
         tgid: usize,
+        undo_id: usize,
         from_wait: bool,
     ) -> Result<SemOpOutcome> {
         let mut inner = self.inner.borrow_mut();
@@ -1021,32 +1022,24 @@ impl SysvIpcTable {
             .get_mut(&semid)
             .ok_or(if from_wait { EIDRM } else { EINVAL })?;
         let mut need_write = false;
-        let mut need_read = false;
         for op in ops {
             if usize::from(op.sem_num) >= set.sems.len() {
                 return Err(EFBIG);
             }
             if op.sem_op != 0 {
                 need_write = true;
-            } else {
-                need_read = true;
             }
         }
-        let mut req = 0u16;
-        if need_read {
-            req |= 0o4;
-        }
-        if need_write {
-            req |= 0o2;
-        }
-        if !from_wait && req != 0 {
+        // Linux `do_semtimedop` 按整批操作是否存在非零改动二选一：有改动检写权限(0o2)，否则检读权限(0o4)。
+        let req = if need_write { 0o2 } else { 0o4 };
+        if !from_wait {
             set.perm.check_perm(creds, req)?;
         }
 
         // 先在临时副本上验证全部操作，保证原子性。
         let mut vals: Vec<i32> = set.sems.iter().map(|s| s.val).collect();
         let mut undo_delta: Vec<i32> = vec![0; set.sems.len()];
-        let existing_undo = set.undo.get(&tgid);
+        let existing_undo = set.undo.get(&undo_id);
         for op in ops {
             let idx = usize::from(op.sem_num);
             let cur = vals[idx];
@@ -1106,7 +1099,7 @@ impl SysvIpcTable {
         if undo_delta.iter().any(|&d| d != 0) {
             let entry = set
                 .undo
-                .entry(tgid)
+                .entry(undo_id)
                 .or_insert_with(|| vec![0; set.sems.len()]);
             for (slot, delta) in entry.iter_mut().zip(undo_delta) {
                 *slot += delta;
@@ -1259,13 +1252,13 @@ impl SysvIpcTable {
         }
     }
 
-    /// 进程退出时应用其登记的所有 `SEM_UNDO` 调整值。
-    pub fn on_process_exit(&self, tgid: usize) {
+    /// 共享同一 `SEM_UNDO` 撤销表的最后一个任务退出时应用其登记的所有调整值。
+    pub fn on_undo_exit(&self, undo_id: usize, tgid: usize) {
         let mut inner = self.inner.borrow_mut();
         let mut updated = false;
         let mut now = 0i64;
         for set in inner.sem_sets.values_mut() {
-            if let Some(adjusts) = set.undo.remove(&tgid) {
+            if let Some(adjusts) = set.undo.remove(&undo_id) {
                 let mut set_changed = false;
                 for (sem, adj) in set.sems.iter_mut().zip(adjusts) {
                     if adj != 0 {

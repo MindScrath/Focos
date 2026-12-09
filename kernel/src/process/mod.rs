@@ -182,6 +182,7 @@ struct Task {
     pdeathsig: i32,
     dumpable: u8,
     no_new_privs: bool,
+    sem_undo_id: Rc<usize>,
     usage: Usage,
     children_usage: Usage,
 }
@@ -696,10 +697,14 @@ impl Scheduler {
                         }
                     }
                     Wait::SemOp(p) => {
-                        match self
-                            .sysv
-                            .try_semop(p.semid, &p.ops, &task.creds, task.tgid, true)
-                        {
+                        match self.sysv.try_semop(
+                            p.semid,
+                            &p.ops,
+                            &task.creds,
+                            task.tgid,
+                            *task.sem_undo_id,
+                            true,
+                        ) {
                             Ok(sysv_ipc::SemOpOutcome::Done) => {
                                 wrote = true;
                                 task.finish(0);
@@ -1002,6 +1007,11 @@ impl Scheduler {
             pdeathsig: 0,
             dumpable: task.dumpable,
             no_new_privs: task.no_new_privs,
+            sem_undo_id: if flags & SYSVSEM != 0 {
+                task.sem_undo_id.clone()
+            } else {
+                Rc::new(pid)
+            },
             usage: Usage::default(),
             children_usage: Usage::default(),
         };
@@ -1290,6 +1300,9 @@ impl Scheduler {
             };
             let Some(member) = member else { break };
             self.end_thread(&member);
+            if Rc::strong_count(&member.sem_undo_id) == 1 {
+                self.sysv.on_undo_exit(*member.sem_undo_id, member.tgid);
+            }
         }
     }
 
@@ -1298,6 +1311,9 @@ impl Scheduler {
             self.end_peers(task.tgid);
         }
         self.end_thread(&task);
+        if Rc::strong_count(&task.sem_undo_id) == 1 {
+            self.sysv.on_undo_exit(*task.sem_undo_id, task.tgid);
+        }
         if task.pid == task.tgid {
             task.dead_threads.borrow_mut().leader_status = Some(status);
         }
@@ -1331,7 +1347,6 @@ impl Scheduler {
             return None;
         }
         task.files.locks.release_pid(task.tgid);
-        self.sysv.on_process_exit(task.tgid);
         let status = if whole_group {
             status
         } else {
@@ -1858,6 +1873,7 @@ pub unsafe fn run(
         pdeathsig: 0,
         dumpable,
         no_new_privs: false,
+        sem_undo_id: Rc::new(1),
         usage: Usage::default(),
         children_usage: Usage::default(),
     };
