@@ -2323,8 +2323,11 @@ fn io(
         };
         return Pending::Write(op).start(task, frequency);
     }
-    if file.is_eventfd() {
+    if file.is_eventfd() || file.is_timerfd() {
         if write {
+            if file.is_timerfd() {
+                return Err(EINVAL);
+            }
             let op = EventFdWrite {
                 file: file.clone(),
                 vectors: vectors.into_owned(),
@@ -2339,22 +2342,7 @@ fn io(
             vectors: vectors.into_owned(),
             total: len,
             vectored,
-            index: 0,
-            read: 0,
-        };
-        return Pending::FdRead(op).start(task, frequency);
-    }
-    if file.is_timerfd() {
-        if write {
-            return Err(EINVAL);
-        }
-        let op = FdRead {
-            file: file.clone(),
-            vectors: vectors.into_owned(),
-            total: len,
-            vectored,
-            index: 0,
-            read: 0,
+            progress: 0,
         };
         return Pending::FdRead(op).start(task, frequency);
     }
@@ -2401,18 +2389,19 @@ fn io(
 }
 
 /// eventfd / timerfd 阻塞读：直接持有 `Rc<OpenFile>`，免疫阻塞期间其他线程 `close`/`dup2` 替换 fd 号。
+/// 对齐 Linux 6.18 `eventfd_read` / `timerfd_read_iter`：按总长度校验，一次调用最多取一次 8 字节计数；
+/// 确认就绪后先消费计数再复制到用户缓冲，目标无效返回 `EFAULT` 时计数已消耗。
 pub(super) struct FdRead {
     file: Rc<OpenFile>,
     vectors: Vec<(usize, usize)>,
     total: usize,
     vectored: bool,
-    index: usize,
-    read: usize,
+    progress: usize,
 }
 
 impl FdRead {
-    pub(super) fn read_bytes(&self) -> usize {
-        self.read
+    pub(super) fn progress(&self) -> usize {
+        self.progress
     }
 
     pub(super) fn external_wakeup(&self) -> bool {
@@ -2425,119 +2414,35 @@ impl FdRead {
 
     pub(super) fn advance(&mut self, task: &mut Task) -> Result<Option<usize>> {
         let nonblocking = self.file.flags() & NONBLOCK != 0;
+        if self.vectored && self.total == 0 {
+            return Ok(Some(0));
+        }
+        if self.total < 8 {
+            return Err(EINVAL);
+        }
+        if !self.file.read_ready() {
+            return if nonblocking { Err(EAGAIN) } else { Ok(None) };
+        }
+        let mut raw = [0u8; 8];
+        let n = match self.file.read(&mut raw) {
+            Ok(n) => n,
+            Err(EAGAIN) => return if nonblocking { Err(EAGAIN) } else { Ok(None) },
+            Err(e) => return Err(e),
+        };
+        self.progress += n;
         let mem = task.memory.borrow();
-        if self.file.is_eventfd() {
-            // Linux 5.10+ eventfd 实现了 read_iter：向量总长为 0 返回 0；其余校验总长 >= 8，未就绪先返回 EAGAIN/阻塞再检目标页。
-            if self.vectored && self.total == 0 {
-                return Ok(Some(0));
+        let mut copied = 0usize;
+        for &(addr, size) in &self.vectors {
+            if copied == n {
+                break;
             }
-            if self.total < 8 {
-                return Err(EINVAL);
-            }
-            if !self.file.read_ready() {
-                return if nonblocking { Err(EAGAIN) } else { Ok(None) };
-            }
-            let mut rem = 8usize;
-            for &(addr, size) in &self.vectors {
-                if rem == 0 {
-                    break;
-                }
-                let n = size.min(rem);
-                if n > 0 {
-                    mem.check(addr, n, true)?;
-                    rem -= n;
-                }
-            }
-            let mut raw = [0u8; 8];
-            return match self.file.read(&mut raw) {
-                Ok(n) => {
-                    let mut copied = 0usize;
-                    for &(addr, size) in &self.vectors {
-                        if copied == n {
-                            break;
-                        }
-                        let count = size.min(n - copied);
-                        if count > 0 {
-                            mem.write(addr, &raw[copied..copied + count])?;
-                            copied += count;
-                        }
-                    }
-                    self.read += n;
-                    Ok(Some(self.read))
-                }
-                Err(EAGAIN) => {
-                    if nonblocking {
-                        Err(EAGAIN)
-                    } else {
-                        Ok(None)
-                    }
-                }
-                Err(e) => Err(e),
-            };
-        }
-        // timerfd 逐段 readv：向量调用跳过 0 长度段，每段 >= 8 校验后先判就绪再检目标页，段内短读立即返回。
-        while self.index < self.vectors.len() {
-            let (addr, size) = self.vectors[self.index];
-            if self.vectored && size == 0 {
-                self.index += 1;
-                continue;
-            }
-            if size < 8 {
-                return if self.read > 0 {
-                    Ok(Some(self.read))
-                } else {
-                    Err(EINVAL)
-                };
-            }
-            if !self.file.read_ready() {
-                return if nonblocking {
-                    if self.read > 0 {
-                        Ok(Some(self.read))
-                    } else {
-                        Err(EAGAIN)
-                    }
-                } else {
-                    Ok(None)
-                };
-            }
-            if let Err(e) = mem.check(addr, 8, true) {
-                return if self.read > 0 {
-                    Ok(Some(self.read))
-                } else {
-                    Err(e)
-                };
-            }
-            let mut raw = [0u8; 8];
-            match self.file.read(&mut raw) {
-                Ok(n) => {
-                    mem.write(addr, &raw[..n])?;
-                    self.read += n;
-                    self.index += 1;
-                    if n < size {
-                        return Ok(Some(self.read));
-                    }
-                }
-                Err(EAGAIN) => {
-                    return if nonblocking {
-                        if self.read > 0 {
-                            Ok(Some(self.read))
-                        } else {
-                            Err(EAGAIN)
-                        }
-                    } else {
-                        Ok(None)
-                    };
-                }
-                Err(e) => {
-                    return if self.read > 0 {
-                        Ok(Some(self.read))
-                    } else {
-                        Err(e)
-                    };
-                }
+            let count = size.min(n - copied);
+            if count > 0 {
+                mem.write(addr, &raw[copied..copied + count])?;
+                copied += count;
             }
         }
-        Ok(Some(self.read))
+        Ok(Some(n))
     }
 }
 

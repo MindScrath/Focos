@@ -2159,6 +2159,7 @@ fn check_event_timer_epoll_posix_timers() {
     ];
     assert_eq!(call(66, efd_io as usize, iov_w0_8.as_ptr() as usize, 2), 8);
     assert_eq!(call(62, efd_io as usize, 0, 0), 0); // lseek -> 0 (noop_llseek)
+    assert_eq!(call(62, efd_io as usize, 0, 99), -22); // 非法 whence -> EINVAL
     assert_eq!(call6(67, [efd_io as usize, 0, 8, 0, 0, 0]), -29); // pread64 -> ESPIPE
     assert_eq!(call6(68, [efd_io as usize, 0, 8, 0, 0, 0]), -29); // pwrite64 -> ESPIPE
     let empty_efd = call(19, 0, 0x800 | 0x80000, 0);
@@ -2166,6 +2167,11 @@ fn check_event_timer_epoll_posix_timers() {
     assert_eq!(call(63, empty_efd as usize, 0, 8), -11); // 非阻塞空 eventfd read(NULL, 8) -> EAGAIN
     assert_eq!(call(63, empty_efd as usize, 0, 0), -22); // 标量 read(efd, NULL, 0) -> EINVAL
     assert_eq!(call(65, empty_efd as usize, 0, 0), 0); // 向量 readv(efd, NULL, 0) -> 0
+    // 计数为 1 的非阻塞 eventfd 读无效地址返回 EFAULT 且已消费计数，重读返回 EAGAIN。
+    assert_eq!(write(empty_efd as usize, &1u64.to_le_bytes()), 8);
+    assert_eq!(call(63, empty_efd as usize, 0, 8), -14); // EFAULT
+    let mut efd_chk = [0u8; 8];
+    assert_eq!(read(empty_efd as usize, &mut efd_chk), -11); // EAGAIN
     assert_eq!(call(57, empty_efd as usize, 0, 0), 0);
 
     // 页尾 8 字节 + 下一页 PROT_NONE，read(efd/tfd, page_end - 8, 16) 应成功返回 8。
@@ -2204,12 +2210,95 @@ fn check_event_timer_epoll_posix_timers() {
         ),
         0
     );
-    assert_eq!(call(65, tf_tail as usize, iov_r4.as_ptr() as usize, 2), -22); // timerfd readv([4B, 4B]) -> EINVAL
+    // Linux 6.18 timerfd_read_iter 按总长校验：readv([4B, 4B]) 成功返回 8 并分散写出。
+    r4a = [0; 4];
+    r4b = [0; 4];
+    assert_eq!(call(65, tf_tail as usize, iov_r4.as_ptr() as usize, 2), 8);
+    joined[..4].copy_from_slice(&r4a);
+    joined[4..].copy_from_slice(&r4b);
+    assert!(u64::from_le_bytes(joined) >= 1);
     assert_eq!(call(62, tf_tail as usize, 0, 0), 0); // lseek(tfd) -> 0
+    assert_eq!(call(62, tf_tail as usize, 0, 99), -22); // 非法 whence -> EINVAL
     assert_eq!(call6(68, [tf_tail as usize, 0, 8, 0, 0, 0]), -29); // pwrite64(tfd) -> ESPIPE
+    // 重置到期后测试页尾 8B read(tfd, tail_ptr, 16) 返回 8。
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_tail as usize,
+                1,
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
     assert_eq!(call(63, tf_tail as usize, tail_ptr, 16), 8);
     assert!(unsafe { core::ptr::read_unaligned(tail_ptr as *const u64) } >= 1);
     assert_eq!(call(63, tf_tail as usize, 0, 8), -11); // 未到期非阻塞 timerfd read(NULL, 8) -> EAGAIN
+    // 已到期非阻塞单次 timerfd 读无效地址返回 EFAULT 且已消费计数，重读返回 EAGAIN。
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_tail as usize,
+                1,
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(call(63, tf_tail as usize, 0, 8), -14); // EFAULT
+    let mut tf_chk = [0u8; 8];
+    assert_eq!(read(tf_tail as usize, &mut tf_chk), -11); // EAGAIN
+    // 阻塞式单次 timerfd 调 readv([8B, 8B]) 应只取一次到期计数返回 8，不得阻塞等待第二次到期。
+    let tf_blk = call(85, 1, 0x80000, 0); // blocking
+    assert!(tf_blk >= 0);
+    let blk_spec = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 3_000_000,
+        },
+    };
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_blk as usize,
+                0,
+                (&blk_spec as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut tr8a = [0u8; 8];
+    let mut tr8b = [0xcc; 8];
+    let iov_tr8 = [
+        IoVec {
+            base: tr8a.as_mut_ptr() as usize,
+            len: 8,
+        },
+        IoVec {
+            base: tr8b.as_mut_ptr() as usize,
+            len: 8,
+        },
+    ];
+    assert_eq!(call(65, tf_blk as usize, iov_tr8.as_ptr() as usize, 2), 8);
+    assert!(u64::from_le_bytes(tr8a) >= 1);
+    assert_eq!(tr8b, [0xcc; 8]);
+    assert_eq!(call(57, tf_blk as usize, 0, 0), 0);
     assert_eq!(call(215, guard_map, 8192, 0), 0);
     assert_eq!(call(57, tf_tail as usize, 0, 0), 0);
     assert_eq!(call(57, efd_io as usize, 0, 0), 0);
@@ -2774,6 +2863,7 @@ fn check_event_timer_epoll_posix_timers() {
     ); // nest_tf2 到期必须唤醒外层 EPOLLET，不漏通知也不假死锁
     // 新增曾有过 I/O 但当前未就绪的 efd 以及删除它，均不得触发外层 EPOLLET 假唤醒。
     assert_eq!(call(62, outer_ep as usize, 0, 0), 0); // lseek(epfd) -> 0
+    assert_eq!(call(62, outer_ep as usize, 0, 99), -22); // 非法 whence -> EINVAL
     assert_eq!(call6(67, [outer_ep as usize, 0, 8, 0, 0, 0]), -29); // pread64(epfd) -> ESPIPE
     assert_eq!(call6(68, [outer_ep as usize, 0, 8, 0, 0, 0]), -29); // pwrite64(epfd) -> ESPIPE
     let used_efd = call(19, 1, 0x800 | 0x80000, 0);

@@ -1081,9 +1081,9 @@ impl OpenFile {
         if self.is_path_only() {
             return Err(EBADF);
         }
-        // Linux eventfd / timerfd / epoll 均使用 noop_llseek，返回 0。
+        // Linux eventfd / timerfd / epoll 均使用 noop_llseek，入口仍校验 whence <= SEEK_MAX (4)。
         if self.is_anon_fd() {
-            return Ok(0);
+            return if whence <= 4 { Ok(0) } else { Err(EINVAL) };
         }
         let f = self.node().map_err(|_| ESPIPE)?;
         let pos = match whence {

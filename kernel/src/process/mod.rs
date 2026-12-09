@@ -404,7 +404,7 @@ impl Pending {
         match self {
             Self::Write(write) => write.written(),
             Self::EventFdWrite(write) => write.written(),
-            Self::FdRead(read) => read.read_bytes(),
+            Self::FdRead(read) => read.progress(),
             Self::Poll(_) | Self::Epoll(_) => 0,
         }
     }
