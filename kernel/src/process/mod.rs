@@ -383,6 +383,7 @@ impl Wait {
             Self::Futex(f) => f.deadline.is_some(),
             Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
             Self::Read(fd) => fds.get(*fd).is_ok_and(|f| f.has_external_wakeup()),
+            Self::Pending(Pending::FdRead(read)) => read.external_wakeup(),
             Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
             Self::Pending(Pending::Epoll(epoll)) => epoll.external_wakeup(),
             _ => false,
@@ -393,6 +394,7 @@ impl Wait {
 enum Pending {
     Write(syscall::PipeWrite),
     EventFdWrite(syscall::EventFdWrite),
+    FdRead(syscall::FdRead),
     Poll(poll::WaitSet),
     Epoll(poll::EpollWait),
 }
@@ -402,6 +404,7 @@ impl Pending {
         match self {
             Self::Write(write) => write.written(),
             Self::EventFdWrite(write) => write.written(),
+            Self::FdRead(read) => read.read_bytes(),
             Self::Poll(_) | Self::Epoll(_) => 0,
         }
     }
@@ -409,6 +412,7 @@ impl Pending {
         match self {
             Self::Write(write) => write.advance(task),
             Self::EventFdWrite(write) => write.advance(task),
+            Self::FdRead(read) => read.advance(task),
             Self::Poll(poll) => poll.advance(task, frequency),
             Self::Epoll(epoll) => epoll.advance(task),
         }
@@ -1356,6 +1360,7 @@ impl Scheduler {
                                         .get(*fd)
                                         .ok()
                                         .and_then(|f| f.timer_deadline_ticks()),
+                                    Wait::Pending(Pending::FdRead(r)) => r.deadline(),
                                     Wait::Pending(Pending::Poll(p)) => {
                                         p.deadline_with_fds(&task.fds)
                                     }

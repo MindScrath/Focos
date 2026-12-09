@@ -2327,95 +2327,27 @@ fn io(
             };
             return Pending::EventFdWrite(op).start(task, frequency);
         }
-        // Linux 5.10+ eventfd 实现了 read_iter：单次读校验总长 >= 8 并跨 iovec 写出 8 字节。
-        if len < 8 {
-            return Err(EINVAL);
-        }
-        let mem = task.memory.borrow();
-        let mut rem = 8usize;
-        for &(addr, size) in vectors.iter() {
-            if rem == 0 {
-                break;
-            }
-            let n = size.min(rem);
-            if n > 0 {
-                mem.check(addr, n, true)?;
-                rem -= n;
-            }
-        }
-        let mut raw = [0u8; 8];
-        match file.read(&mut raw) {
-            Ok(n) => {
-                let mut copied = 0usize;
-                for &(addr, size) in vectors.iter() {
-                    if copied == n {
-                        break;
-                    }
-                    let count = size.min(n - copied);
-                    if count > 0 {
-                        mem.write(addr, &raw[copied..copied + count])?;
-                        copied += count;
-                    }
-                }
-                return Ok(Action::Return(n));
-            }
-            Err(EAGAIN) => {
-                return if file.flags() & NONBLOCK != 0 {
-                    Err(EAGAIN)
-                } else {
-                    Ok(Action::Block(Wait::Read(fd)))
-                };
-            }
-            Err(e) => return Err(e),
-        }
+        let op = FdRead {
+            file: file.clone(),
+            vectors: vectors.into_owned(),
+            total: len,
+            index: 0,
+            read: 0,
+        };
+        return Pending::FdRead(op).start(task, frequency);
     }
     if file.is_timerfd() {
         if write {
             return Err(EINVAL);
         }
-        let mut done = 0usize;
-        let mem = task.memory.borrow();
-        for &(addr, size) in vectors.iter() {
-            if size < 8 {
-                return if done > 0 {
-                    Ok(Action::Return(done))
-                } else {
-                    Err(EINVAL)
-                };
-            }
-            if let Err(e) = mem.check(addr, 8, true) {
-                return if done > 0 {
-                    Ok(Action::Return(done))
-                } else {
-                    Err(e)
-                };
-            }
-            let mut raw = [0u8; 8];
-            match file.read(&mut raw) {
-                Ok(n) => {
-                    mem.write(addr, &raw[..n])?;
-                    done += n;
-                }
-                Err(EAGAIN) => {
-                    if done > 0 {
-                        return Ok(Action::Return(done));
-                    }
-                    return if file.flags() & NONBLOCK != 0 {
-                        Err(EAGAIN)
-                    } else {
-                        Ok(Action::Block(Wait::Read(fd)))
-                    };
-                }
-                Err(e) => {
-                    return if done > 0 {
-                        Ok(Action::Return(done))
-                    } else {
-                        Err(e)
-                    };
-                }
-            }
-        }
-        return Ok(Action::Return(done));
+        let op = FdRead {
+            file: file.clone(),
+            vectors: vectors.into_owned(),
+            total: len,
+            index: 0,
+            read: 0,
+        };
+        return Pending::FdRead(op).start(task, frequency);
     }
     file.check_io_request(write, len)?;
     let mem = task.memory.borrow();
@@ -2457,6 +2389,125 @@ fn io(
         n
     };
     Ok(Action::Return(n))
+}
+
+/// eventfd / timerfd 阻塞读：直接持有 `Rc<OpenFile>`，免疫阻塞期间其他线程 `close`/`dup2` 替换 fd 号。
+pub(super) struct FdRead {
+    file: Rc<OpenFile>,
+    vectors: Vec<(usize, usize)>,
+    total: usize,
+    index: usize,
+    read: usize,
+}
+
+impl FdRead {
+    pub(super) fn read_bytes(&self) -> usize {
+        self.read
+    }
+
+    pub(super) fn external_wakeup(&self) -> bool {
+        self.file.has_external_wakeup()
+    }
+
+    pub(super) fn deadline(&self) -> Option<u64> {
+        self.file.timer_deadline_ticks()
+    }
+
+    pub(super) fn advance(&mut self, task: &mut Task) -> Result<Option<usize>> {
+        let nonblocking = self.file.flags() & NONBLOCK != 0;
+        let mem = task.memory.borrow();
+        if self.file.is_eventfd() {
+            // Linux 5.10+ eventfd 实现了 read_iter：单次读校验总长 >= 8 并跨 iovec 写出 8 字节。
+            if self.total < 8 {
+                return Err(EINVAL);
+            }
+            let mut rem = 8usize;
+            for &(addr, size) in &self.vectors {
+                if rem == 0 {
+                    break;
+                }
+                let n = size.min(rem);
+                if n > 0 {
+                    mem.check(addr, n, true)?;
+                    rem -= n;
+                }
+            }
+            let mut raw = [0u8; 8];
+            return match self.file.read(&mut raw) {
+                Ok(n) => {
+                    let mut copied = 0usize;
+                    for &(addr, size) in &self.vectors {
+                        if copied == n {
+                            break;
+                        }
+                        let count = size.min(n - copied);
+                        if count > 0 {
+                            mem.write(addr, &raw[copied..copied + count])?;
+                            copied += count;
+                        }
+                    }
+                    self.read += n;
+                    Ok(Some(self.read))
+                }
+                Err(EAGAIN) => {
+                    if nonblocking {
+                        Err(EAGAIN)
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+        }
+        // timerfd 逐段 readv：每段 >= 8 校验先于内存校验，仅检查前 8 字节，段内短读立即返回。
+        while self.index < self.vectors.len() {
+            let (addr, size) = self.vectors[self.index];
+            if size < 8 {
+                return if self.read > 0 {
+                    Ok(Some(self.read))
+                } else {
+                    Err(EINVAL)
+                };
+            }
+            if let Err(e) = mem.check(addr, 8, true) {
+                return if self.read > 0 {
+                    Ok(Some(self.read))
+                } else {
+                    Err(e)
+                };
+            }
+            let mut raw = [0u8; 8];
+            match self.file.read(&mut raw) {
+                Ok(n) => {
+                    mem.write(addr, &raw[..n])?;
+                    self.read += n;
+                    self.index += 1;
+                    if n < size {
+                        return Ok(Some(self.read));
+                    }
+                }
+                Err(EAGAIN) => {
+                    return if nonblocking {
+                        if self.read > 0 {
+                            Ok(Some(self.read))
+                        } else {
+                            Err(EAGAIN)
+                        }
+                    } else {
+                        Ok(None)
+                    };
+                }
+                Err(e) => {
+                    return if self.read > 0 {
+                        Ok(Some(self.read))
+                    } else {
+                        Err(e)
+                    };
+                }
+            }
+        }
+        Ok(Some(self.read))
+    }
 }
 
 /// eventfd 逐段 8 字节写入（对齐 Linux `do_loop_readv_writev` + `eventfd_write`），

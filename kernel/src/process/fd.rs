@@ -362,10 +362,8 @@ impl Epoll {
             let disable = deliver != 0 && entry.events & EPOLLONESHOT != 0;
             updates.push((key, ready, read_gen, write_gen, disable));
             if deliver != 0 {
-                out.push(super::abi::EpollEvent::new(
-                    deliver as u16 as u32,
-                    entry.data,
-                ));
+                // EPOLLET 用边沿决定是否投递，一旦投递须写出完整的当前就绪掩码 ready。
+                out.push(super::abi::EpollEvent::new(ready as u16 as u32, entry.data));
                 if out.len() >= maxevents {
                     break;
                 }
@@ -938,9 +936,8 @@ impl OpenFile {
                     return Err(EAGAIN);
                 }
                 e.count += val;
-                if val > 0 {
-                    e.read_gen = e.read_gen.wrapping_add(1);
-                }
+                // Linux eventfd_write 每次成功写入（含写入 0）均唤醒等待队列并推进读通知代数。
+                e.read_gen = e.read_gen.wrapping_add(1);
                 Ok(8)
             }
             Kind::TimerFd(_) | Kind::Epoll(_) => Err(EINVAL),

@@ -2133,6 +2133,22 @@ fn check_event_timer_epoll_posix_timers() {
     assert_eq!(call(65, efd_io as usize, iov_r8.as_ptr() as usize, 2), 8);
     assert_eq!(u64::from_le_bytes(r8a), 1);
     assert_eq!(r8b, [0xaa; 8]);
+    // 剩余计数为 3：readv([16B, 8B]) 应仅返回 8 且只扣减 1 次信号量计数（剩 2）。
+    let mut r16 = [0u8; 16];
+    let mut r8c = [0xbb; 8];
+    let iov_r16_8 = [
+        IoVec {
+            base: r16.as_mut_ptr() as usize,
+            len: 16,
+        },
+        IoVec {
+            base: r8c.as_mut_ptr() as usize,
+            len: 8,
+        },
+    ];
+    assert_eq!(call(65, efd_io as usize, iov_r16_8.as_ptr() as usize, 2), 8);
+    assert_eq!(u64::from_le_bytes(r16[..8].try_into().unwrap()), 1);
+    assert_eq!(r8c, [0xbb; 8]);
 
     // 页尾 8 字节 + 下一页 PROT_NONE，read(efd/tfd, page_end - 8, 16) 应成功返回 8。
     let guard_map = call6(222, [0, 8192, 3, 0x22, usize::MAX, 0]) as usize;
@@ -2212,6 +2228,101 @@ fn check_event_timer_epoll_posix_timers() {
     assert_eq!(read(blk_efd as usize, &mut drain_buf), 8);
     assert_eq!(u64::from_le_bytes(drain_buf), 1);
     assert_eq!(call(57, blk_efd as usize, 0, 0), 0);
+
+    // EPOLLET 返回完整就绪掩码（OUT -> 写 1 -> IN|OUT）及向已可读 eventfd 写入 0 再次通知 EPOLLET。
+    let et_efd = call(19, 0, 0x800 | 0x80000, 0);
+    let et_efd_ep = call(20, 0x80000, 0, 0);
+    assert!(et_efd >= 0 && et_efd_ep >= 0);
+    let et_io_ev = EpollEvent {
+        events: 1 | 4 | (1 << 31), // EPOLLIN | EPOLLOUT | EPOLLET
+        _pad: 0,
+        data: 0x201,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                et_efd_ep as usize,
+                1,
+                et_efd as usize,
+                (&et_io_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [et_efd_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        1
+    );
+    assert_eq!(out_ev[0].events, 4); // EPOLLOUT
+    assert_eq!(write(et_efd as usize, &1u64.to_le_bytes()), 8);
+    assert_eq!(
+        call6(
+            22,
+            [et_efd_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        1
+    );
+    assert_eq!(out_ev[0].events, 1 | 4); // 必须返回完整当前就绪掩码 EPOLLIN | EPOLLOUT
+    assert_eq!(
+        call6(
+            22,
+            [et_efd_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    );
+    // 向已可读 eventfd 写入 0，EPOLLET 必须再次报告 EPOLLIN。
+    assert_eq!(write(et_efd as usize, &0u64.to_le_bytes()), 8);
+    assert_eq!(
+        call6(
+            22,
+            [et_efd_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        1
+    );
+    assert_ne!(out_ev[0].events & 1, 0);
+    assert_eq!(call(57, et_efd_ep as usize, 0, 0), 0);
+    assert_eq!(call(57, et_efd as usize, 0, 0), 0);
+
+    // 阻塞读应持有原 eventfd Rc<OpenFile>：同进程另一线程 dup3 替换该 fd 号后，原对象就绪仍唤醒读者。
+    let dup_child = fork();
+    if dup_child == 0 {
+        let e_orig = call(19, 0, 0x80000, 0);
+        let e_new = call(19, 0, 0x80000, 0);
+        assert!(e_orig >= 0 && e_new >= 0);
+        let e_dup = call(23, e_orig as usize, 0, 0); // dup
+        assert!(e_dup >= 0);
+        EFD_READ_FD.store(e_orig as u32, Ordering::SeqCst);
+        EFD_READ_VAL.store(0, Ordering::SeqCst);
+        THREAD_MODE.store(4, Ordering::SeqCst);
+        THREAD_STATE.store(0, Ordering::SeqCst);
+        let rstack = call6(222, [0, 32768, 3, 0x22, usize::MAX, 0]) as usize;
+        assert_ne!(rstack as isize, -1);
+        assert!(unsafe { clone_worker(0x10f00, rstack + 32768, 0, 0, 0) } > 0);
+        assert_eq!(call(101, (&sleep_5ms as *const Timespec) as usize, 0, 0), 0);
+        // 用 e_new 替换 e_orig 的 fd 编号，并先触发 e_new（不应唤醒读原对象的线程）。
+        assert_eq!(call(24, e_new as usize, e_orig as usize, 0), e_orig);
+        assert_eq!(write(e_new as usize, &99u64.to_le_bytes()), 8);
+        assert_eq!(call(101, (&sleep_5ms as *const Timespec) as usize, 0, 0), 0);
+        assert_eq!(THREAD_STATE.load(Ordering::SeqCst), 0);
+        // 触发原对象 e_dup：读者应从原对象返回 42。
+        assert_eq!(write(e_dup as usize, &42u64.to_le_bytes()), 8);
+        while THREAD_STATE.load(Ordering::SeqCst) == 0 {
+            call(98, THREAD_STATE.as_ptr() as usize, 128, 0);
+        }
+        assert_eq!(EFD_READ_VAL.load(Ordering::SeqCst), 42);
+        assert_eq!(call(57, e_dup as usize, 0, 0), 0);
+        assert_eq!(call(57, e_new as usize, 0, 0), 0);
+        assert_eq!(call(57, e_orig as usize, 0, 0), 0);
+        assert_eq!(call(215, rstack, 32768, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(dup_child), 0);
 
     // 6. timerfd 停用保留 it_interval + 未读周期 timerfd 不重复触发 EPOLLET。
     let tf_iv = call(85, 1, 0x800 | 0x80000, 0);
@@ -4851,6 +4962,8 @@ static THREAD_TID: AtomicU32 = AtomicU32::new(0);
 static THREAD_STATE: AtomicU32 = AtomicU32::new(0);
 static THREAD_MODE: AtomicU32 = AtomicU32::new(0);
 static TIMER_SEEN_OVERRUN: AtomicU32 = AtomicU32::new(0);
+static EFD_READ_FD: AtomicU32 = AtomicU32::new(0);
+static EFD_READ_VAL: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn timer_overrun_handler(_sig: i32, info: *const u8, _uc: *const u8) {
     let ov = unsafe { core::ptr::read_unaligned(info.add(20) as *const i32) };
@@ -4896,6 +5009,15 @@ extern "C" fn runtime_thread() -> ! {
             let val = u64::from_le_bytes(si[24..32].try_into().unwrap());
             assert_eq!(code, -2);
             assert_eq!(val, 0x55aa);
+            THREAD_STATE.store(1, Ordering::SeqCst);
+            call(98, THREAD_STATE.as_ptr() as usize, 129, 1);
+            exit(0);
+        }
+        4 => {
+            let fd = EFD_READ_FD.load(Ordering::SeqCst) as usize;
+            let mut buf = [0u8; 8];
+            assert_eq!(read(fd, &mut buf), 8);
+            EFD_READ_VAL.store(u64::from_le_bytes(buf) as u32, Ordering::SeqCst);
             THREAD_STATE.store(1, Ordering::SeqCst);
             call(98, THREAD_STATE.as_ptr() as usize, 129, 1);
             exit(0);

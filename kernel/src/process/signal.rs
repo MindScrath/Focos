@@ -725,6 +725,11 @@ impl Task {
                 return;
             }
             Wait::Pending(Pending::EventFdWrite(_)) if restart => return,
+            Wait::Pending(Pending::FdRead(r)) if r.read_bytes() > 0 => {
+                self.finish(r.read_bytes() as isize);
+                return;
+            }
+            Wait::Pending(Pending::FdRead(_)) if restart => return,
             Wait::Pending(Pending::Poll(p)) => {
                 if let Err(error) = p.interrupt(self, hz) {
                     self.finish(-error);
