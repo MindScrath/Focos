@@ -1318,7 +1318,6 @@ impl Scheduler {
             let _ = pt.poll_fire(owner_tid, proc_cpu_ns, thread_cpu_ns);
             let old = pt.remaining_and_interval(proc_cpu_ns, thread_cpu_ns);
             pt.overrun = 0;
-            pt.last_overrun = 0;
             pt.pending_signal = false;
             if val_total == 0 {
                 pt.deadline_ns = None;

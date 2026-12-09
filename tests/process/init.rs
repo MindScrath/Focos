@@ -3060,7 +3060,25 @@ fn check_event_timer_epoll_posix_timers() {
             -4 // EINTR
         );
         assert!(TIMER_SEEN_OVERRUN.load(Ordering::SeqCst) >= 1);
-        assert!(call(109, ov_t as usize, 0, 0) >= 1);
+        let ov_before_disarm = call(109, ov_t as usize, 0, 0);
+        assert!(ov_before_disarm >= 1);
+        // timer_settime 停表不得清零最近一次已投递信号的 last_overrun。
+        let disarm_spec = Itimerspec::default();
+        assert_eq!(
+            call6(
+                110,
+                [
+                    ov_t as usize,
+                    0,
+                    (&disarm_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        assert_eq!(call(109, ov_t as usize, 0, 0), ov_before_disarm);
         assert_eq!(call(111, ov_t as usize, 0, 0), 0);
 
         // SIGEV_THREAD_ID 跨线程投递。
