@@ -1606,14 +1606,11 @@ impl Scheduler {
                 } else {
                     None
                 };
-                if c == 0 {
+                if (a as i32) < 0 || c == 0 {
                     return Err(EINVAL);
                 }
                 if c > 500 {
                     return Err(E2BIG);
-                }
-                if (a as i32) < 0 {
-                    return Err(EINVAL);
                 }
                 let ops = self.sysv.read_semops(&task.memory.borrow(), b, c)?;
                 if let super::sysv_ipc::SemOpOutcome::Blocked { num, for_zero } = self

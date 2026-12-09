@@ -925,7 +925,7 @@ impl Scheduler {
             limit
         };
         if !vm {
-            task.files.shm.on_fork(&memory.borrow(), pid);
+            task.files.shm.on_fork(&memory.borrow(), task.tgid);
         }
         self.next_pid = next;
         let mount_ns = if new_mount_ns {

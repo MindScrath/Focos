@@ -266,23 +266,15 @@ impl ShmTable {
                 if !seg.perm.is_owner(creds.euid) {
                     return Err(EPERM);
                 }
+                if creds.euid != 0 && memlock_limit == 0 {
+                    return Err(EPERM);
+                }
                 if seg.perm.mode & SHM_LOCKED != 0 {
                     return Ok(0);
                 }
                 if creds.euid != 0 {
-                    if memlock_limit == 0 {
-                        return Err(EPERM);
-                    }
-                    let vmlck = memory
-                        .locked_bytes_counter()
-                        .load(core::sync::atomic::Ordering::Relaxed)
-                        as usize;
                     let bytes = seg.frames.len().saturating_mul(PAGE_SIZE);
-                    if already_locked_bytes
-                        .saturating_add(vmlck)
-                        .saturating_add(bytes)
-                        > memlock_limit
-                    {
+                    if already_locked_bytes.saturating_add(bytes) > memlock_limit {
                         return Err(ENOMEM);
                     }
                 }
