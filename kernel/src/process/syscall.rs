@@ -1664,7 +1664,7 @@ impl Scheduler {
                 self.release_thread_words(task);
                 task.pid = task.tgid;
                 task.dead_threads.borrow_mut().leader_status = None;
-                task.group_signals.borrow_mut().clear_posix_timers();
+                task.clear_posix_timers();
                 task.robust_list = 0;
                 if Rc::strong_count(&task.memory) == 1 {
                     task.files.shm.detach_all(&mut task.memory.borrow_mut());
@@ -2317,6 +2317,63 @@ fn io(
         };
         return Pending::Write(op).start(task, frequency);
     }
+    if file.is_eventfd() || file.is_timerfd() {
+        if write {
+            if file.is_timerfd() {
+                return Err(EINVAL);
+            }
+            let op = EventFdWrite {
+                file: file.clone(),
+                vectors: vectors.into_owned(),
+                index: 0,
+                written: 0,
+            };
+            return Pending::EventFdWrite(op).start(task, frequency);
+        }
+        let mut done = 0usize;
+        let mem = task.memory.borrow();
+        for &(addr, size) in vectors.iter() {
+            if size < 8 {
+                return if done > 0 {
+                    Ok(Action::Return(done))
+                } else {
+                    Err(EINVAL)
+                };
+            }
+            if let Err(e) = mem.check(addr, 8, true) {
+                return if done > 0 {
+                    Ok(Action::Return(done))
+                } else {
+                    Err(e)
+                };
+            }
+            let mut raw = [0u8; 8];
+            match file.read(&mut raw) {
+                Ok(n) => {
+                    mem.write(addr, &raw[..n])?;
+                    done += n;
+                }
+                Err(EAGAIN) => {
+                    if done > 0 {
+                        return Ok(Action::Return(done));
+                    }
+                    return if file.flags() & NONBLOCK != 0 {
+                        Err(EAGAIN)
+                    } else {
+                        Ok(Action::Block(Wait::Read(fd)))
+                    };
+                }
+                Err(e) => {
+                    return if done > 0 {
+                        Ok(Action::Return(done))
+                    } else {
+                        Err(e)
+                    };
+                }
+            }
+        }
+        return Ok(Action::Return(done));
+    }
     file.check_io_request(write, len)?;
     let mem = task.memory.borrow();
     let cap = file.pipe_read_len().unwrap_or(PIPE_BUF).min(len);
@@ -2342,14 +2399,7 @@ fn io(
         };
     }
     let n = if write {
-        match file.write(&buf[..filled]) {
-            Ok(n) => n,
-            Err(EAGAIN) if file.is_eventfd() && file.flags() & NONBLOCK == 0 && filled >= 8 => {
-                let val = u64::from_le_bytes(buf[..8].try_into().unwrap());
-                return Ok(Action::Block(Wait::EventFdWrite(file.clone(), val)));
-            }
-            Err(e) => return Err(e),
-        }
+        file.write(&buf[..filled])?
     } else {
         let n = file.read(&mut buf[..filled])?;
         let mut copied = 0;
@@ -2364,6 +2414,64 @@ fn io(
         n
     };
     Ok(Action::Return(n))
+}
+
+/// eventfd 逐段 8 字节写入（对齐 Linux `do_loop_readv_writev` + `eventfd_write`），
+/// 阻塞时持有 `Rc<OpenFile>` 与 iovec 进度，唤醒后从断点继续提交。
+pub(super) struct EventFdWrite {
+    file: Rc<OpenFile>,
+    vectors: Vec<(usize, usize)>,
+    index: usize,
+    written: usize,
+}
+
+impl EventFdWrite {
+    pub(super) fn written(&self) -> usize {
+        self.written
+    }
+
+    pub(super) fn advance(&mut self, task: &mut Task) -> Result<Option<usize>> {
+        let nonblocking = self.file.flags() & NONBLOCK != 0;
+        let mem = task.memory.borrow();
+        while self.index < self.vectors.len() {
+            let (addr, size) = self.vectors[self.index];
+            if size != 8 {
+                return if self.written > 0 {
+                    Ok(Some(self.written))
+                } else {
+                    Err(EINVAL)
+                };
+            }
+            let mut raw = [0u8; 8];
+            if let Err(e) = mem.read(addr, &mut raw) {
+                return if self.written > 0 {
+                    Ok(Some(self.written))
+                } else {
+                    Err(e)
+                };
+            }
+            match self.file.write(&raw) {
+                Ok(n) => {
+                    self.written += n;
+                    self.index += 1;
+                }
+                Err(EAGAIN) => {
+                    if self.written > 0 {
+                        return Ok(Some(self.written));
+                    }
+                    return if nonblocking { Err(EAGAIN) } else { Ok(None) };
+                }
+                Err(e) => {
+                    return if self.written > 0 {
+                        Ok(Some(self.written))
+                    } else {
+                        Err(e)
+                    };
+                }
+            }
+        }
+        Ok(Some(self.written))
+    }
 }
 
 /// 大写入在内核中保留原始 iovec 和游标。唤醒后只提交尚未写入的字节。

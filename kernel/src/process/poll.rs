@@ -361,11 +361,11 @@ pub(super) fn start_epoll(
 
 impl EpollWait {
     pub(super) fn external_wakeup(&self) -> bool {
-        self.deadline.is_some() || self.epoll.borrow().external_wakeup(0)
+        self.deadline.is_some() || self.epoll.borrow().external_wakeup(0, false)
     }
 
     pub(super) fn deadline(&self) -> Option<u64> {
-        let sub = self.epoll.borrow().next_deadline_ticks(0);
+        let sub = self.epoll.borrow().next_deadline_ticks(0, false);
         match (self.deadline, sub) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

@@ -361,7 +361,6 @@ enum Wait {
     Read(usize),
     PipeWrite(usize),
     SyslogRead(usize, usize),
-    EventFdWrite(Rc<fd::OpenFile>, u64),
     Pending(Pending),
     Child(ChildWait),
     Vfork(usize),
@@ -393,6 +392,7 @@ impl Wait {
 
 enum Pending {
     Write(syscall::PipeWrite),
+    EventFdWrite(syscall::EventFdWrite),
     Poll(poll::WaitSet),
     Epoll(poll::EpollWait),
 }
@@ -401,12 +401,14 @@ impl Pending {
     fn written(&self) -> usize {
         match self {
             Self::Write(write) => write.written(),
+            Self::EventFdWrite(write) => write.written(),
             Self::Poll(_) | Self::Epoll(_) => 0,
         }
     }
     fn advance(&mut self, task: &mut Task, frequency: u64) -> Result<Option<usize>> {
         match self {
             Self::Write(write) => write.advance(task),
+            Self::EventFdWrite(write) => write.advance(task),
             Self::Poll(poll) => poll.advance(task, frequency),
             Self::Epoll(epoll) => epoll.advance(task),
         }
@@ -551,7 +553,9 @@ impl Scheduler {
             let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&self.blocked[i].0);
             let (task, wait) = &mut self.blocked[i];
             task.sync_memory_limits();
-            directed.extend(task.update_timer(proc_ns, thread_ns));
+            let (more_directed, resumed) = task.update_timer(proc_ns, thread_ns);
+            directed.extend(more_directed);
+            wrote |= resumed;
             let wanted_signal =
                 matches!(wait, Wait::SignalSet(set, ..) if task.pending_mask() & *set != 0);
             if !wanted_signal
@@ -600,18 +604,6 @@ impl Scheduler {
                             }
                         }
                     }
-                    Wait::EventFdWrite(file, val) => match file.write(&val.to_le_bytes()) {
-                        Ok(n) => {
-                            wrote = true;
-                            task.finish(n as isize);
-                            true
-                        }
-                        Err(EAGAIN) => false,
-                        Err(e) => {
-                            task.finish(-e);
-                            true
-                        }
-                    },
                     Wait::Until(until, _) => {
                         if hal::read_time() >= *until {
                             task.finish(0);
@@ -1195,6 +1187,9 @@ impl Scheduler {
     fn end_thread(&mut self, task: &Task) {
         self.release_vfork(task.pid);
         self.release_thread_words(task);
+        let final_cpu_ns =
+            signal::cpu_ticks_to_ns(task.usage.user.saturating_add(task.usage.system));
+        task.freeze_thread_cpu_timers(final_cpu_ns);
         let mut dead = task.dead_threads.borrow_mut();
         dead.usage.accumulate(task.usage);
         dead.children.accumulate(task.children_usage);
@@ -1329,8 +1324,11 @@ impl Scheduler {
                     continue;
                 }
                 if !self.blocked.iter().any(|(task, w)| {
-                    !task.group_signals.borrow().stopped
-                        && (w.external_wakeup(&task.fds) || task.timer_deadline().is_some())
+                    if task.group_signals.borrow().stopped {
+                        task.stopped_wake_timer_deadline().is_some()
+                    } else {
+                        w.external_wakeup(&task.fds) || task.timer_deadline().is_some()
+                    }
                 }) {
                     hal::console_write_fmt(format_args!(
                         "FocOS deadlock: {} blocked tasks, no wake source\n",
@@ -1341,23 +1339,28 @@ impl Scheduler {
                 let alarm = self
                     .blocked
                     .iter()
-                    .filter(|(task, _)| !task.group_signals.borrow().stopped)
                     .flat_map(|(task, w)| {
-                        [
-                            task.timer_deadline(),
-                            match w {
-                                Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
-                                Wait::Futex(f) => f.deadline,
-                                Wait::Read(fd) => task
-                                    .fds
-                                    .get(*fd)
-                                    .ok()
-                                    .and_then(|f| f.timer_deadline_ticks()),
-                                Wait::Pending(Pending::Poll(p)) => p.deadline_with_fds(&task.fds),
-                                Wait::Pending(Pending::Epoll(e)) => e.deadline(),
-                                _ => None,
-                            },
-                        ]
+                        if task.group_signals.borrow().stopped {
+                            [task.stopped_wake_timer_deadline(), None]
+                        } else {
+                            [
+                                task.timer_deadline(),
+                                match w {
+                                    Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
+                                    Wait::Futex(f) => f.deadline,
+                                    Wait::Read(fd) => task
+                                        .fds
+                                        .get(*fd)
+                                        .ok()
+                                        .and_then(|f| f.timer_deadline_ticks()),
+                                    Wait::Pending(Pending::Poll(p)) => {
+                                        p.deadline_with_fds(&task.fds)
+                                    }
+                                    Wait::Pending(Pending::Epoll(e)) => e.deadline(),
+                                    _ => None,
+                                },
+                            ]
+                        }
                     })
                     .flatten()
                     .min();
@@ -1369,7 +1372,7 @@ impl Scheduler {
             loop {
                 task.sync_memory_limits();
                 let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
-                let directed = task.update_timer(proc_ns, thread_ns);
+                let (directed, _) = task.update_timer(proc_ns, thread_ns);
                 self.dispatch_directed_timer_signals(directed, Some(&mut task));
                 self.check_cpu_rlimit(&task, None);
                 if let Some(status) = task.deliver_signal() {
@@ -1510,7 +1513,7 @@ impl Scheduler {
                             .system
                             .saturating_add(hal::read_time().wrapping_sub(trap_time));
                         let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
-                        let directed = task.update_timer(proc_ns, thread_ns);
+                        let (directed, _) = task.update_timer(proc_ns, thread_ns);
                         self.dispatch_directed_timer_signals(directed, Some(&mut task));
                         self.check_cpu_rlimit(&task, None);
                         if self.trace {

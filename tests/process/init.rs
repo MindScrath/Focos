@@ -2061,6 +2061,870 @@ fn check_event_timer_epoll_posix_timers() {
     assert_eq!(call(57, et_ep as usize, 0, 0), 0);
     assert_eq!(call(57, et_tf as usize, 0, 0), 0);
 
+    // 5. eventfd 精确 8B 写、writev/readv 逐段语义、页尾 8B read(fd, buf, 16) 与满计数阻塞写。
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IoVec {
+        base: usize,
+        len: usize,
+    }
+    const _: () = assert!(core::mem::size_of::<IoVec>() == 16);
+    const _: () = assert!(core::mem::offset_of!(IoVec, len) == 8);
+
+    let efd_io = call(19, 0, 1 | 0x800 | 0x80000, 0); // EFD_SEMAPHORE | NONBLOCK | CLOEXEC
+    assert!(efd_io >= 0);
+    let big_w = [1u8; 16];
+    assert_eq!(write(efd_io as usize, &big_w), -22); // 16B 标量写 -> EINVAL
+    let b4 = [0u8; 4];
+    let iov_w4 = [
+        IoVec {
+            base: b4.as_ptr() as usize,
+            len: 4,
+        },
+        IoVec {
+            base: b4.as_ptr() as usize,
+            len: 4,
+        },
+    ];
+    assert_eq!(call(66, efd_io as usize, iov_w4.as_ptr() as usize, 2), -22); // writev([4B, 4B]) -> EINVAL
+    let w1 = 2u64.to_le_bytes();
+    let w2 = 3u64.to_le_bytes();
+    let iov_w8 = [
+        IoVec {
+            base: w1.as_ptr() as usize,
+            len: 8,
+        },
+        IoVec {
+            base: w2.as_ptr() as usize,
+            len: 8,
+        },
+    ];
+    assert_eq!(call(66, efd_io as usize, iov_w8.as_ptr() as usize, 2), 16); // writev([8B, 8B]) -> 16
+    let mut r4a = [0u8; 4];
+    let mut r4b = [0u8; 4];
+    let iov_r4 = [
+        IoVec {
+            base: r4a.as_mut_ptr() as usize,
+            len: 4,
+        },
+        IoVec {
+            base: r4b.as_mut_ptr() as usize,
+            len: 4,
+        },
+    ];
+    assert_eq!(call(65, efd_io as usize, iov_r4.as_ptr() as usize, 2), -22); // readv([4B, 4B]) -> EINVAL
+    let mut r8a = [0u8; 8];
+    let mut r8b = [0u8; 8];
+    let iov_r8 = [
+        IoVec {
+            base: r8a.as_mut_ptr() as usize,
+            len: 8,
+        },
+        IoVec {
+            base: r8b.as_mut_ptr() as usize,
+            len: 8,
+        },
+    ];
+    assert_eq!(call(65, efd_io as usize, iov_r8.as_ptr() as usize, 2), 16); // EFD_SEMAPHORE readv([8B, 8B]) -> 16
+    assert_eq!(u64::from_le_bytes(r8a), 1);
+    assert_eq!(u64::from_le_bytes(r8b), 1);
+
+    // 页尾 8 字节 + 下一页 PROT_NONE，read(efd/tfd, page_end - 8, 16) 应成功返回 8。
+    let guard_map = call6(222, [0, 8192, 3, 0x22, usize::MAX, 0]) as usize;
+    assert_ne!(guard_map as isize, -1);
+    assert_eq!(call(226, guard_map + 4096, 4096, 0), 0); // PROT_NONE
+    let tail_ptr = guard_map + 4096 - 8;
+    assert_eq!(call(63, efd_io as usize, tail_ptr, 16), 8);
+    assert_eq!(
+        unsafe { core::ptr::read_unaligned(tail_ptr as *const u64) },
+        1
+    );
+    let tf_tail = call(85, 1, 0x800 | 0x80000, 0); // NONBLOCK | CLOEXEC
+    assert!(tf_tail >= 0);
+    let abs_past = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 1,
+        },
+    };
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_tail as usize,
+                1, // TFD_TIMER_ABSTIME
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(call(65, tf_tail as usize, iov_r4.as_ptr() as usize, 2), -22); // timerfd readv([4B, 4B]) -> EINVAL
+    assert_eq!(call(63, tf_tail as usize, tail_ptr, 16), 8);
+    assert!(unsafe { core::ptr::read_unaligned(tail_ptr as *const u64) } >= 1);
+    assert_eq!(call(215, guard_map, 8192, 0), 0);
+    assert_eq!(call(57, tf_tail as usize, 0, 0), 0);
+    assert_eq!(call(57, efd_io as usize, 0, 0), 0);
+
+    // eventfd 满计数阻塞写（子进程阻塞写，父进程读走后唤醒）。
+    let blk_efd = call(19, 0, 0x80000, 0); // blocking
+    assert!(blk_efd >= 0);
+    let max_val = (u64::MAX - 1).to_le_bytes();
+    assert_eq!(write(blk_efd as usize, &max_val), 8);
+    let efd_child = fork();
+    if efd_child == 0 {
+        let one_val = 1u64.to_le_bytes();
+        assert_eq!(write(blk_efd as usize, &one_val), 8);
+        exit(0);
+    }
+    let sleep_5ms = Timespec {
+        tv_sec: 0,
+        tv_nsec: 5_000_000,
+    };
+    assert_eq!(call(101, (&sleep_5ms as *const Timespec) as usize, 0, 0), 0);
+    let mut drain_buf = [0u8; 8];
+    assert_eq!(read(blk_efd as usize, &mut drain_buf), 8);
+    assert_eq!(u64::from_le_bytes(drain_buf), u64::MAX - 1);
+    assert_eq!(wait(efd_child), 0);
+    assert_eq!(read(blk_efd as usize, &mut drain_buf), 8);
+    assert_eq!(u64::from_le_bytes(drain_buf), 1);
+    assert_eq!(call(57, blk_efd as usize, 0, 0), 0);
+
+    // 6. timerfd 停用保留 it_interval + 未读周期 timerfd 不重复触发 EPOLLET。
+    let tf_iv = call(85, 1, 0x800 | 0x80000, 0);
+    assert!(tf_iv >= 0);
+    let disarm_keep = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 12_345_000,
+        },
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+    };
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_iv as usize,
+                0,
+                (&disarm_keep as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut got_iv = Itimerspec::default();
+    assert_eq!(
+        call(
+            87,
+            tf_iv as usize,
+            (&mut got_iv as *mut Itimerspec) as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(got_iv.it_value.tv_nsec, 0);
+    assert_eq!(got_iv.it_interval.tv_nsec, 12_345_000);
+
+    let per_ep = call(20, 0x80000, 0, 0);
+    assert!(per_ep >= 0);
+    let per_ev = EpollEvent {
+        events: 1 | (1 << 31), // EPOLLIN | EPOLLET
+        _pad: 0,
+        data: 0x33,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                per_ep as usize,
+                1,
+                tf_iv as usize,
+                (&per_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let per_spec = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 3_000_000,
+        },
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 3_000_000,
+        },
+    };
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_iv as usize,
+                0,
+                (&per_spec as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [
+                per_ep as usize,
+                out_ev.as_mut_ptr() as usize,
+                2,
+                -1isize as usize,
+                0,
+                0,
+            ]
+        ),
+        1
+    );
+    let sleep_10ms = Timespec {
+        tv_sec: 0,
+        tv_nsec: 10_000_000,
+    };
+    assert_eq!(
+        call(101, (&sleep_10ms as *const Timespec) as usize, 0, 0),
+        0
+    );
+    // 跨越多周期但未 read，EPOLLET 不应重复触发。
+    assert_eq!(
+        call6(
+            22,
+            [per_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(call(57, per_ep as usize, 0, 0), 0);
+    assert_eq!(call(57, tf_iv as usize, 0, 0), 0);
+
+    // 7. epoll 5 层可用 / 6 层拒绝，外层 EPOLLET 监听内层 EPOLLOUT/EPOLLONESHOT/LT 单次 timerfd，以及 EPOLLET 写失败重试。
+    let mut chain = [0isize; 6];
+    for slot in &mut chain {
+        *slot = call(20, 0x80000, 0, 0);
+        assert!(*slot >= 0);
+    }
+    let link_ev = EpollEvent {
+        events: 1,
+        _pad: 0,
+        data: 0x55,
+    };
+    for i in 0..4 {
+        assert_eq!(
+            call6(
+                21,
+                [
+                    chain[i] as usize,
+                    1,
+                    chain[i + 1] as usize,
+                    (&link_ev as *const EpollEvent) as usize,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+    }
+    // 5 层链已满，再挂第 6 层应返回 EINVAL (-22)。
+    assert_eq!(
+        call6(
+            21,
+            [
+                chain[4] as usize,
+                1,
+                chain[5] as usize,
+                (&link_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        -22
+    );
+    let mut deep_p = [0i32; 2];
+    assert_eq!(call(59, deep_p.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(
+        call6(
+            21,
+            [
+                chain[4] as usize,
+                1,
+                deep_p[0] as usize,
+                (&link_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(write(deep_p[1] as usize, b"x"), 1);
+    assert_eq!(
+        call6(
+            22,
+            [chain[0] as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    assert_eq!(call(57, deep_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, deep_p[1] as usize, 0, 0), 0);
+    for fd in chain {
+        assert_eq!(call(57, fd as usize, 0, 0), 0);
+    }
+
+    // 外层 EPOLLET 监听内层 EPOLLOUT（写端代数变化）与 EPOLLONESHOT（MOD 重武装）及 LT 单次 timerfd。
+    let outer_ep = call(20, 0x80000, 0, 0);
+    let inner_ep = call(20, 0x80000, 0, 0);
+    let mut nest_p = [0i32; 2];
+    assert!(outer_ep >= 0 && inner_ep >= 0);
+    assert_eq!(call(59, nest_p.as_mut_ptr() as usize, 0, 0), 0);
+    let outer_ev = EpollEvent {
+        events: 1 | (1 << 31), // EPOLLIN | EPOLLET
+        _pad: 0,
+        data: 0x99,
+    };
+    let inner_out_ev = EpollEvent {
+        events: 4, // EPOLLOUT
+        _pad: 0,
+        data: 0x101,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                outer_ep as usize,
+                1,
+                inner_ep as usize,
+                (&outer_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                nest_p[1] as usize,
+                (&inner_out_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    // EPOLLET 写出目标 NULL -> EFAULT，不消费边沿，重试有效缓冲仍返回 1。
+    assert_eq!(call6(22, [outer_ep as usize, 0, 2, 0, 0, 0]), -14);
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        0
+    );
+    // 写 1B 再读 1B 推进 write_gen，外层 EPOLLET 应重新触发。
+    assert_eq!(write(nest_p[1] as usize, b"z"), 1);
+    assert_eq!(read(nest_p[0] as usize, &mut one), 1);
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    // 内层切换为 EPOLLOUT | EPOLLONESHOT，消费后经 EPOLL_CTL_MOD 重武装应再次触发外层 EPOLLET。
+    let inner_os_ev = EpollEvent {
+        events: 4 | (1 << 30),
+        _pad: 0,
+        data: 0x102,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                3,
+                nest_p[1] as usize,
+                (&inner_os_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [inner_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                3,
+                nest_p[1] as usize,
+                (&inner_os_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    assert_eq!(
+        call6(21, [inner_ep as usize, 2, nest_p[1] as usize, 0, 0, 0]),
+        0
+    );
+    // 外层 EPOLLET 监听内层 LT 单次已到期未读 timerfd：消费一次后等待 10ms 应正常超时返回 0 不忙等。
+    let nest_tf = call(85, 1, 0x80000, 0);
+    assert!(nest_tf >= 0);
+    let inner_lt_ev = EpollEvent {
+        events: 1,
+        _pad: 0,
+        data: 0x103,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                nest_tf as usize,
+                (&inner_lt_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            86,
+            [
+                nest_tf as usize,
+                1,
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 10, 0, 0,]
+        ),
+        0
+    );
+    assert_eq!(call(57, nest_tf as usize, 0, 0), 0);
+    assert_eq!(call(57, nest_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, nest_p[1] as usize, 0, 0), 0);
+    assert_eq!(call(57, inner_ep as usize, 0, 0), 0);
+    assert_eq!(call(57, outer_ep as usize, 0, 0), 0);
+
+    // 8. 两个定时器共用 SIGUSR1 不丢通知 + sigsuspend 下 SI_TIMER overrun 不归零 +
+    //    SIGEV_THREAD_ID 跨线程投递 + execve 撤回旧 SI_TIMER + 定时器 SIGCONT 唤醒 SIGSTOP。
+    let pt_child = fork();
+    if pt_child == 0 {
+        let mask_usr1: u64 = 1 << (10 - 1);
+        assert_eq!(
+            call6(135, [0, (&mask_usr1 as *const u64) as usize, 0, 8, 0, 0]),
+            0
+        );
+        let mut t1 = -1i32;
+        let mut t2 = -1i32;
+        let sev1 = Sigevent {
+            sigev_value: 111,
+            sigev_signo: 10,
+            sigev_notify: 0,
+            sigev_notify_tid: 0,
+            _pad: [0; 11],
+        };
+        let sev2 = Sigevent {
+            sigev_value: 222,
+            sigev_signo: 10,
+            sigev_notify: 0,
+            sigev_notify_tid: 0,
+            _pad: [0; 11],
+        };
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev1 as *const Sigevent) as usize,
+                (&mut t1 as *mut i32) as usize,
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev2 as *const Sigevent) as usize,
+                (&mut t2 as *mut i32) as usize,
+            ),
+            0
+        );
+        assert_eq!(
+            call6(
+                110,
+                [
+                    t1 as usize,
+                    1,
+                    (&abs_past as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            call6(
+                110,
+                [
+                    t2 as usize,
+                    1,
+                    (&abs_past as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        let mut si1 = [0u8; 128];
+        let mut si2 = [0u8; 128];
+        assert_eq!(
+            call6(
+                137,
+                [
+                    (&mask_usr1 as *const u64) as usize,
+                    si1.as_mut_ptr() as usize,
+                    (&ts_zero as *const Timespec) as usize,
+                    8,
+                    0,
+                    0,
+                ]
+            ),
+            10
+        );
+        assert_eq!(
+            call6(
+                137,
+                [
+                    (&mask_usr1 as *const u64) as usize,
+                    si2.as_mut_ptr() as usize,
+                    (&ts_zero as *const Timespec) as usize,
+                    8,
+                    0,
+                    0,
+                ]
+            ),
+            10
+        );
+        let v1 = u64::from_le_bytes(si1[24..32].try_into().unwrap());
+        let v2 = u64::from_le_bytes(si2[24..32].try_into().unwrap());
+        assert!((v1 == 111 && v2 == 222) || (v1 == 222 && v2 == 111));
+        assert_eq!(call(111, t1 as usize, 0, 0), 0);
+        assert_eq!(call(111, t2 as usize, 0, 0), 0);
+
+        // sigsuspend 下 SI_TIMER overrun 不归零。
+        TIMER_SEEN_OVERRUN.store(0, Ordering::SeqCst);
+        let act = KernelSigAction {
+            sa_handler: timer_overrun_handler as *const () as usize,
+            sa_flags: 4, // SA_SIGINFO
+            sa_mask: 0,
+        };
+        assert_eq!(
+            call6(
+                134,
+                [10, (&act as *const KernelSigAction) as usize, 0, 8, 0, 0]
+            ),
+            0
+        );
+        let mut ov_t = -1i32;
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev1 as *const Sigevent) as usize,
+                (&mut ov_t as *mut i32) as usize,
+            ),
+            0
+        );
+        let ov_spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 2_000_000,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 2_000_000,
+            },
+        };
+        assert_eq!(
+            call6(
+                110,
+                [
+                    ov_t as usize,
+                    0,
+                    (&ov_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            call(101, (&sleep_10ms as *const Timespec) as usize, 0, 0),
+            0
+        );
+        let empty_mask = 0u64;
+        assert_eq!(
+            call(133, (&empty_mask as *const u64) as usize, 8, 0),
+            -4 // EINTR
+        );
+        assert!(TIMER_SEEN_OVERRUN.load(Ordering::SeqCst) >= 1);
+        assert!(call(109, ov_t as usize, 0, 0) >= 1);
+        assert_eq!(call(111, ov_t as usize, 0, 0), 0);
+
+        // SIGEV_THREAD_ID 跨线程投递。
+        let mask_usr2: u64 = 1 << (12 - 1);
+        assert_eq!(
+            call6(135, [0, (&mask_usr2 as *const u64) as usize, 0, 8, 0, 0]),
+            0
+        );
+        THREAD_MODE.store(3, Ordering::SeqCst);
+        THREAD_STATE.store(0, Ordering::SeqCst);
+        let tstack = call6(222, [0, 32768, 3, 0x22, usize::MAX, 0]) as usize;
+        assert_ne!(tstack as isize, -1);
+        let ctid = unsafe {
+            clone_worker(
+                0x10f00, // CLONE_VM|FS|FILES|SIGHAND|THREAD
+                tstack + 32768,
+                0,
+                0,
+                0,
+            )
+        };
+        assert!(ctid > 0);
+        let mut dir_t = -1i32;
+        let sev_tid = Sigevent {
+            sigev_value: 0x55aa,
+            sigev_signo: 12, // SIGUSR2
+            sigev_notify: 4, // SIGEV_THREAD_ID
+            sigev_notify_tid: ctid as i32,
+            _pad: [0; 11],
+        };
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev_tid as *const Sigevent) as usize,
+                (&mut dir_t as *mut i32) as usize,
+            ),
+            0
+        );
+        let dir_spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 3_000_000,
+            },
+        };
+        assert_eq!(
+            call6(
+                110,
+                [
+                    dir_t as usize,
+                    0,
+                    (&dir_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        while THREAD_STATE.load(Ordering::SeqCst) == 0 {
+            call(98, THREAD_STATE.as_ptr() as usize, 128, 0);
+        }
+        assert_eq!(THREAD_STATE.load(Ordering::SeqCst), 1);
+        assert_eq!(call(111, dir_t as usize, 0, 0), 0);
+        assert_eq!(call(215, tstack, 32768, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(pt_child), 0);
+
+    // execve 撤回队列中旧 SI_TIMER（保留普通 kill 信号）。
+    let exec_t = fork();
+    if exec_t == 0 {
+        let mask_both: u64 = (1 << (10 - 1)) | (1 << (12 - 1));
+        assert_eq!(
+            call6(135, [0, (&mask_both as *const u64) as usize, 0, 8, 0, 0]),
+            0
+        );
+        let mut etid = -1i32;
+        let sev_ex = Sigevent {
+            sigev_value: 0x777,
+            sigev_signo: 10, // SIGUSR1
+            sigev_notify: 0,
+            sigev_notify_tid: 0,
+            _pad: [0; 11],
+        };
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev_ex as *const Sigevent) as usize,
+                (&mut etid as *mut i32) as usize,
+            ),
+            0
+        );
+        assert_eq!(
+            call6(
+                110,
+                [
+                    etid as usize,
+                    1,
+                    (&abs_past as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        let me = call(172, 0, 0, 0);
+        assert_eq!(call(129, me as usize, 12, 0), 0); // 普通 kill(SIGUSR2)
+        let name = c"/init".as_ptr() as usize;
+        let argv = [name, c"exec-timer".as_ptr() as usize, 0];
+        call(221, name, argv.as_ptr() as usize, 0);
+        exit(116);
+    }
+    assert_eq!(wait(exec_t), 0);
+
+    // 定时器触发 SIGCONT 唤醒处于 SIGSTOP 的子进程。
+    let stop_c = fork();
+    if stop_c == 0 {
+        let mut ct = -1i32;
+        let sev_cont = Sigevent {
+            sigev_value: 0,
+            sigev_signo: 18, // SIGCONT
+            sigev_notify: 0,
+            sigev_notify_tid: 0,
+            _pad: [0; 11],
+        };
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev_cont as *const Sigevent) as usize,
+                (&mut ct as *mut i32) as usize,
+            ),
+            0
+        );
+        let cont_spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 15_000_000,
+            },
+        };
+        assert_eq!(
+            call6(
+                110,
+                [
+                    ct as usize,
+                    0,
+                    (&cont_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        let me = call(172, 0, 0, 0);
+        assert_eq!(call(129, me as usize, 19, 0), 0); // SIGSTOP
+        exit(0);
+    }
+    let mut stop_st = 0i32;
+    assert_eq!(
+        call6(
+            260,
+            [
+                stop_c as usize,
+                (&mut stop_st as *mut i32) as usize,
+                2,
+                0,
+                0,
+                0
+            ]
+        ),
+        stop_c
+    ); // WUNTRACED
+    assert_eq!(stop_st & 0xff, 0x7f);
+    assert_eq!((stop_st >> 8) & 0xff, 19);
+    assert_eq!(wait(stop_c), 0);
+
     write(1, b"user: eventfd/timerfd/epoll/posix-timers ok\n");
 }
 
@@ -3910,6 +4774,14 @@ fn check_job_control() {
 static THREAD_TID: AtomicU32 = AtomicU32::new(0);
 static THREAD_STATE: AtomicU32 = AtomicU32::new(0);
 static THREAD_MODE: AtomicU32 = AtomicU32::new(0);
+static TIMER_SEEN_OVERRUN: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn timer_overrun_handler(_sig: i32, info: *const u8, _uc: *const u8) {
+    let ov = unsafe { core::ptr::read_unaligned(info.add(20) as *const i32) };
+    if ov > 0 {
+        TIMER_SEEN_OVERRUN.store(ov as u32, Ordering::SeqCst);
+    }
+}
 static TLS_VALUE: usize = 0x51a7;
 #[unsafe(no_mangle)]
 extern "C" fn runtime_thread() -> ! {
@@ -3928,6 +4800,29 @@ extern "C" fn runtime_thread() -> ! {
             let argv = [name, c"layout".as_ptr() as usize, 0];
             call(221, name, argv.as_ptr() as usize, 0);
             exit(118);
+        }
+        3 => {
+            let mask_usr2: u64 = 1 << (12 - 1);
+            let mut si = [0u8; 128];
+            let got = syscall(
+                137,
+                [
+                    (&mask_usr2 as *const u64) as usize,
+                    si.as_mut_ptr() as usize,
+                    0,
+                    8,
+                    0,
+                    0,
+                ],
+            );
+            assert_eq!(got, 12);
+            let code = i32::from_le_bytes(si[8..12].try_into().unwrap());
+            let val = u64::from_le_bytes(si[24..32].try_into().unwrap());
+            assert_eq!(code, -2);
+            assert_eq!(val, 0x55aa);
+            THREAD_STATE.store(1, Ordering::SeqCst);
+            call(98, THREAD_STATE.as_ptr() as usize, 129, 1);
+            exit(0);
         }
         _ => {}
     }
@@ -4284,6 +5179,14 @@ extern "C" fn start(stack: *const usize) -> ! {
                 assert_eq!(write(1, b"R"), 1);
                 let mut ack = [0u8; 1];
                 assert_eq!(read(0, &mut ack), 1);
+                exit(0);
+            }
+            b"exec-timer" => {
+                let mut pend = 0u64;
+                assert_eq!(call(136, (&mut pend as *mut u64) as usize, 8, 0), 0);
+                // 旧 SI_TIMER (SIGUSR1 = 10) 必须被 execve 撤回，普通 kill (SIGUSR2 = 12) 应保留。
+                assert_eq!(pend & (1 << (10 - 1)), 0);
+                assert_ne!(pend & (1 << (12 - 1)), 0);
                 exit(0);
             }
             _ => {}

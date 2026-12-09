@@ -75,14 +75,17 @@ impl TimerFd {
         if now < dl {
             return;
         }
+        let was_zero = self.expirations == 0;
         if let Some(q) = (now - dl).checked_div(self.interval_ns) {
             let ticks = q + 1;
             self.expirations = self.expirations.saturating_add(ticks);
             self.deadline_ns = Some(dl.saturating_add(ticks.saturating_mul(self.interval_ns)));
-            self.read_gen = self.read_gen.wrapping_add(1);
         } else {
             self.expirations = self.expirations.saturating_add(1);
             self.deadline_ns = None;
+        }
+        // 仅在由未到期（expirations == 0）首次变为可读时推进 read_gen，避免未读周期 timerfd 反复触发 EPOLLET。
+        if was_zero && self.expirations > 0 {
             self.read_gen = self.read_gen.wrapping_add(1);
         }
     }
@@ -90,9 +93,9 @@ impl TimerFd {
     pub fn settime(&mut self, abstime: bool, value_ns: u64, interval_ns: u64) -> (u64, u64) {
         let old = self.gettime();
         self.expirations = 0;
+        self.interval_ns = interval_ns;
         if value_ns == 0 {
             self.deadline_ns = None;
-            self.interval_ns = 0;
         } else {
             let dl = if abstime {
                 value_ns
@@ -100,7 +103,6 @@ impl TimerFd {
                 self.now_ns().saturating_add(value_ns)
             };
             self.deadline_ns = Some(dl);
-            self.interval_ns = interval_ns;
         }
         old
     }
@@ -110,12 +112,7 @@ impl TimerFd {
         let rem = self
             .deadline_ns
             .map_or(0, |dl| dl.saturating_sub(self.now_ns()));
-        let iv = if self.deadline_ns.is_some() {
-            self.interval_ns
-        } else {
-            0
-        };
-        (rem, iv)
+        (rem, self.interval_ns)
     }
 
     fn deadline_ticks(&mut self) -> Option<u64> {
@@ -178,6 +175,7 @@ pub(super) struct Epoll {
     entries: BTreeMap<(usize, usize), EpollEntry>,
     parents: Vec<Weak<OpenFile>>,
     cursor: usize,
+    notify_gen: u64,
 }
 
 impl Epoll {
@@ -261,9 +259,9 @@ impl Epoll {
                     if sub_ref.contains_epoll(Rc::as_ptr(self_file), 0) {
                         return Err(ELOOP);
                     }
-                    let total_depth =
-                        self.max_ancestor_depth(0) + 1 + sub_ref.max_descendant_depth(0);
-                    if total_depth > EPOLL_MAX_NESTS {
+                    let total_nodes =
+                        self.max_ancestor_depth(0) + 2 + sub_ref.max_descendant_depth(0);
+                    if total_nodes > EPOLL_MAX_NESTS {
                         return Err(EINVAL);
                     }
                     drop(sub_ref);
@@ -281,6 +279,7 @@ impl Epoll {
                         disabled: false,
                     },
                 );
+                self.notify_gen = self.notify_gen.wrapping_add(1);
                 Ok(())
             }
             EPOLL_CTL_DEL => {
@@ -305,6 +304,7 @@ impl Epoll {
                 entry.last_read_gen = u64::MAX;
                 entry.last_write_gen = u64::MAX;
                 entry.disabled = false;
+                self.notify_gen = self.notify_gen.wrapping_add(1);
                 Ok(())
             }
             _ => Err(EINVAL),
@@ -416,7 +416,7 @@ impl Epoll {
         ready != 0 && entry.et_deliver(ready, read_gen, write_gen) == 0
     }
 
-    pub fn external_wakeup(&self, depth: usize) -> bool {
+    pub fn external_wakeup(&self, depth: usize, ancestor_et_consumed: bool) -> bool {
         use super::poll::{IN, RDNORM};
         if depth >= EPOLL_MAX_DEPTH {
             return false;
@@ -428,16 +428,19 @@ impl Epoll {
             let Some(target) = entry.target.upgrade() else {
                 return false;
             };
-            if Self::entry_et_consumed(entry, &target, depth)
-                && let Kind::TimerFd(tf) = &target.kind
-            {
-                return tf.borrow_mut().next_future_deadline_ticks().is_some();
+            let et_consumed =
+                ancestor_et_consumed || Self::entry_et_consumed(entry, &target, depth);
+            match &target.kind {
+                Kind::TimerFd(tf) if et_consumed => {
+                    tf.borrow_mut().next_future_deadline_ticks().is_some()
+                }
+                Kind::Epoll(sub) => sub.borrow().external_wakeup(depth + 1, et_consumed),
+                _ => target.has_external_wakeup_depth(depth + 1),
             }
-            target.has_external_wakeup_depth(depth + 1)
         })
     }
 
-    pub fn next_deadline_ticks(&self, depth: usize) -> Option<u64> {
+    pub fn next_deadline_ticks(&self, depth: usize, ancestor_et_consumed: bool) -> Option<u64> {
         use super::poll::{IN, RDNORM};
         if depth >= EPOLL_MAX_DEPTH {
             return None;
@@ -447,14 +450,18 @@ impl Epoll {
             .filter(|e| !e.disabled && (e.events as i16) & (IN | RDNORM) != 0)
             .filter_map(|e| {
                 let target = e.target.upgrade()?;
-                if Self::entry_et_consumed(e, &target, depth) {
-                    match &target.kind {
-                        Kind::TimerFd(tf) => tf.borrow_mut().next_future_deadline_ticks(),
-                        Kind::Epoll(sub) => sub.borrow().next_deadline_ticks(depth + 1),
-                        _ => None,
+                let et_consumed =
+                    ancestor_et_consumed || Self::entry_et_consumed(e, &target, depth);
+                match &target.kind {
+                    Kind::TimerFd(tf) => {
+                        if et_consumed {
+                            tf.borrow_mut().next_future_deadline_ticks()
+                        } else {
+                            tf.borrow_mut().deadline_ticks()
+                        }
                     }
-                } else {
-                    target.timer_deadline_ticks_depth(depth + 1)
+                    Kind::Epoll(sub) => sub.borrow().next_deadline_ticks(depth + 1, et_consumed),
+                    _ => None,
                 }
             })
             .min()
@@ -464,8 +471,8 @@ impl Epoll {
         if depth >= EPOLL_MAX_DEPTH {
             return (0, 0);
         }
-        let mut r = 0u64;
-        let mut w = 0u64;
+        // 内层 epoll 对外层恒表现为可读（EPOLLIN），需融合自身 ctl 代数及子项的读写代数。
+        let mut combined = self.notify_gen.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         for entry in self.entries.values() {
             if entry.disabled {
                 continue;
@@ -474,10 +481,11 @@ impl Epoll {
                 continue;
             };
             let (rg, wg) = target.epoll_event_gens_depth(depth + 1);
-            r = r.wrapping_add(rg);
-            w = w.wrapping_add(wg);
+            let mixed = rg.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                ^ wg.rotate_left(17).wrapping_mul(0x94d0_49bb_1331_11eb);
+            combined = combined.wrapping_add(mixed);
         }
-        (r, w)
+        (combined, 0)
     }
 }
 
@@ -554,6 +562,9 @@ impl OpenFile {
     pub fn is_eventfd(&self) -> bool {
         matches!(self.kind, Kind::EventFd(_))
     }
+    pub fn is_timerfd(&self) -> bool {
+        matches!(self.kind, Kind::TimerFd(_))
+    }
     pub fn is_epoll_supported(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => !matches!(
@@ -610,7 +621,7 @@ impl OpenFile {
     fn timer_deadline_ticks_depth(&self, depth: usize) -> Option<u64> {
         match &self.kind {
             Kind::TimerFd(t) => t.borrow_mut().deadline_ticks(),
-            Kind::Epoll(e) => e.borrow().next_deadline_ticks(depth),
+            Kind::Epoll(e) => e.borrow().next_deadline_ticks(depth, false),
             _ => None,
         }
     }
@@ -624,7 +635,7 @@ impl OpenFile {
         match &self.kind {
             Kind::Node(f) => f.readable() && f.console_io().is_some(),
             Kind::TimerFd(t) => t.borrow_mut().deadline_ticks().is_some(),
-            Kind::Epoll(e) => e.borrow().external_wakeup(depth),
+            Kind::Epoll(e) => e.borrow().external_wakeup(depth, false),
             _ => false,
         }
     }
@@ -705,7 +716,7 @@ impl OpenFile {
                 if t.expirations > 0 { read } else { 0 }
             }
             Kind::Epoll(ep) => {
-                if ep.borrow().has_ready(depth + 1) {
+                if ep.borrow().has_ready(depth) {
                     read
                 } else {
                     0
@@ -904,7 +915,7 @@ impl OpenFile {
                 Ok(n)
             }
             Kind::EventFd(ev) => {
-                if data.len() < 8 {
+                if data.len() != 8 {
                     return Err(EINVAL);
                 }
                 let val = u64::from_le_bytes(data[..8].try_into().unwrap());
@@ -1217,6 +1228,7 @@ impl Fds {
             entries: BTreeMap::new(),
             parents: Vec::new(),
             cursor: 0,
+            notify_gen: 0,
         }));
         self.add(
             OpenFile::new(Kind::Epoll(ep), 0o600, 2),
