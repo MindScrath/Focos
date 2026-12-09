@@ -2149,6 +2149,22 @@ fn check_event_timer_epoll_posix_timers() {
     assert_eq!(call(65, efd_io as usize, iov_r16_8.as_ptr() as usize, 2), 8);
     assert_eq!(u64::from_le_bytes(r16[..8].try_into().unwrap()), 1);
     assert_eq!(r8c, [0xbb; 8]);
+    // 跳过 0 长度段的 writev + lseek 返回 0 + pread/pwrite 返回 ESPIPE + 非阻塞空 read(NULL, 8) 返回 EAGAIN。
+    let iov_w0_8 = [
+        IoVec { base: 0, len: 0 },
+        IoVec {
+            base: w1.as_ptr() as usize,
+            len: 8,
+        },
+    ];
+    assert_eq!(call(66, efd_io as usize, iov_w0_8.as_ptr() as usize, 2), 8);
+    assert_eq!(call(62, efd_io as usize, 0, 0), 0); // lseek -> 0 (noop_llseek)
+    assert_eq!(call6(67, [efd_io as usize, 0, 8, 0, 0, 0]), -29); // pread64 -> ESPIPE
+    assert_eq!(call6(68, [efd_io as usize, 0, 8, 0, 0, 0]), -29); // pwrite64 -> ESPIPE
+    let empty_efd = call(19, 0, 0x800 | 0x80000, 0);
+    assert!(empty_efd >= 0);
+    assert_eq!(call(63, empty_efd as usize, 0, 8), -11); // 非阻塞空 eventfd read(NULL, 8) -> EAGAIN
+    assert_eq!(call(57, empty_efd as usize, 0, 0), 0);
 
     // 页尾 8 字节 + 下一页 PROT_NONE，read(efd/tfd, page_end - 8, 16) 应成功返回 8。
     let guard_map = call6(222, [0, 8192, 3, 0x22, usize::MAX, 0]) as usize;
@@ -2187,8 +2203,11 @@ fn check_event_timer_epoll_posix_timers() {
         0
     );
     assert_eq!(call(65, tf_tail as usize, iov_r4.as_ptr() as usize, 2), -22); // timerfd readv([4B, 4B]) -> EINVAL
+    assert_eq!(call(62, tf_tail as usize, 0, 0), 0); // lseek(tfd) -> 0
+    assert_eq!(call6(68, [tf_tail as usize, 0, 8, 0, 0, 0]), -29); // pwrite64(tfd) -> ESPIPE
     assert_eq!(call(63, tf_tail as usize, tail_ptr, 16), 8);
     assert!(unsafe { core::ptr::read_unaligned(tail_ptr as *const u64) } >= 1);
+    assert_eq!(call(63, tf_tail as usize, 0, 8), -11); // 未到期非阻塞 timerfd read(NULL, 8) -> EAGAIN
     assert_eq!(call(215, guard_map, 8192, 0), 0);
     assert_eq!(call(57, tf_tail as usize, 0, 0), 0);
     assert_eq!(call(57, efd_io as usize, 0, 0), 0);
@@ -2751,6 +2770,53 @@ fn check_event_timer_epoll_posix_timers() {
         ),
         1
     ); // nest_tf2 到期必须唤醒外层 EPOLLET，不漏通知也不假死锁
+    // 新增曾有过 I/O 但当前未就绪的 efd 以及删除它，均不得触发外层 EPOLLET 假唤醒。
+    assert_eq!(call(62, outer_ep as usize, 0, 0), 0); // lseek(epfd) -> 0
+    assert_eq!(call6(67, [outer_ep as usize, 0, 8, 0, 0, 0]), -29); // pread64(epfd) -> ESPIPE
+    assert_eq!(call6(68, [outer_ep as usize, 0, 8, 0, 0, 0]), -29); // pwrite64(epfd) -> ESPIPE
+    let used_efd = call(19, 1, 0x800 | 0x80000, 0);
+    assert!(used_efd >= 0);
+    let mut tmp8 = [0u8; 8];
+    assert_eq!(write(used_efd as usize, &1u64.to_le_bytes()), 8);
+    assert_eq!(read(used_efd as usize, &mut tmp8), 8); // count 归零但 read_gen/write_gen 非零
+    let used_ev = EpollEvent {
+        events: 1,
+        _pad: 0,
+        data: 0x105,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                used_efd as usize,
+                (&used_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    ); // 添加曾有过 I/O 但当前未就绪的 fd 不得假唤醒
+    assert_eq!(
+        call6(21, [inner_ep as usize, 2, used_efd as usize, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    ); // 删除无关 fd 不得假唤醒
+    assert_eq!(call(57, used_efd as usize, 0, 0), 0);
     assert_eq!(call(57, nest_tf2 as usize, 0, 0), 0);
     assert_eq!(call(57, nest_tf as usize, 0, 0), 0);
     assert_eq!(call(57, nest_p[0] as usize, 0, 0), 0);
@@ -2829,14 +2895,14 @@ fn check_event_timer_epoll_posix_timers() {
             ),
             0
         );
-        let mut si1 = [0u8; 128];
-        let mut si2 = [0u8; 128];
+        let mut si1 = SigInfoTimer::zeroed();
+        let mut si2 = SigInfoTimer::zeroed();
         assert_eq!(
             call6(
                 137,
                 [
                     (&mask_usr1 as *const u64) as usize,
-                    si1.as_mut_ptr() as usize,
+                    (&mut si1 as *mut SigInfoTimer) as usize,
                     (&ts_zero as *const Timespec) as usize,
                     8,
                     0,
@@ -2850,7 +2916,7 @@ fn check_event_timer_epoll_posix_timers() {
                 137,
                 [
                     (&mask_usr1 as *const u64) as usize,
-                    si2.as_mut_ptr() as usize,
+                    (&mut si2 as *mut SigInfoTimer) as usize,
                     (&ts_zero as *const Timespec) as usize,
                     8,
                     0,
@@ -2859,8 +2925,8 @@ fn check_event_timer_epoll_posix_timers() {
             ),
             10
         );
-        let v1 = u64::from_le_bytes(si1[24..32].try_into().unwrap());
-        let v2 = u64::from_le_bytes(si2[24..32].try_into().unwrap());
+        let v1 = si1.si_value;
+        let v2 = si2.si_value;
         assert!((v1 == 111 && v2 == 222) || (v1 == 222 && v2 == 111));
         assert_eq!(call(111, t1 as usize, 0, 0), 0);
         assert_eq!(call(111, t2 as usize, 0, 0), 0);
@@ -4965,8 +5031,40 @@ static TIMER_SEEN_OVERRUN: AtomicU32 = AtomicU32::new(0);
 static EFD_READ_FD: AtomicU32 = AtomicU32::new(0);
 static EFD_READ_VAL: AtomicU32 = AtomicU32::new(0);
 
-extern "C" fn timer_overrun_handler(_sig: i32, info: *const u8, _uc: *const u8) {
-    let ov = unsafe { core::ptr::read_unaligned(info.add(20) as *const i32) };
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SigInfoTimer {
+    si_signo: i32,
+    si_errno: i32,
+    si_code: i32,
+    _pad: i32,
+    si_tid: i32,
+    si_overrun: i32,
+    si_value: u64,
+    _tail: [u8; 96],
+}
+const _: () = assert!(core::mem::size_of::<SigInfoTimer>() == 128);
+const _: () = assert!(core::mem::offset_of!(SigInfoTimer, si_code) == 8);
+const _: () = assert!(core::mem::offset_of!(SigInfoTimer, si_overrun) == 20);
+const _: () = assert!(core::mem::offset_of!(SigInfoTimer, si_value) == 24);
+
+impl SigInfoTimer {
+    const fn zeroed() -> Self {
+        Self {
+            si_signo: 0,
+            si_errno: 0,
+            si_code: 0,
+            _pad: 0,
+            si_tid: 0,
+            si_overrun: 0,
+            si_value: 0,
+            _tail: [0; 96],
+        }
+    }
+}
+
+extern "C" fn timer_overrun_handler(_sig: i32, info: *const SigInfoTimer, _uc: *const u8) {
+    let ov = unsafe { (*info).si_overrun };
     if ov > 0 {
         TIMER_SEEN_OVERRUN.store(ov as u32, Ordering::SeqCst);
     }
@@ -4992,12 +5090,12 @@ extern "C" fn runtime_thread() -> ! {
         }
         3 => {
             let mask_usr2: u64 = 1 << (12 - 1);
-            let mut si = [0u8; 128];
+            let mut si = SigInfoTimer::zeroed();
             let got = syscall(
                 137,
                 [
                     (&mask_usr2 as *const u64) as usize,
-                    si.as_mut_ptr() as usize,
+                    (&mut si as *mut SigInfoTimer) as usize,
                     0,
                     8,
                     0,
@@ -5005,10 +5103,8 @@ extern "C" fn runtime_thread() -> ! {
                 ],
             );
             assert_eq!(got, 12);
-            let code = i32::from_le_bytes(si[8..12].try_into().unwrap());
-            let val = u64::from_le_bytes(si[24..32].try_into().unwrap());
-            assert_eq!(code, -2);
-            assert_eq!(val, 0x55aa);
+            assert_eq!(si.si_code, -2);
+            assert_eq!(si.si_value, 0x55aa);
             THREAD_STATE.store(1, Ordering::SeqCst);
             call(98, THREAD_STATE.as_ptr() as usize, 129, 1);
             exit(0);

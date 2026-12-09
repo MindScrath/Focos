@@ -149,10 +149,39 @@ struct EpollEntry {
     last_ready: i16,
     last_read_gen: u64,
     last_write_gen: u64,
+    base_read_gen: u64,
+    base_write_gen: u64,
     disabled: bool,
 }
 
 impl EpollEntry {
+    fn gen_contribution(
+        events: u32,
+        read_gen: u64,
+        write_gen: u64,
+        base_read_gen: u64,
+        base_write_gen: u64,
+    ) -> u64 {
+        use super::poll::{IN, OUT, RDNORM, WRNORM};
+        let mut acc = 0u64;
+        if (events as i16) & (IN | RDNORM) != 0 {
+            acc = acc.wrapping_add(
+                read_gen
+                    .wrapping_sub(base_read_gen)
+                    .wrapping_mul(0xbf58_476d_1ce4_e5b9),
+            );
+        }
+        if (events as i16) & (OUT | WRNORM) != 0 {
+            acc = acc.wrapping_add(
+                write_gen
+                    .wrapping_sub(base_write_gen)
+                    .rotate_left(17)
+                    .wrapping_mul(0x94d0_49bb_1331_11eb),
+            );
+        }
+        acc
+    }
+
     fn et_deliver(&self, ready: i16, read_gen: u64, write_gen: u64) -> i16 {
         use super::poll::{ERR, HUP, IN, OUT, RDNORM, WRNORM};
         let read_mask = IN | RDNORM;
@@ -179,6 +208,7 @@ pub(super) struct Epoll {
     parents: Vec<Weak<OpenFile>>,
     cursor: usize,
     notify_gen: u64,
+    retired_gen: u64,
 }
 
 impl Epoll {
@@ -270,6 +300,7 @@ impl Epoll {
                     drop(sub_ref);
                     sub.borrow_mut().parents.push(Rc::downgrade(self_file));
                 }
+                let (base_read_gen, base_write_gen) = target.epoll_event_gens_depth(1);
                 self.entries.insert(
                     key,
                     EpollEntry {
@@ -279,6 +310,8 @@ impl Epoll {
                         last_ready: 0,
                         last_read_gen: u64::MAX,
                         last_write_gen: u64::MAX,
+                        base_read_gen,
+                        base_write_gen,
                         disabled: false,
                     },
                 );
@@ -288,7 +321,17 @@ impl Epoll {
                 Ok(())
             }
             EPOLL_CTL_DEL => {
-                self.entries.remove(&key).ok_or(ENOENT)?;
+                let entry = self.entries.remove(&key).ok_or(ENOENT)?;
+                if !entry.disabled {
+                    let (rg, wg) = target.epoll_event_gens_depth(1);
+                    self.retired_gen = self.retired_gen.wrapping_add(EpollEntry::gen_contribution(
+                        entry.events,
+                        rg,
+                        wg,
+                        entry.base_read_gen,
+                        entry.base_write_gen,
+                    ));
+                }
                 if let Kind::Epoll(sub) = &target.kind {
                     let self_ptr = Rc::as_ptr(self_file);
                     let pos = sub.borrow().parents.iter().position(|p| {
@@ -303,11 +346,23 @@ impl Epoll {
             }
             EPOLL_CTL_MOD => {
                 let entry = self.entries.get_mut(&key).ok_or(ENOENT)?;
+                let (rg, wg) = target.epoll_event_gens_depth(1);
+                if !entry.disabled {
+                    self.retired_gen = self.retired_gen.wrapping_add(EpollEntry::gen_contribution(
+                        entry.events,
+                        rg,
+                        wg,
+                        entry.base_read_gen,
+                        entry.base_write_gen,
+                    ));
+                }
                 entry.events = events;
                 entry.data = data;
                 entry.last_ready = 0;
                 entry.last_read_gen = u64::MAX;
                 entry.last_write_gen = u64::MAX;
+                entry.base_read_gen = rg;
+                entry.base_write_gen = wg;
                 entry.disabled = false;
                 if target.poll_events_depth((events & 0x7fff) as i16, 1) != 0 {
                     self.notify_gen = self.notify_gen.wrapping_add(1);
@@ -377,7 +432,14 @@ impl Epoll {
                 entry.last_ready = ready;
                 entry.last_read_gen = read_gen;
                 entry.last_write_gen = write_gen;
-                if disable {
+                if disable && !entry.disabled {
+                    self.retired_gen = self.retired_gen.wrapping_add(EpollEntry::gen_contribution(
+                        entry.events,
+                        read_gen,
+                        write_gen,
+                        entry.base_read_gen,
+                        entry.base_write_gen,
+                    ));
                     entry.disabled = true;
                 }
             }
@@ -476,8 +538,11 @@ impl Epoll {
         if depth >= EPOLL_MAX_DEPTH {
             return (0, 0);
         }
-        // 内层 epoll 对外层恒表现为可读（EPOLLIN），需融合自身 ctl 代数及子项的读写代数。
-        let mut combined = self.notify_gen.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // 内层 epoll 对外层恒表现为可读（EPOLLIN）：融合自身 ctl 代数、已退役增量与活跃条目关注方向的增量。
+        let mut combined = self
+            .notify_gen
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(self.retired_gen);
         for entry in self.entries.values() {
             if entry.disabled {
                 continue;
@@ -486,9 +551,13 @@ impl Epoll {
                 continue;
             };
             let (rg, wg) = target.epoll_event_gens_depth(depth + 1);
-            let mixed = rg.wrapping_mul(0xbf58_476d_1ce4_e5b9)
-                ^ wg.rotate_left(17).wrapping_mul(0x94d0_49bb_1331_11eb);
-            combined = combined.wrapping_add(mixed);
+            combined = combined.wrapping_add(EpollEntry::gen_contribution(
+                entry.events,
+                rg,
+                wg,
+                entry.base_read_gen,
+                entry.base_write_gen,
+            ));
         }
         (combined, 0)
     }
@@ -569,6 +638,12 @@ impl OpenFile {
     }
     pub fn is_timerfd(&self) -> bool {
         matches!(self.kind, Kind::TimerFd(_))
+    }
+    pub fn is_anon_fd(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::EventFd(_) | Kind::TimerFd(_) | Kind::Epoll(_)
+        )
     }
     pub fn is_epoll_supported(&self) -> bool {
         match &self.kind {
@@ -948,6 +1023,10 @@ impl OpenFile {
         if self.is_path_only() {
             return Err(EBADF);
         }
+        // Linux eventfd / timerfd / epoll 均使用 noop_llseek，返回 0。
+        if self.is_anon_fd() {
+            return Ok(0);
+        }
         let f = self.node().map_err(|_| ESPIPE)?;
         let pos = match whence {
             0 => SeekFrom::Start(u64::try_from(offset).map_err(|_| EINVAL)?),
@@ -1237,6 +1316,7 @@ impl Fds {
             parents: Vec::new(),
             cursor: 0,
             notify_gen: 0,
+            retired_gen: 0,
         }));
         self.add(
             OpenFile::new(Kind::Epoll(ep), 0o600, 2),

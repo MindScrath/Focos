@@ -1332,7 +1332,8 @@ impl Scheduler {
                 }
                 if !self.blocked.iter().any(|(task, w)| {
                     if task.group_signals.borrow().stopped {
-                        task.stopped_wake_timer_deadline().is_some()
+                        task.stopped_wake_timer_deadline(|tid| self.live().any(|t| t.pid == tid))
+                            .is_some()
                     } else {
                         w.external_wakeup(&task.fds) || task.timer_deadline().is_some()
                     }
@@ -1348,7 +1349,12 @@ impl Scheduler {
                     .iter()
                     .flat_map(|(task, w)| {
                         if task.group_signals.borrow().stopped {
-                            [task.stopped_wake_timer_deadline(), None]
+                            [
+                                task.stopped_wake_timer_deadline(|tid| {
+                                    self.live().any(|t| t.pid == tid)
+                                }),
+                                None,
+                            ]
                         } else {
                             [
                                 task.timer_deadline(),

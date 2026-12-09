@@ -16,6 +16,7 @@ pub(super) struct Info {
     pub sig: usize,
     code: i32,
     sender: usize,
+    timer_id: Option<i32>,
     overrun: i32,
     value: usize,
 }
@@ -26,6 +27,7 @@ impl Info {
             sig,
             code: 128,
             sender: 0,
+            timer_id: None,
             overrun: 0,
             value: 0,
         }
@@ -35,6 +37,7 @@ impl Info {
             sig,
             code: -2, // SI_TIMER
             sender: timer_id as usize,
+            timer_id: Some(timer_id),
             overrun,
             value,
         }
@@ -53,6 +56,7 @@ impl Info {
             sig: super::SIGCHLD,
             code,
             sender: pid,
+            timer_id: None,
             overrun: 0,
             value: value as usize,
         }
@@ -62,6 +66,7 @@ impl Info {
             sig,
             code: 1,
             sender: 0,
+            timer_id: None,
             overrun: 0,
             value: address,
         }
@@ -70,9 +75,9 @@ impl Info {
         let mut buf = [0; 128];
         buf[..4].copy_from_slice(&(self.sig as i32).to_le_bytes());
         buf[8..12].copy_from_slice(&self.code.to_le_bytes());
-        if self.code == -2 {
+        if let Some(tid) = self.timer_id {
             // SI_TIMER: si_timerid (16..20), si_overrun (20..24), si_value (24..32)
-            buf[16..20].copy_from_slice(&(self.sender as i32).to_le_bytes());
+            buf[16..20].copy_from_slice(&tid.to_le_bytes());
             buf[20..24].copy_from_slice(&self.overrun.to_le_bytes());
             buf[24..32].copy_from_slice(&self.value.to_le_bytes());
         } else if matches!(self.sig, 4 | 5 | 7 | 8 | 11) && self.code > 0 {
@@ -110,9 +115,9 @@ impl Signals {
         self.bits = bits;
     }
     fn push_checked(&mut self, info: Info) -> Result<bool> {
-        if info.code == -2 {
-            // SI_TIMER 按定时器身份（timerid）独立排队，避免不同定时器共用同一标准信号被去重丢弃。
-            if self.timers.iter().any(|i| i.sender == info.sender) {
+        if let Some(tid) = info.timer_id {
+            // 内核 POSIX 定时器信号按 timer_id 独立排队，与用户态 rt_sigqueueinfo(si_code = -2) 隔离。
+            if self.timers.iter().any(|i| i.timer_id == Some(tid)) {
                 return Ok(false);
             }
             if self.timers.len() >= 1024 {
@@ -157,15 +162,15 @@ impl Signals {
     }
     fn discard_collecting_timers(&mut self, sig: usize, timers: &mut alloc::vec::Vec<i32>) {
         if let Some(info) = self.standard.remove(&sig)
-            && info.code == -2
+            && let Some(tid) = info.timer_id
         {
-            timers.push(info.sender as i32);
+            timers.push(tid);
         }
         if sig >= 32 {
             self.realtime.retain(|i| {
                 if i.sig == sig {
-                    if i.code == -2 {
-                        timers.push(i.sender as i32);
+                    if let Some(tid) = i.timer_id {
+                        timers.push(tid);
                     }
                     false
                 } else {
@@ -175,7 +180,9 @@ impl Signals {
         }
         self.timers.retain(|i| {
             if i.sig == sig {
-                timers.push(i.sender as i32);
+                if let Some(tid) = i.timer_id {
+                    timers.push(tid);
+                }
                 false
             } else {
                 true
@@ -184,17 +191,15 @@ impl Signals {
         self.bits &= !bit(sig);
     }
     fn remove_timer(&mut self, timerid: i32) {
-        let tid = timerid as usize;
         self.standard
-            .retain(|_, info| !(info.code == -2 && info.sender == tid));
-        self.realtime
-            .retain(|info| !(info.code == -2 && info.sender == tid));
-        self.timers.retain(|info| info.sender != tid);
+            .retain(|_, info| info.timer_id != Some(timerid));
+        self.realtime.retain(|info| info.timer_id != Some(timerid));
+        self.timers.retain(|info| info.timer_id != Some(timerid));
         self.recompute_bits();
     }
     fn remove_all_timers(&mut self) {
-        self.standard.retain(|_, info| info.code != -2);
-        self.realtime.retain(|info| info.code != -2);
+        self.standard.retain(|_, info| info.timer_id.is_none());
+        self.realtime.retain(|info| info.timer_id.is_none());
         self.timers.clear();
         self.recompute_bits();
     }
@@ -403,9 +408,9 @@ impl Task {
             .discard_collecting_timers(sig, &mut dropped_timers);
         if self.claimed.is_some_and(|info| info.sig == sig)
             && let Some(info) = self.claimed.take()
-            && info.code == -2
+            && let Some(tid) = info.timer_id
         {
-            dropped_timers.push(info.sender as i32);
+            dropped_timers.push(tid);
         }
         {
             let mut g = self.group_signals.borrow_mut();
@@ -504,7 +509,7 @@ impl Task {
     }
     pub(super) fn clear_posix_timers(&mut self) {
         self.pending.remove_all_timers();
-        if self.claimed.is_some_and(|info| info.code == -2) {
+        if self.claimed.is_some_and(|info| info.timer_id.is_some()) {
             self.claimed = None;
         }
         let mut g = self.group_signals.borrow_mut();
@@ -519,11 +524,14 @@ impl Task {
             }
         }
     }
-    pub(super) fn stopped_wake_timer_deadline(&self) -> Option<u64> {
+    pub(super) fn stopped_wake_timer_deadline(
+        &self,
+        mut is_live_tid: impl FnMut(usize) -> bool,
+    ) -> Option<u64> {
         let g = self.group_signals.borrow();
         g.posix_timers
             .values()
-            .filter(|pt| matches!(pt.signo, 9 | 18))
+            .filter(|pt| matches!(pt.signo, 9 | 18) && pt.target_tid.is_none_or(&mut is_live_tid))
             .filter_map(PosixTimer::deadline_ticks)
             .min()
     }
@@ -535,10 +543,10 @@ impl Task {
             .pending
             .pop(sig)
             .or_else(|| self.group_signals.borrow_mut().pending.pop(sig))?;
-        if info.code == -2 {
+        if let Some(tid) = info.timer_id {
             // SI_TIMER：首次从 pending 取出时把最新累计的 overrun 写入 siginfo 并结算到 last_overrun。
             let mut g = self.group_signals.borrow_mut();
-            if let Some(pt) = g.posix_timers.get_mut(&(info.sender as i32)) {
+            if let Some(pt) = g.posix_timers.get_mut(&tid) {
                 info.overrun = pt.overrun;
                 pt.last_overrun = pt.overrun;
                 pt.overrun = 0;
@@ -590,6 +598,7 @@ impl Task {
                     pt.poll_fire(self.pid, proc_cpu_ns, thread_cpu_ns)
                 {
                     info.sender = id as usize;
+                    info.timer_id = Some(id);
                     if let Some(tid) = target_tid {
                         posix_directed.push((tid, info));
                     } else {
@@ -969,6 +978,7 @@ impl Scheduler {
             sig: sig as usize,
             code,
             sender,
+            timer_id: None,
             overrun: 0,
             value,
         };
@@ -1114,6 +1124,7 @@ impl Scheduler {
                 pt.poll_fire(owner_tid, proc_cpu_ns, thread_cpu_ns)
                     .map(|(target_tid, mut info)| {
                         info.sender = timerid as usize;
+                        info.timer_id = Some(timerid);
                         (target_tid, info)
                     })
             });
@@ -1166,7 +1177,7 @@ impl Scheduler {
         task.pending.remove_timer(timerid);
         if task
             .claimed
-            .is_some_and(|info| info.code == -2 && info.sender == timerid as usize)
+            .is_some_and(|info| info.timer_id == Some(timerid))
         {
             task.claimed = None;
         }
@@ -1178,9 +1189,7 @@ impl Scheduler {
         {
             if t.tgid == tgid {
                 t.pending.remove_timer(timerid);
-                if t.claimed
-                    .is_some_and(|info| info.code == -2 && info.sender == timerid as usize)
-                {
+                if t.claimed.is_some_and(|info| info.timer_id == Some(timerid)) {
                     t.claimed = None;
                 }
             }
@@ -1317,8 +1326,12 @@ impl Scheduler {
                 let dl = if flags & TIMER_ABSTIME != 0 {
                     val_total
                 } else {
-                    PosixTimer::now_ns(pt.clockid, proc_cpu_ns, thread_cpu_ns)
-                        .saturating_add(val_total)
+                    PosixTimer::now_ns(
+                        pt.clockid,
+                        proc_cpu_ns,
+                        pt.effective_thread_cpu_ns(thread_cpu_ns),
+                    )
+                    .saturating_add(val_total)
                 };
                 pt.deadline_ns = Some(dl);
                 pt.interval_ns = iv_total;

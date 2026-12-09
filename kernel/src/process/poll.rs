@@ -398,13 +398,18 @@ impl EpollWait {
         if ready.is_empty() && self.deadline.is_none_or(|d| now < d) {
             return Ok(None);
         }
+        let mut write_res = Ok(());
         for (i, ev) in ready.iter().enumerate() {
-            mem.write(events_ptr + i * EpollEvent::SIZE, &ev.to_bytes())?;
+            if let Err(e) = mem.write(events_ptr + i * EpollEvent::SIZE, &ev.to_bytes()) {
+                write_res = Err(e);
+                break;
+            }
         }
         drop(mem);
         if let Some(mask) = self.saved_mask.take() {
             task.signal_mask = mask;
         }
+        write_res?;
         Ok(Some(ready.len()))
     }
 }

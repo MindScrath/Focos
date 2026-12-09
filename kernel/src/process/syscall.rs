@@ -823,6 +823,7 @@ impl Scheduler {
                     a,
                     Cow::Borrowed(&[(b, c)]),
                     number == nr::WRITE,
+                    false,
                     self.timer.frequency,
                 );
             }
@@ -834,6 +835,7 @@ impl Scheduler {
                     a,
                     Cow::Owned(vectors),
                     number == nr::WRITEV,
+                    true,
                     self.timer.frequency,
                 );
             }
@@ -2148,6 +2150,9 @@ fn pio(
     mut offset: u64,
     write: bool,
 ) -> Result<Action> {
+    if file.is_anon_fd() {
+        return Err(ESPIPE);
+    }
     if write && !file.can_write() || !write && !file.can_read() {
         return Err(EBADF);
     }
@@ -2233,6 +2238,7 @@ fn io(
     fd: usize,
     vectors: Cow<'_, [(usize, usize)]>,
     write: bool,
+    vectored: bool,
     frequency: u64,
 ) -> Result<Action> {
     let file = task.fds.get(fd)?;
@@ -2322,6 +2328,7 @@ fn io(
             let op = EventFdWrite {
                 file: file.clone(),
                 vectors: vectors.into_owned(),
+                vectored,
                 index: 0,
                 written: 0,
             };
@@ -2331,6 +2338,7 @@ fn io(
             file: file.clone(),
             vectors: vectors.into_owned(),
             total: len,
+            vectored,
             index: 0,
             read: 0,
         };
@@ -2344,6 +2352,7 @@ fn io(
             file: file.clone(),
             vectors: vectors.into_owned(),
             total: len,
+            vectored,
             index: 0,
             read: 0,
         };
@@ -2396,6 +2405,7 @@ pub(super) struct FdRead {
     file: Rc<OpenFile>,
     vectors: Vec<(usize, usize)>,
     total: usize,
+    vectored: bool,
     index: usize,
     read: usize,
 }
@@ -2417,9 +2427,12 @@ impl FdRead {
         let nonblocking = self.file.flags() & NONBLOCK != 0;
         let mem = task.memory.borrow();
         if self.file.is_eventfd() {
-            // Linux 5.10+ eventfd 实现了 read_iter：单次读校验总长 >= 8 并跨 iovec 写出 8 字节。
+            // Linux 5.10+ eventfd 实现了 read_iter：单次读校验总长 >= 8，未就绪先返回 EAGAIN/阻塞再检目标页。
             if self.total < 8 {
                 return Err(EINVAL);
+            }
+            if !self.file.read_ready() {
+                return if nonblocking { Err(EAGAIN) } else { Ok(None) };
             }
             let mut rem = 8usize;
             for &(addr, size) in &self.vectors {
@@ -2459,14 +2472,29 @@ impl FdRead {
                 Err(e) => Err(e),
             };
         }
-        // timerfd 逐段 readv：每段 >= 8 校验先于内存校验，仅检查前 8 字节，段内短读立即返回。
+        // timerfd 逐段 readv：向量调用跳过 0 长度段，每段 >= 8 校验后先判就绪再检目标页，段内短读立即返回。
         while self.index < self.vectors.len() {
             let (addr, size) = self.vectors[self.index];
+            if self.vectored && size == 0 {
+                self.index += 1;
+                continue;
+            }
             if size < 8 {
                 return if self.read > 0 {
                     Ok(Some(self.read))
                 } else {
                     Err(EINVAL)
+                };
+            }
+            if !self.file.read_ready() {
+                return if nonblocking {
+                    if self.read > 0 {
+                        Ok(Some(self.read))
+                    } else {
+                        Err(EAGAIN)
+                    }
+                } else {
+                    Ok(None)
                 };
             }
             if let Err(e) = mem.check(addr, 8, true) {
@@ -2515,6 +2543,7 @@ impl FdRead {
 pub(super) struct EventFdWrite {
     file: Rc<OpenFile>,
     vectors: Vec<(usize, usize)>,
+    vectored: bool,
     index: usize,
     written: usize,
 }
@@ -2529,6 +2558,10 @@ impl EventFdWrite {
         let mem = task.memory.borrow();
         while self.index < self.vectors.len() {
             let (addr, size) = self.vectors[self.index];
+            if self.vectored && size == 0 {
+                self.index += 1;
+                continue;
+            }
             if size != 8 {
                 return if self.written > 0 {
                     Ok(Some(self.written))
