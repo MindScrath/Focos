@@ -131,6 +131,14 @@ pub mod nr {
     pub const GETEGID: usize = 177;
     pub const GETTID: usize = 178;
     pub const SYSINFO: usize = 179;
+    pub const MSGGET: usize = 186;
+    pub const MSGCTL: usize = 187;
+    pub const MSGRCV: usize = 188;
+    pub const MSGSND: usize = 189;
+    pub const SEMGET: usize = 190;
+    pub const SEMCTL: usize = 191;
+    pub const SEMTIMEDOP: usize = 192;
+    pub const SEMOP: usize = 193;
     pub const SHMGET: usize = 194;
     pub const SHMCTL: usize = 195;
     pub const SHMAT: usize = 196;

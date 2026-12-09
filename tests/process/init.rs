@@ -5779,6 +5779,7 @@ extern "C" fn start(stack: *const usize) -> ! {
             b"user: supplementary groups and exec credentials",
             check_exec_credentials,
         ),
+        probe(b"user: sysv ipc", check_sysv_ipc),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
@@ -5962,4 +5963,857 @@ fn ticks() -> usize {
         asm!("rdtime {}", out(reg) value, options(nomem, nostack));
     }
     value
+}
+
+fn check_sysv_ipc() {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Ipc64Perm {
+        key: i32,
+        uid: u32,
+        gid: u32,
+        cuid: u32,
+        cgid: u32,
+        mode: u32,
+        seq: u16,
+        _pad2: u16,
+        _pad3: u32,
+        _unused1: u64,
+        _unused2: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Msqid64Ds {
+        msg_perm: Ipc64Perm,
+        msg_stime: i64,
+        msg_rtime: i64,
+        msg_ctime: i64,
+        msg_cbytes: u64,
+        msg_qnum: u64,
+        msg_qbytes: u64,
+        msg_lspid: i32,
+        msg_lrpid: i32,
+        _unused4: u64,
+        _unused5: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Semid64Ds {
+        sem_perm: Ipc64Perm,
+        sem_otime: i64,
+        sem_ctime: i64,
+        sem_nsems: u64,
+        _unused3: u64,
+        _unused4: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Shmid64Ds {
+        shm_perm: Ipc64Perm,
+        shm_segsz: u64,
+        shm_atime: i64,
+        shm_dtime: i64,
+        shm_ctime: i64,
+        shm_cpid: i32,
+        shm_lpid: i32,
+        shm_nattch: u64,
+        _unused4: u64,
+        _unused5: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ShmInfo64 {
+        shmmax: u64,
+        shmmin: u64,
+        shmmni: u64,
+        shmseg: u64,
+        shmall: u64,
+        _unused1: u64,
+        _unused2: u64,
+        _unused3: u64,
+        _unused4: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ShmInfo {
+        used_ids: i32,
+        _pad: u32,
+        shm_tot: u64,
+        shm_rss: u64,
+        shm_swp: u64,
+        swap_attempts: u64,
+        swap_successes: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MsgInfo {
+        msgpool: i32,
+        msgmap: i32,
+        msgmax: i32,
+        msgmnb: i32,
+        msgmni: i32,
+        msgssz: i32,
+        msgtql: i32,
+        msgseg: u16,
+        _pad: u16,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SemInfo {
+        semmap: i32,
+        semmni: i32,
+        semmns: i32,
+        semmnu: i32,
+        semmsl: i32,
+        semopm: i32,
+        semume: i32,
+        semusz: i32,
+        semvmx: i32,
+        semaem: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SemBuf {
+        sem_num: u16,
+        sem_op: i16,
+        sem_flg: i16,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MsgBuf16 {
+        mtype: i64,
+        mtext: [u8; 16],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    const _: () = assert!(core::mem::size_of::<Ipc64Perm>() == 48);
+    const _: () = assert!(core::mem::size_of::<Msqid64Ds>() == 120);
+    const _: () = assert!(core::mem::size_of::<Semid64Ds>() == 88);
+    const _: () = assert!(core::mem::size_of::<Shmid64Ds>() == 112);
+    const _: () = assert!(core::mem::size_of::<ShmInfo64>() == 72);
+    const _: () = assert!(core::mem::size_of::<ShmInfo>() == 48);
+    const _: () = assert!(core::mem::size_of::<MsgInfo>() == 32);
+    const _: () = assert!(core::mem::size_of::<SemInfo>() == 40);
+    const _: () = assert!(core::mem::size_of::<SemBuf>() == 6);
+
+    const NR_MSGGET: usize = 186;
+    const NR_MSGCTL: usize = 187;
+    const NR_MSGRCV: usize = 188;
+    const NR_MSGSND: usize = 189;
+    const NR_SEMGET: usize = 190;
+    const NR_SEMCTL: usize = 191;
+    const NR_SEMTIMEDOP: usize = 192;
+    const NR_SEMOP: usize = 193;
+    const NR_SHMGET: usize = 194;
+    const NR_SHMCTL: usize = 195;
+    const NR_SHMAT: usize = 196;
+    const NR_SHMDT: usize = 197;
+
+    const IPC_CREAT: usize = 0o1000;
+    const IPC_EXCL: usize = 0o2000;
+    const IPC_NOWAIT: usize = 0o4000;
+    const IPC_RMID: usize = 0;
+    const IPC_SET: usize = 1;
+    const IPC_STAT: usize = 2;
+    const IPC_INFO: usize = 3;
+    const MSG_NOERROR: usize = 0o10000;
+    const MSG_EXCEPT: usize = 0o20000;
+    const MSG_STAT: usize = 11;
+    const MSG_INFO: usize = 12;
+    const MSG_STAT_ANY: usize = 13;
+    const SEM_UNDO: i16 = 0x1000;
+    const SEM_GETPID: usize = 11;
+    const SEM_GETVAL: usize = 12;
+    const SEM_GETALL: usize = 13;
+    const SEM_GETNCNT: usize = 14;
+    const SEM_GETZCNT: usize = 15;
+    const SEM_SETVAL: usize = 16;
+    const SEM_SETALL: usize = 17;
+    const SEM_STAT: usize = 18;
+    const SEM_INFO: usize = 19;
+    const SEM_STAT_ANY: usize = 20;
+    const SHM_LOCK: usize = 11;
+    const SHM_UNLOCK: usize = 12;
+    const SHM_STAT: usize = 13;
+    const SHM_INFO: usize = 14;
+    const SHM_STAT_ANY: usize = 15;
+
+    // 1. 消息队列：创建、跨进程阻塞收发、msgtyp 选择、qbytes==0 0B 拒绝、EFAULT 不消费、EIDRM、权限与统计。
+    let mkey = 0x51a0_0001usize;
+    assert_eq!(call(NR_MSGGET, mkey, 0o600, 0), -2); // ENOENT
+    let msqid = call(NR_MSGGET, mkey, IPC_CREAT | IPC_EXCL | 0o600, 0);
+    assert!(msqid > 0);
+    assert_eq!(call(NR_MSGGET, mkey, IPC_CREAT | IPC_EXCL | 0o600, 0), -17); // EEXIST
+    assert_eq!(call(NR_MSGGET, mkey, 0o600, 0), msqid);
+
+    // 跨进程阻塞 msgrcv + msgsnd 唤醒
+    let child = fork();
+    if child == 0 {
+        let mut rbuf = MsgBuf16 {
+            mtype: 0,
+            mtext: [0; 16],
+        };
+        let n = syscall(
+            NR_MSGRCV,
+            [
+                msqid as usize,
+                (&mut rbuf as *mut MsgBuf16) as usize,
+                16,
+                7,
+                0,
+                0,
+            ],
+        );
+        assert_eq!(n, 5);
+        assert_eq!(rbuf.mtype, 7);
+        assert_eq!(&rbuf.mtext[..5], b"hello");
+        exit(0);
+    }
+    let sbuf = MsgBuf16 {
+        mtype: 7,
+        mtext: *b"hello\0\0\0\0\0\0\0\0\0\0\0",
+    };
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                msqid as usize,
+                (&sbuf as *const MsgBuf16) as usize,
+                5,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(wait(child), 0);
+
+    // msgtyp < 0 / MSG_EXCEPT / E2BIG / MSG_NOERROR / EFAULT 不消费消息
+    let m10 = MsgBuf16 {
+        mtype: 10,
+        mtext: *b"ten-payload\0\0\0\0\0",
+    };
+    let m3 = MsgBuf16 {
+        mtype: 3,
+        mtext: *b"three\0\0\0\0\0\0\0\0\0\0\0",
+    };
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                msqid as usize,
+                (&m10 as *const MsgBuf16) as usize,
+                11,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                msqid as usize,
+                (&m3 as *const MsgBuf16) as usize,
+                5,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    // 坏指针 msgrcv 返 EFAULT 且不消耗消息
+    assert_eq!(
+        syscall(NR_MSGRCV, [msqid as usize, 0, 16, 3, IPC_NOWAIT, 0]),
+        -14
+    );
+    // E2BIG
+    let mut small = MsgBuf16 {
+        mtype: 0,
+        mtext: [0; 16],
+    };
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                msqid as usize,
+                (&mut small as *mut MsgBuf16) as usize,
+                2,
+                (-5isize) as usize,
+                IPC_NOWAIT,
+                0,
+            ]
+        ),
+        -7
+    );
+    // msgtyp = -5 选中 mtype == 3，带 MSG_NOERROR 截断读取 2 字节
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                msqid as usize,
+                (&mut small as *mut MsgBuf16) as usize,
+                2,
+                (-5isize) as usize,
+                IPC_NOWAIT | MSG_NOERROR,
+                0,
+            ]
+        ),
+        2
+    );
+    assert_eq!(small.mtype, 3);
+    assert_eq!(&small.mtext[..2], b"th");
+    // MSG_EXCEPT 匹配非 99 的 mtype == 10
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                msqid as usize,
+                (&mut small as *mut MsgBuf16) as usize,
+                16,
+                99,
+                IPC_NOWAIT | MSG_EXCEPT,
+                0,
+            ]
+        ),
+        11
+    );
+    assert_eq!(small.mtype, 10);
+    assert_eq!(&small.mtext[..11], b"ten-payload");
+
+    // IPC_STAT / MSG_STAT / MSG_INFO / IPC_SET (qbytes=0 -> 0B msgsnd 返 EAGAIN)
+    let mut mds = Msqid64Ds::default();
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            msqid as usize,
+            IPC_STAT,
+            (&mut mds as *mut Msqid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(mds.msg_perm.key, mkey as i32);
+    assert_eq!(mds.msg_qnum, 0);
+    let mut minfo = MsgInfo::default();
+    assert!(
+        call(
+            NR_MSGCTL,
+            0,
+            IPC_INFO,
+            (&mut minfo as *mut MsgInfo) as usize
+        ) >= 0
+    );
+    assert_eq!(minfo.msgmax, 8192);
+    assert!(
+        call(
+            NR_MSGCTL,
+            0,
+            MSG_INFO,
+            (&mut minfo as *mut MsgInfo) as usize
+        ) >= 0
+    );
+    assert!(minfo.msgpool >= 1);
+    let mut stat_ds = Msqid64Ds::default();
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            0,
+            MSG_STAT,
+            (&mut stat_ds as *mut Msqid64Ds) as usize
+        ),
+        msqid
+    );
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            0,
+            MSG_STAT_ANY,
+            (&mut stat_ds as *mut Msqid64Ds) as usize
+        ),
+        msqid
+    );
+    mds.msg_qbytes = 0;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            msqid as usize,
+            IPC_SET,
+            (&mds as *const Msqid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                msqid as usize,
+                (&sbuf as *const MsgBuf16) as usize,
+                0,
+                IPC_NOWAIT,
+                0,
+                0,
+            ]
+        ),
+        -11
+    );
+
+    // 阻塞中的 msgrcv 遇到 IPC_RMID 返 EIDRM (-43)
+    let mut p_rm = [-1i32; 2];
+    assert_eq!(call(59, p_rm.as_mut_ptr() as usize, 0, 0), 0);
+    let rm_child = fork();
+    if rm_child == 0 {
+        call(57, p_rm[0] as usize, 0, 0);
+        assert_eq!(write(p_rm[1] as usize, b"R"), 1);
+        call(57, p_rm[1] as usize, 0, 0);
+        let mut rbuf = MsgBuf16 {
+            mtype: 0,
+            mtext: [0; 16],
+        };
+        let r = syscall(
+            NR_MSGRCV,
+            [
+                msqid as usize,
+                (&mut rbuf as *mut MsgBuf16) as usize,
+                16,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert_eq!(r, -43); // EIDRM
+        exit(0);
+    }
+    call(57, p_rm[1] as usize, 0, 0);
+    let mut tok = [0u8; 1];
+    assert_eq!(read(p_rm[0] as usize, &mut tok), 1);
+    call(57, p_rm[0] as usize, 0, 0);
+    // 让子进程进入 msgrcv 阻塞态后再删除队列
+    for _ in 0..8 {
+        call(124, 0, 0, 0);
+    }
+    assert_eq!(call(NR_MSGCTL, msqid as usize, IPC_RMID, 0), 0);
+    assert_eq!(wait(rm_child), 0);
+
+    // 补充组权限校验（非属主同组可访问，非组员拒 EACCES，非属主 IPC_RMID 拒 EPERM）
+    let gkey = 0x51a0_0002usize;
+    let gmsq = call(NR_MSGGET, gkey, IPC_CREAT | 0o060, 0);
+    assert!(gmsq > 0);
+    let mut gds = Msqid64Ds::default();
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            gmsq as usize,
+            IPC_STAT,
+            (&mut gds as *mut Msqid64Ds) as usize
+        ),
+        0
+    );
+    gds.msg_perm.gid = 200;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            gmsq as usize,
+            IPC_SET,
+            (&gds as *const Msqid64Ds) as usize
+        ),
+        0
+    );
+    let gchild = fork();
+    if gchild == 0 {
+        let groups = [200u32];
+        assert_eq!(call(159, 1, groups.as_ptr() as usize, 0), 0); // setgroups([200])
+        assert_eq!(call(144, 1000, 1000, 0), 0); // setgid(1000)
+        assert_eq!(call(146, 1000, 1000, 0), 0); // setuid(1000)
+        assert_eq!(
+            syscall(
+                NR_MSGSND,
+                [
+                    gmsq as usize,
+                    (&sbuf as *const MsgBuf16) as usize,
+                    4,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        assert_eq!(call(NR_MSGCTL, gmsq as usize, IPC_RMID, 0), -1); // EPERM
+        exit(0);
+    }
+    assert_eq!(wait(gchild), 0);
+    let gdeny = fork();
+    if gdeny == 0 {
+        assert_eq!(call(159, 0, 0, 0), 0);
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        assert_eq!(
+            syscall(
+                NR_MSGSND,
+                [
+                    gmsq as usize,
+                    (&sbuf as *const MsgBuf16) as usize,
+                    4,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            -13
+        ); // EACCES
+        exit(0);
+    }
+    assert_eq!(wait(gdeny), 0);
+    assert_eq!(call(NR_MSGCTL, gmsq as usize, IPC_RMID, 0), 0);
+
+    // 2. 信号量：88 字节 Semid64Ds 防踩栈哨兵、SEM_GETNCNT/ZCNT、semtimedop、SEM_UNDO 退出恢复与 EIDRM。
+    #[repr(C)]
+    struct SemDsGuarded {
+        ds: Semid64Ds,
+        canary: [u8; 32],
+    }
+    let semid = call(NR_SEMGET, 0, 2, IPC_CREAT | 0o600);
+    assert!(semid > 0);
+    let mut guarded = SemDsGuarded {
+        ds: Semid64Ds::default(),
+        canary: [0x5au8; 32],
+    };
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                semid as usize,
+                0,
+                IPC_STAT,
+                (&mut guarded.ds as *mut Semid64Ds) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(guarded.ds.sem_nsems, 2);
+    assert_eq!(guarded.canary, [0x5au8; 32]); // 严格 88 字节，不越界踩栈
+
+    let mut sinfo = SemInfo::default();
+    assert!(
+        syscall(
+            NR_SEMCTL,
+            [0, 0, IPC_INFO, (&mut sinfo as *mut SemInfo) as usize, 0, 0]
+        ) >= 0
+    );
+    assert_eq!(sinfo.semvmx, 32767);
+    assert!(
+        syscall(
+            NR_SEMCTL,
+            [0, 0, SEM_INFO, (&mut sinfo as *mut SemInfo) as usize, 0, 0]
+        ) >= 0
+    );
+    assert!(sinfo.semusz >= 1);
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                0,
+                0,
+                SEM_STAT,
+                (&mut guarded.ds as *mut Semid64Ds) as usize,
+                0,
+                0,
+            ]
+        ),
+        semid
+    );
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                0,
+                0,
+                SEM_STAT_ANY,
+                (&mut guarded.ds as *mut Semid64Ds) as usize,
+                0,
+                0,
+            ]
+        ),
+        semid
+    );
+
+    // SETALL / GETALL
+    let init_vals = [1u16, 1u16];
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                semid as usize,
+                0,
+                SEM_SETALL,
+                init_vals.as_ptr() as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut got_vals = [0u16; 2];
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                semid as usize,
+                0,
+                SEM_GETALL,
+                got_vals.as_mut_ptr() as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(got_vals, [1, 1]);
+
+    // semtimedop 零超时立即满足 -> 0；不可满足 -> EAGAIN
+    let zero_ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let op_dec0 = [SemBuf {
+        sem_num: 0,
+        sem_op: -1,
+        sem_flg: 0,
+    }];
+    assert_eq!(
+        syscall(
+            NR_SEMTIMEDOP,
+            [
+                semid as usize,
+                op_dec0.as_ptr() as usize,
+                1,
+                (&zero_ts as *const Timespec) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_SEMTIMEDOP,
+            [
+                semid as usize,
+                op_dec0.as_ptr() as usize,
+                1,
+                (&zero_ts as *const Timespec) as usize,
+                0,
+                0,
+            ]
+        ),
+        -11
+    );
+
+    // 多操作阻塞：sem[0]==0, sem[1]==1，操作 [{0, 0}, {1, 0}] 实际阻塞在 sem[1]==0，仅计入 sem[1] 的 zcnt
+    let mut p_sem = [-1i32; 2];
+    assert_eq!(call(59, p_sem.as_mut_ptr() as usize, 0, 0), 0);
+    let sem_waiter = fork();
+    if sem_waiter == 0 {
+        call(57, p_sem[0] as usize, 0, 0);
+        assert_eq!(write(p_sem[1] as usize, b"S"), 1);
+        call(57, p_sem[1] as usize, 0, 0);
+        let ops = [
+            SemBuf {
+                sem_num: 0,
+                sem_op: 0,
+                sem_flg: 0,
+            },
+            SemBuf {
+                sem_num: 1,
+                sem_op: 0,
+                sem_flg: 0,
+            },
+        ];
+        assert_eq!(call(NR_SEMOP, semid as usize, ops.as_ptr() as usize, 2), 0);
+        exit(0);
+    }
+    call(57, p_sem[1] as usize, 0, 0);
+    assert_eq!(read(p_sem[0] as usize, &mut tok), 1);
+    call(57, p_sem[0] as usize, 0, 0);
+    for _ in 0..8 {
+        call(124, 0, 0, 0);
+    }
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 0, SEM_GETZCNT, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 1, SEM_GETZCNT, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 1, SEM_GETNCNT, 0, 0, 0]),
+        0
+    );
+    // 将 sem[1] 归零唤醒子进程
+    let op_dec1 = [SemBuf {
+        sem_num: 1,
+        sem_op: -1,
+        sem_flg: 0,
+    }];
+    assert_eq!(
+        call(NR_SEMOP, semid as usize, op_dec1.as_ptr() as usize, 1),
+        0
+    );
+    assert_eq!(wait(sem_waiter), 0);
+
+    // SEM_UNDO 子进程退出恢复信号量并更新 sempid
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 0, SEM_SETVAL, 5, 0, 0]),
+        0
+    );
+    let undo_child = fork();
+    if undo_child == 0 {
+        let ops = [SemBuf {
+            sem_num: 0,
+            sem_op: -2,
+            sem_flg: SEM_UNDO,
+        }];
+        assert_eq!(call(NR_SEMOP, semid as usize, ops.as_ptr() as usize, 1), 0);
+        exit(0);
+    }
+    assert_eq!(wait(undo_child), 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 0, SEM_GETVAL, 0, 0, 0]),
+        5
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 0, SEM_GETPID, 0, 0, 0]),
+        undo_child
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 0, IPC_RMID, 0, 0, 0]),
+        0
+    );
+
+    // 3. 共享内存：ShmInfo64 (72B)、SHM_INFO (48B)、SHM_DEST、SHM_LOCK/UNLOCK、权限与 STAT_ANY。
+    let skey = 0x51a0_0003usize;
+    let shmid = call(NR_SHMGET, skey, 4096, IPC_CREAT | IPC_EXCL | 0o600);
+    assert!(shmid > 0);
+    let addr = call(NR_SHMAT, shmid as usize, 0, 0);
+    assert!(addr > 0);
+    unsafe { *(addr as *mut u32) = 0x1234_5678 };
+
+    assert_eq!(call(NR_SHMCTL, shmid as usize, SHM_LOCK, 0), 0);
+    let mut shds = Shmid64Ds::default();
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            shmid as usize,
+            IPC_STAT,
+            (&mut shds as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(shds.shm_segsz, 4096);
+    assert_eq!(shds.shm_nattch, 1);
+    assert_ne!(shds.shm_perm.mode & 0o2000, 0); // SHM_LOCKED
+    assert_eq!(call(NR_SHMCTL, shmid as usize, SHM_UNLOCK, 0), 0);
+
+    let mut shinfo64 = ShmInfo64::default();
+    assert!(
+        call(
+            NR_SHMCTL,
+            0,
+            IPC_INFO,
+            (&mut shinfo64 as *mut ShmInfo64) as usize
+        ) >= 0
+    );
+    assert_eq!(shinfo64.shmmin, 1);
+    assert_eq!(shinfo64.shmmni, 4096);
+    let mut shinfo = ShmInfo::default();
+    assert!(
+        call(
+            NR_SHMCTL,
+            0,
+            SHM_INFO,
+            (&mut shinfo as *mut ShmInfo) as usize
+        ) >= 0
+    );
+    assert!(shinfo.used_ids >= 1 && shinfo.shm_tot >= 1);
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            0,
+            SHM_STAT,
+            (&mut shds as *mut Shmid64Ds) as usize
+        ),
+        shmid
+    );
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            0,
+            SHM_STAT_ANY,
+            (&mut shds as *mut Shmid64Ds) as usize
+        ),
+        shmid
+    );
+
+    // 非属主拒 SHM_STAT/IPC_RMID，放行 SHM_STAT_ANY
+    let shm_other = fork();
+    if shm_other == 0 {
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        let mut d = Shmid64Ds::default();
+        assert_eq!(
+            call(NR_SHMCTL, 0, SHM_STAT, (&mut d as *mut Shmid64Ds) as usize),
+            -13
+        );
+        assert_eq!(
+            call(
+                NR_SHMCTL,
+                0,
+                SHM_STAT_ANY,
+                (&mut d as *mut Shmid64Ds) as usize
+            ),
+            shmid
+        );
+        assert_eq!(call(NR_SHMCTL, shmid as usize, IPC_RMID, 0), -1);
+        exit(0);
+    }
+    assert_eq!(wait(shm_other), 0);
+
+    // IPC_RMID 在 nattach > 0 时标记 SHM_DEST 且允许继续 shmat，但按 key shmget 返 ENOENT
+    assert_eq!(call(NR_SHMCTL, shmid as usize, IPC_RMID, 0), 0);
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            shmid as usize,
+            IPC_STAT,
+            (&mut shds as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    assert_ne!(shds.shm_perm.mode & 0o1000, 0); // SHM_DEST
+    assert_eq!(call(NR_SHMGET, skey, 4096, 0o600), -2); // ENOENT
+    let addr2 = call(NR_SHMAT, shmid as usize, 0, 0);
+    assert!(addr2 > 0);
+    assert_eq!(unsafe { *(addr2 as *const u32) }, 0x1234_5678);
+    assert_eq!(call(NR_SHMDT, addr2 as usize, 0, 0), 0);
+    assert_eq!(call(NR_SHMDT, addr as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            shmid as usize,
+            IPC_STAT,
+            (&mut shds as *mut Shmid64Ds) as usize
+        ),
+        -22
+    ); // 已彻底回收
 }

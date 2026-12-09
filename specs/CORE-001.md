@@ -61,6 +61,12 @@ UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单�
 
 `RLIMIT_CORE`、`RLIMIT_RSS`、`RLIMIT_LOCKS`、`RLIMIT_SIGPENDING`、`RLIMIT_MSGQUEUE`、`RLIMIT_NICE` 和 `RLIMIT_RTTIME` 当前只保存和回读数值。相应的 core dump、RSS 限制、锁计数、待处理信号配额、POSIX 消息队列、nice 权限限制和实时 CPU 配额尚未接入强制执行。
 
+## System V IPC
+
+- 消息队列（`msgget`/`msgsnd`/`msgrcv`/`msgctl`）、信号量集（`semget`/`semop`/`semtimedop`/`semctl`）与共享内存（`shmget`/`shmat`/`shmdt`/`shmctl`）共享统一的 `IpcPerm` 权限与属主校验（含补充组），所有用户态 ABI 结构体严格按 RV64 Linux `asm-generic` 布局定义（`Ipc64Perm` 48B、`Msqid64Ds` 120B、`Semid64Ds` 88B、`Shmid64Ds` 112B、`ShmInfo64` 72B、`ShmInfo` 48B、`MsgInfo` 32B、`SemInfo` 40B、`SemBuf` 6B）。
+- `msgsnd`/`msgrcv`/`semop`/`semtimedop` 支持 `Wait` 阻塞唤醒、被信号打断返回 `-EINTR`（不自动重启）以及 `IPC_RMID` 唤醒阻塞者返回 `-EIDRM`；`msgsnd` 同时校验字节上限与消息数上限（`msg_qnum + 1 <= msg_qbytes`），`msgrcv` 预检目标用户缓冲可写性且失败不消耗消息。
+- 信号量支持 `SEM_UNDO` 进程退出回滚（同步更新 `sempid`/`sem_otime`）、`SEM_GETNCNT`/`SEM_GETZCNT` 精确统计实际阻塞项及 `IPC_INFO`/`SEM_INFO`/`SEM_STAT`/`SEM_STAT_ANY`；共享内存 `IPC_RMID` 在 `nattach > 0` 时标记 `SHM_DEST` 延迟回收并支持 `SHM_LOCK`/`SHM_UNLOCK`、`IPC_INFO`/`SHM_INFO`/`SHM_STAT`/`SHM_STAT_ANY`。
+
 ## 怎样验收
 
 | 入口 | 可观察结果 |
