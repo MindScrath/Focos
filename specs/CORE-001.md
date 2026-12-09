@@ -67,6 +67,12 @@ UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单�
 - `msgsnd`/`msgrcv`/`semop`/`semtimedop` 支持 `Wait` 阻塞唤醒、被信号打断返回 `-EINTR`（不自动重启）以及 `IPC_RMID` 唤醒阻塞者返回 `-EIDRM`；`msgsnd` 同时校验字节上限与消息数上限（`msg_qnum + 1 <= msg_qbytes`），`msgrcv` 预检目标用户缓冲可写性且失败不消耗消息。
 - 信号量支持按 `CLONE_SYSVSEM` 引用计数共享的 `SEM_UNDO` 撤销表（单任务结束路径在最后持有者退出时回滚，同步更新 `sempid`/`sem_otime`）、`SEM_GETNCNT`/`SEM_GETZCNT` 精确统计实际阻塞项及 `IPC_INFO`/`SEM_INFO`/`SEM_STAT`/`SEM_STAT_ANY`；共享内存强制执行 `SHMALL` 总页数上限，`IPC_RMID` 在 `nattach > 0` 时标记 `SHM_DEST` 并清 `key` 延迟回收，支持按真实 UID 累计 `RLIMIT_MEMLOCK` 的 `SHM_LOCK`/`SHM_UNLOCK` 及 `IPC_INFO`/`SHM_INFO`/`SHM_STAT`/`SHM_STAT_ANY`。
 
+## 回环块设备（`/dev/loop*`）
+
+- `DevFs` 提供 `/dev/loop-control`（字符设备）及默认 `/dev/loop0`..`/dev/loop7`（可扩展至 `16` 个块设备，架构无关、`0 unsafe`）。
+- 支持 `LOOP_CTL_{ADD,REMOVE,GET_FREE}`、`LOOP_{SET,CLR}_FD`、`LOOP_{GET,SET}_STATUS{,64}`、`LOOP_SET_{CAPACITY,DIRECT_IO,BLOCK_SIZE}`、`LOOP_CONFIGURE` 以及通用块设备 `BLK{ROGET,ROSET,RRPART,GETSIZE,GETSIZE64,SSZGET,BSZGET,FLSBUF}` ioctl；所有 ABI 结构体均按 RV64 Linux UAPI 具名 `#[repr(C)]` 定义（`LoopInfo64` 232B、`LoopConfig` 304B 含 64B 全零 `__reserved` 与已知标志位校验、`LoopInfo` 160B、`BLKBSZGET` 4B `i32`）。
+- `LO_FLAGS_AUTOCLEAR`（及多打开描述符下的 `LOOP_CLR_FD`）由 `SharedVfsCore` 在最后一个打开描述符关闭且全部挂载点卸载后，于释放 `op_lock` 之后自动解绑底层文件。
+
 ## 怎样验收
 
 | 入口 | 可观察结果 |

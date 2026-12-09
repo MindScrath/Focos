@@ -5797,6 +5797,7 @@ extern "C" fn start(stack: *const usize) -> ! {
             check_exec_credentials,
         ),
         probe(b"user: sysv ipc", check_sysv_ipc),
+        probe(b"user: loop block device", check_loop_device),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
@@ -7522,4 +7523,432 @@ fn check_sysv_ipc() {
     assert_eq!(wait(unpriv_locker), 0);
     assert_eq!(call(NR_SHMCTL, priv_s1 as usize, IPC_RMID, 0), 0);
     assert_eq!(call(NR_SHMCTL, priv_s2 as usize, IPC_RMID, 0), 0);
+}
+
+fn check_loop_device() {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LoopInfo64 {
+        lo_device: u64,
+        lo_inode: u64,
+        lo_rdevice: u64,
+        lo_offset: u64,
+        lo_sizelimit: u64,
+        lo_number: u32,
+        lo_encrypt_type: u32,
+        lo_encrypt_key_size: u32,
+        lo_flags: u32,
+        lo_file_name: [u8; 64],
+        lo_crypt_name: [u8; 64],
+        lo_encrypt_key: [u8; 32],
+        lo_init: [u64; 2],
+    }
+    impl Default for LoopInfo64 {
+        fn default() -> Self {
+            Self {
+                lo_device: 0,
+                lo_inode: 0,
+                lo_rdevice: 0,
+                lo_offset: 0,
+                lo_sizelimit: 0,
+                lo_number: 0,
+                lo_encrypt_type: 0,
+                lo_encrypt_key_size: 0,
+                lo_flags: 0,
+                lo_file_name: [0; 64],
+                lo_crypt_name: [0; 64],
+                lo_encrypt_key: [0; 32],
+                lo_init: [0; 2],
+            }
+        }
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct LoopConfig {
+        fd: u32,
+        block_size: u32,
+        info: LoopInfo64,
+        reserved: [u64; 8],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LoopInfo {
+        lo_number: i32,
+        lo_device: u32,
+        lo_inode: u64,
+        lo_rdevice: u32,
+        lo_offset: i32,
+        lo_encrypt_type: i32,
+        lo_encrypt_key_size: i32,
+        lo_flags: i32,
+        lo_name: [u8; 64],
+        lo_encrypt_key: [u8; 32],
+        _pad: u32,
+        lo_init: [u64; 2],
+        reserved: [u8; 4],
+        _tail_pad: [u8; 4],
+    }
+    impl Default for LoopInfo {
+        fn default() -> Self {
+            Self {
+                lo_number: 0,
+                lo_device: 0,
+                lo_inode: 0,
+                lo_rdevice: 0,
+                lo_offset: 0,
+                lo_encrypt_type: 0,
+                lo_encrypt_key_size: 0,
+                lo_flags: 0,
+                lo_name: [0; 64],
+                lo_encrypt_key: [0; 32],
+                _pad: 0,
+                lo_init: [0; 2],
+                reserved: [0; 4],
+                _tail_pad: [0; 4],
+            }
+        }
+    }
+    const _: () = assert!(core::mem::size_of::<LoopInfo64>() == 232);
+    const _: () = assert!(core::mem::size_of::<LoopConfig>() == 304);
+    const _: () = assert!(core::mem::size_of::<LoopInfo>() == 160);
+
+    const NR_OPENAT: usize = 56;
+    const NR_CLOSE: usize = 57;
+    const NR_IOCTL: usize = 29;
+    const NR_FTRUNCATE: usize = 46;
+    const NR_PREAD64: usize = 67;
+    const NR_PWRITE64: usize = 68;
+    const NR_UNLINKAT: usize = 35;
+    const AT_FDCWD: usize = (-100isize) as usize;
+    const O_RDWR: usize = 2;
+    const O_CREAT: usize = 0x40;
+    const O_TRUNC: usize = 0x200;
+
+    const LOOP_CTL_ADD: usize = 0x4C80;
+    const LOOP_CTL_REMOVE: usize = 0x4C81;
+    const LOOP_CTL_GET_FREE: usize = 0x4C82;
+    const LOOP_SET_FD: usize = 0x4C00;
+    const LOOP_CLR_FD: usize = 0x4C01;
+    const LOOP_GET_STATUS: usize = 0x4C03;
+    const LOOP_SET_STATUS64: usize = 0x4C04;
+    const LOOP_GET_STATUS64: usize = 0x4C05;
+    const LOOP_SET_BLOCK_SIZE: usize = 0x4C09;
+    const LOOP_CONFIGURE: usize = 0x4C0A;
+    const LO_FLAGS_READ_ONLY: u32 = 1;
+    const LO_FLAGS_AUTOCLEAR: u32 = 4;
+
+    const BLKROSET: usize = 0x125D;
+    const BLKROGET: usize = 0x125E;
+    const BLKGETSIZE: usize = 0x1260;
+    const BLKFLSBUF: usize = 0x1261;
+    const BLKSSZGET: usize = 0x1268;
+    const BLKBSZGET: usize = 0x8008_1270;
+    const BLKGETSIZE64: usize = 0x8008_1272;
+
+    // 1. /dev/loop-control：GET_FREE、ADD/REMOVE 及负号/重复/打开占用校验
+    let ctl = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/dev/loop-control".as_ptr() as usize,
+            O_RDWR,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(ctl >= 0);
+    let free_nr = call(NR_IOCTL, ctl as usize, LOOP_CTL_GET_FREE, 0);
+    assert_eq!(free_nr, 0);
+    assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_ADD, 0), -17); // EEXIST
+    assert_eq!(
+        call(NR_IOCTL, ctl as usize, LOOP_CTL_ADD, (-1isize) as usize),
+        -22
+    ); // EINVAL
+    assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_ADD, 9), 9);
+    assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_REMOVE, 9), 0);
+
+    // 2. 准备 16 KiB 镜像文件
+    let img = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/loop-test.img".as_ptr() as usize,
+            O_RDWR | O_CREAT | O_TRUNC,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(img >= 0);
+    assert_eq!(call(NR_FTRUNCATE, img as usize, 16384, 0), 0);
+
+    let lfd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    assert!(lfd >= 0);
+    // 设备正被打开，LOOP_CTL_REMOVE 须返 EBUSY (-16)
+    assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_REMOVE, 0), -16);
+
+    // 未绑定时 LOOP_GET_STATUS64 / LOOP_CLR_FD 返 ENXIO (-6)
+    let mut info64 = LoopInfo64::default();
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        -6
+    );
+    assert_eq!(call(NR_IOCTL, lfd as usize, LOOP_CLR_FD, 0), -6);
+
+    // 3. LOOP_CONFIGURE (304B) 严格校验 reserved[8] 全零与已知 flags
+    let mut bad_cfg = LoopConfig::default();
+    bad_cfg.fd = u32::MAX;
+    bad_cfg.reserved[7] = 1;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&bad_cfg as *const LoopConfig) as usize
+        ),
+        -22
+    );
+    let mut bad_flag_cfg = LoopConfig::default();
+    bad_flag_cfg.fd = img as u32;
+    bad_flag_cfg.info.lo_flags = 0x80;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&bad_flag_cfg as *const LoopConfig) as usize
+        ),
+        -22
+    );
+
+    // 合法 LOOP_CONFIGURE：offset=4096, sizelimit=8192, block_size=1024
+    let mut cfg = LoopConfig::default();
+    cfg.fd = img as u32;
+    cfg.block_size = 1024;
+    cfg.info.lo_offset = 4096;
+    cfg.info.lo_sizelimit = 8192;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&cfg as *const LoopConfig) as usize
+        ),
+        0
+    );
+
+    // 4. BLK* ioctl（含 BLKBSZGET 仅写 4B i32 防踩栈哨兵）
+    let mut size64 = 0u64;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKGETSIZE64,
+            (&mut size64 as *mut u64) as usize
+        ),
+        0
+    );
+    assert_eq!(size64, 8192);
+    let mut sectors = 0usize;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKGETSIZE,
+            (&mut sectors as *mut usize) as usize
+        ),
+        0
+    );
+    assert_eq!(sectors, 16);
+    let mut ssz = 0i32;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKSSZGET,
+            (&mut ssz as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(ssz, 1024);
+
+    #[repr(C)]
+    struct BszGuarded {
+        bsz: i32,
+        canary: [u8; 4],
+    }
+    let mut bsz_g = BszGuarded {
+        bsz: 0,
+        canary: [0x5a; 4],
+    };
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKBSZGET,
+            (&mut bsz_g.bsz as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(bsz_g.bsz, 4096);
+    assert_eq!(bsz_g.canary, [0x5a; 4]); // 严格 4 字节，不越界踩栈
+
+    let mut ro = -1i32;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKROGET,
+            (&mut ro as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(ro, 0);
+    assert_eq!(call(NR_IOCTL, lfd as usize, BLKFLSBUF, 0), 0);
+
+    // 通过 /dev/loop0 写入并从底层文件 offset=4096 读回核验
+    assert_eq!(
+        syscall(
+            NR_PWRITE64,
+            [lfd as usize, b"LOOP-IO!".as_ptr() as usize, 8, 0, 0, 0]
+        ),
+        8
+    );
+    let mut back = [0u8; 8];
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [img as usize, back.as_mut_ptr() as usize, 8, 4096, 0, 0]
+        ),
+        8
+    );
+    assert_eq!(&back, b"LOOP-IO!");
+
+    // LOOP_GET_STATUS64 / LOOP_GET_STATUS (160B)
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_eq!(info64.lo_offset, 4096);
+    assert_eq!(info64.lo_sizelimit, 8192);
+    assert_eq!(info64.lo_number, 0);
+    let mut info32 = LoopInfo::default();
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_GET_STATUS,
+            (&mut info32 as *mut LoopInfo) as usize
+        ),
+        0
+    );
+    assert_eq!(info32.lo_offset, 4096);
+    assert_eq!(info32.lo_number, 0);
+
+    // 5. 多打开者 LOOP_CLR_FD 置 AUTOCLEAR，最后一个 fd 关闭后自动解绑
+    let lfd2 = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    assert!(lfd2 >= 0);
+    assert_eq!(call(NR_IOCTL, lfd as usize, LOOP_CLR_FD, 0), 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd2 as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_ne!(info64.lo_flags & LO_FLAGS_AUTOCLEAR, 0);
+    assert_eq!(call(NR_CLOSE, lfd as usize, 0, 0), 0);
+    // lfd2 仍开着，尚未解绑
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd2 as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_eq!(call(NR_CLOSE, lfd2 as usize, 0, 0), 0);
+    // 重开 /dev/loop0，确认已自动解绑（ENXIO）
+    let lfd3 = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    assert!(lfd3 >= 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        -6
+    );
+
+    // 6. LOOP_SET_FD + BLKROSET + LOOP_SET_BLOCK_SIZE + LOOP_SET_STATUS64 + LOOP_CLR_FD
+    assert_eq!(call(NR_IOCTL, lfd3 as usize, LOOP_SET_FD, img as usize), 0);
+    assert_eq!(call(NR_IOCTL, lfd3 as usize, LOOP_SET_BLOCK_SIZE, 2048), 0);
+    let set_ro = 1i32;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKROSET,
+            (&set_ro as *const i32) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKROGET,
+            (&mut ro as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(ro, 1);
+    let mut ro_info = LoopInfo64::default();
+    ro_info.lo_flags = LO_FLAGS_READ_ONLY;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            LOOP_SET_STATUS64,
+            (&ro_info as *const LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_eq!(call(NR_IOCTL, lfd3 as usize, LOOP_CLR_FD, 0), 0);
+    assert_eq!(call(NR_CLOSE, lfd3 as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, img as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, ctl as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/loop-test.img".as_ptr() as usize,
+            0
+        ),
+        0
+    );
 }

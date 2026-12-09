@@ -9,7 +9,7 @@ use core::fmt::Write;
 
 use crate::block::{BLOCK_SIZE, SharedBlockDevice};
 use crate::fs::error::FsError;
-use crate::fs::vfs::{DirEntry, Filesystem, Metadata, NodeKind};
+use crate::fs::vfs::{DirEntry, Filesystem, LoopControl, LoopDevice, Metadata, NodeKind};
 
 const DEV_FS_DEV_ID: u64 = 2;
 const DEV_ROOT_INO: u64 = 1;
@@ -20,7 +20,9 @@ const DEV_RTC_INO: u64 = 5;
 const DEV_URANDOM_INO: u64 = 6;
 const DEV_RANDOM_INO: u64 = 7;
 const DEV_MISC_INO: u64 = 8;
+const DEV_LOOP_CTL_INO: u64 = 9;
 const DEV_BLOCK_INO_BASE: u64 = 16;
+const DEV_LOOP_INO_BASE: u64 = 0x1000;
 
 /// 控制台 I/O 回调接口，用于隔离 `/dev/console` 与底层架构/驱动。
 pub trait ConsoleIo: Send + Sync {
@@ -47,10 +49,11 @@ impl ConsoleIo for NullConsole {
     }
 }
 
-/// `/dev` 伪文件系统：提供 `null`、`zero`、`console`、`tty`、`rtc0`/`misc/rtc`、`urandom`/`random` 及注册的块设备节点。
+/// `/dev` 伪文件系统：提供 `null`、`zero`、`console`、`tty`、`rtc0`/`misc/rtc`、`urandom`/`random`、`loop-control`/`loop*` 及注册的块设备节点。
 pub struct DevFs {
     console: Arc<dyn ConsoleIo>,
     block_devices: Vec<(String, Arc<dyn SharedBlockDevice>)>,
+    loops: LoopControl,
     rng: Option<fn(&mut [u8])>,
 }
 
@@ -59,6 +62,7 @@ impl DevFs {
         Self {
             console,
             block_devices: Vec::new(),
+            loops: LoopControl::new(),
             rng: None,
         }
     }
@@ -70,6 +74,7 @@ impl DevFs {
         Self {
             console,
             block_devices,
+            loops: LoopControl::new(),
             rng: None,
         }
     }
@@ -79,10 +84,22 @@ impl DevFs {
         self
     }
 
+    pub fn loop_ino(nr: u32) -> u64 {
+        DEV_LOOP_INO_BASE + u64::from(nr)
+    }
+
     fn block_slot(&self, ino: u64) -> Option<(&str, &Arc<dyn SharedBlockDevice>)> {
+        if ino >= DEV_LOOP_INO_BASE {
+            return None;
+        }
         let idx = usize::try_from(ino.checked_sub(DEV_BLOCK_INO_BASE)?).ok()?;
         let (name, dev) = self.block_devices.get(idx)?;
         Some((name.as_str(), dev))
+    }
+
+    fn loop_slot(&self, ino: u64) -> Option<Arc<LoopDevice>> {
+        let nr = u32::try_from(ino.checked_sub(DEV_LOOP_INO_BASE)?).ok()?;
+        self.loops.get(nr)
     }
 
     /// 判断元数据是否指向本伪文件系统提供的 RTC 字符设备节点。
@@ -114,7 +131,18 @@ impl Filesystem for DevFs {
     }
 
     fn block_device(&self, ino: u64) -> Option<Arc<dyn SharedBlockDevice>> {
+        if let Some(loop_dev) = self.loop_slot(ino) {
+            return Some(loop_dev);
+        }
         self.block_slot(ino).map(|(_, dev)| dev.clone())
+    }
+
+    fn loop_device(&self, ino: u64) -> Option<Arc<LoopDevice>> {
+        self.loop_slot(ino)
+    }
+
+    fn loop_control(&self, ino: u64) -> Option<&LoopControl> {
+        (ino == DEV_LOOP_CTL_INO).then_some(&self.loops)
     }
 
     fn stats(&self) -> Result<super::FsStats, FsError> {
@@ -137,8 +165,9 @@ impl Filesystem for DevFs {
             }
             DEV_CONSOLE_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020620)),
             DEV_RTC_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020644)),
+            DEV_LOOP_CTL_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020660)),
             _ => {
-                let (_, dev) = self.block_slot(ino).ok_or(FsError::NotFound)?;
+                let dev = self.block_device(ino).ok_or(FsError::NotFound)?;
                 let mut meta = Self::dev_meta(ino, NodeKind::BlockDevice, 0o060660);
                 let blocks = dev.block_count();
                 meta.blocks = blocks;
@@ -170,11 +199,19 @@ impl Filesystem for DevFs {
             "urandom" => DEV_URANDOM_INO,
             "random" => DEV_RANDOM_INO,
             "misc" => DEV_MISC_INO,
+            "loop-control" => DEV_LOOP_CTL_INO,
             other => {
-                let Some(idx) = self.block_devices.iter().position(|(n, _)| n == other) else {
+                if let Some(rest) = other.strip_prefix("loop")
+                    && !rest.is_empty()
+                    && let Ok(nr) = rest.parse::<u32>()
+                    && self.loops.get(nr).is_some()
+                {
+                    DEV_LOOP_INO_BASE + u64::from(nr)
+                } else if let Some(idx) = self.block_devices.iter().position(|(n, _)| n == other) {
+                    DEV_BLOCK_INO_BASE + idx as u64
+                } else {
                     return Ok(None);
-                };
-                DEV_BLOCK_INO_BASE + idx as u64
+                }
             }
         };
         self.stat(ino).map(Some)
@@ -254,12 +291,24 @@ impl Filesystem for DevFs {
                 kind: NodeKind::Directory,
                 name: "misc".to_string(),
             },
+            DirEntry {
+                ino: DEV_LOOP_CTL_INO,
+                kind: NodeKind::CharDevice,
+                name: "loop-control".to_string(),
+            },
         ];
         for (idx, (name, _)) in self.block_devices.iter().enumerate() {
             entries.push(DirEntry {
                 ino: DEV_BLOCK_INO_BASE + idx as u64,
                 kind: NodeKind::BlockDevice,
                 name: name.clone(),
+            });
+        }
+        for nr in self.loops.list() {
+            entries.push(DirEntry {
+                ino: DEV_LOOP_INO_BASE + u64::from(nr),
+                kind: NodeKind::BlockDevice,
+                name: format!("loop{nr}"),
             });
         }
         Ok(entries)
@@ -273,7 +322,7 @@ impl Filesystem for DevFs {
                 Ok(buf.len())
             }
             DEV_CONSOLE_INO => self.console.read(buf),
-            DEV_RTC_INO => Err(FsError::InvalidInput),
+            DEV_RTC_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_URANDOM_INO | DEV_RANDOM_INO => {
                 if let Some(fill) = self.rng {
                     fill(buf);
@@ -294,7 +343,7 @@ impl Filesystem for DevFs {
             }
             DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
             _ => {
-                let (_, dev) = self.block_slot(ino).ok_or(FsError::NotFound)?;
+                let dev = self.block_device(ino).ok_or(FsError::NotFound)?;
                 let total = dev.block_count().saturating_mul(BLOCK_SIZE as u64);
                 if buf.is_empty() || offset >= total {
                     return Ok(0);
@@ -320,10 +369,10 @@ impl Filesystem for DevFs {
         match ino {
             DEV_NULL_INO | DEV_ZERO_INO | DEV_URANDOM_INO | DEV_RANDOM_INO => Ok(data.len()),
             DEV_CONSOLE_INO => self.console.write(data),
-            DEV_RTC_INO => Err(FsError::InvalidInput),
+            DEV_RTC_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
             _ => {
-                let (_, dev) = self.block_slot(ino).ok_or(FsError::NotFound)?;
+                let dev = self.block_device(ino).ok_or(FsError::NotFound)?;
                 if dev.read_only() {
                     return Err(FsError::ReadOnly);
                 }
@@ -357,9 +406,9 @@ impl Filesystem for DevFs {
     fn truncate(&self, ino: u64, _size: u64) -> Result<(), FsError> {
         match ino {
             DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO | DEV_RTC_INO | DEV_URANDOM_INO
-            | DEV_RANDOM_INO => Err(FsError::InvalidInput),
+            | DEV_RANDOM_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
-            _ if self.block_slot(ino).is_some() => Err(FsError::InvalidInput),
+            _ if self.block_device(ino).is_some() => Err(FsError::InvalidInput),
             _ => Err(FsError::NotFound),
         }
     }
