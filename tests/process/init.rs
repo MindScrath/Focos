@@ -2167,11 +2167,25 @@ fn check_event_timer_epoll_posix_timers() {
     assert_eq!(call(63, empty_efd as usize, 0, 8), -11); // 非阻塞空 eventfd read(NULL, 8) -> EAGAIN
     assert_eq!(call(63, empty_efd as usize, 0, 0), -22); // 标量 read(efd, NULL, 0) -> EINVAL
     assert_eq!(call(65, empty_efd as usize, 0, 0), 0); // 向量 readv(efd, NULL, 0) -> 0
-    // 计数为 1 的非阻塞 eventfd 读无效地址返回 EFAULT 且已消费计数，重读返回 EAGAIN。
+    // 计数为 1 的非阻塞 eventfd 读无效地址或分段中途失败均返回 EFAULT 且已消费计数，重读返回 EAGAIN。
     assert_eq!(write(empty_efd as usize, &1u64.to_le_bytes()), 8);
     assert_eq!(call(63, empty_efd as usize, 0, 8), -14); // EFAULT
     let mut efd_chk = [0u8; 8];
     assert_eq!(read(empty_efd as usize, &mut efd_chk), -11); // EAGAIN
+    assert_eq!(write(empty_efd as usize, &1u64.to_le_bytes()), 8);
+    let mut efd_p4 = [0u8; 4];
+    let iov_part_bad = [
+        IoVec {
+            base: efd_p4.as_mut_ptr() as usize,
+            len: 4,
+        },
+        IoVec { base: 0, len: 4 },
+    ];
+    assert_eq!(
+        call(65, empty_efd as usize, iov_part_bad.as_ptr() as usize, 2),
+        -14
+    ); // eventfd 要求完整 8B -> EFAULT
+    assert_eq!(read(empty_efd as usize, &mut efd_chk), -11); // 计数已消费 -> EAGAIN
     assert_eq!(call(57, empty_efd as usize, 0, 0), 0);
 
     // 页尾 8 字节 + 下一页 PROT_NONE，read(efd/tfd, page_end - 8, 16) 应成功返回 8。
@@ -2256,6 +2270,54 @@ fn check_event_timer_epoll_posix_timers() {
     assert_eq!(call(63, tf_tail as usize, 0, 8), -14); // EFAULT
     let mut tf_chk = [0u8; 8];
     assert_eq!(read(tf_tail as usize, &mut tf_chk), -11); // EAGAIN
+    // timerfd 分段中途失败（[4B 可写, 4B 无效]）返回已复制的 4 字节且消费计数。
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_tail as usize,
+                1,
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut tf_p4 = [0u8; 4];
+    let iov_tf_part_bad = [
+        IoVec {
+            base: tf_p4.as_mut_ptr() as usize,
+            len: 4,
+        },
+        IoVec { base: 0, len: 4 },
+    ];
+    assert_eq!(
+        call(65, tf_tail as usize, iov_tf_part_bad.as_ptr() as usize, 2),
+        4
+    );
+    assert!(u32::from_le_bytes(tf_p4) >= 1);
+    assert_eq!(read(tf_tail as usize, &mut tf_chk), -11); // 计数已消费 -> EAGAIN
+    // timerfd 单段跨页中途失败（page_end - 4 读 8B，下一页 PROT_NONE）返回 4 且消费计数。
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_tail as usize,
+                1,
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let half_ptr = guard_map + 4096 - 4;
+    assert_eq!(call(63, tf_tail as usize, half_ptr, 8), 4);
+    assert!(unsafe { core::ptr::read_unaligned(half_ptr as *const u32) } >= 1);
+    assert_eq!(read(tf_tail as usize, &mut tf_chk), -11); // 计数已消费 -> EAGAIN
     // 阻塞式单次 timerfd 调 readv([8B, 8B]) 应只取一次到期计数返回 8，不得阻塞等待第二次到期。
     let tf_blk = call(85, 1, 0x80000, 0); // blocking
     assert!(tf_blk >= 0);

@@ -2431,18 +2431,38 @@ impl FdRead {
         };
         self.progress += n;
         let mem = task.memory.borrow();
+        let is_timerfd = self.file.is_timerfd();
         let mut copied = 0usize;
         for &(addr, size) in &self.vectors {
             if copied == n {
                 break;
             }
             let count = size.min(n - copied);
-            if count > 0 {
-                mem.write(addr, &raw[copied..copied + count])?;
-                copied += count;
+            let mut off = 0usize;
+            while off < count {
+                let Some(cur_addr) = addr.checked_add(off) else {
+                    return if is_timerfd && copied > 0 {
+                        Ok(Some(copied))
+                    } else {
+                        Err(EFAULT)
+                    };
+                };
+                // 按页边界切分：timerfd 在分段或单段跨页中途失败时返回实际已复制字节数，
+                // eventfd 则要求完整 8 字节否则返回 EFAULT（两者计数均已消费）。
+                let page_rem = crate::mm::PAGE_SIZE - (cur_addr & (crate::mm::PAGE_SIZE - 1));
+                let chunk = (count - off).min(page_rem);
+                if let Err(e) = mem.write(cur_addr, &raw[copied..copied + chunk]) {
+                    return if is_timerfd && copied > 0 {
+                        Ok(Some(copied))
+                    } else {
+                        Err(e)
+                    };
+                }
+                copied += chunk;
+                off += chunk;
             }
         }
-        Ok(Some(n))
+        Ok(Some(copied))
     }
 }
 
