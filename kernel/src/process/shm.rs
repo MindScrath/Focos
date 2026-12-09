@@ -24,6 +24,7 @@ const SHM_LOCKED: u16 = 0o2000;
 const SHM_RDONLY: usize = 0o10000;
 const SHM_RND: usize = 0o20000;
 const MAX_SHM_BYTES: usize = 64 * 1024 * 1024;
+const SHMALL: usize = MAX_SHM_BYTES / PAGE_SIZE;
 const SHMMNI: u64 = 4096;
 
 struct ShmSegment {
@@ -96,6 +97,10 @@ impl ShmTable {
             return Err(ENOSPC);
         }
         let pages = size.div_ceil(PAGE_SIZE);
+        let total_pages: usize = inner.segments.values().map(|s| s.frames.len()).sum();
+        if total_pages.saturating_add(pages) > SHMALL {
+            return Err(ENOSPC);
+        }
         if pages > mm::available_frames() {
             return Err(ENOMEM);
         }
@@ -200,6 +205,9 @@ impl ShmTable {
         creds: &Creds,
         memlock_limit: usize,
     ) -> Result<usize> {
+        if shmid < 0 {
+            return Err(EINVAL);
+        }
         let mut inner = self.inner.borrow_mut();
         let cmd = (cmd as u32) as usize;
         match cmd {
@@ -237,7 +245,7 @@ impl ShmTable {
                     shmmin: 1,
                     shmmni: SHMMNI,
                     shmseg: SHMMNI,
-                    shmall: (MAX_SHM_BYTES / PAGE_SIZE) as u64,
+                    shmall: SHMALL as u64,
                     ..ShmInfo64::default()
                 };
                 memory.write(buf, &info.to_bytes())?;

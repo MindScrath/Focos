@@ -7314,4 +7314,122 @@ fn check_sysv_ipc() {
     assert_eq!(wait(lock_e2), 0);
     assert_eq!(call(NR_SHMCTL, ruid_s1 as usize, IPC_RMID, 0), 0);
     assert_eq!(call(NR_SHMCTL, ruid_s2 as usize, IPC_RMID, 0), 0);
+
+    // 6. 队长与 Codex 复审回归：负 id 入口返 EINVAL、SEM_UNDO 逐项当场校验 ERANGE、SHMALL 总页数上限 ENOSPC。
+    let neg_id = (-1isize) as usize;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            neg_id,
+            IPC_INFO,
+            (&mut minfo as *mut MsgInfo) as usize
+        ),
+        -22
+    );
+    assert_eq!(call(NR_MSGCTL, neg_id, IPC_SET, 0), -22);
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                neg_id,
+                0,
+                IPC_INFO,
+                (&mut sinfo as *mut SemInfo) as usize,
+                0,
+                0
+            ]
+        ),
+        -22
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [neg_id, 0, SEM_SETVAL, (-1isize) as usize, 0, 0]),
+        -22
+    );
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            neg_id,
+            IPC_INFO,
+            (&mut shinfo64 as *mut ShmInfo64) as usize
+        ),
+        -22
+    );
+    assert_eq!(call(NR_SHMCTL, neg_id, IPC_SET, 0), -22);
+
+    // SEM_UNDO 逐项当场校验 ERANGE（净增量为 0 的反向抵消与后续未就绪操作均须立即返 ERANGE）
+    let s_undo = call(NR_SEMGET, 0, 2, IPC_CREAT | 0o600);
+    assert!(s_undo > 0);
+    let uchild = fork();
+    if uchild == 0 {
+        assert_eq!(
+            syscall(NR_SEMCTL, [s_undo as usize, 0, SEM_SETVAL, 32767, 0, 0]),
+            0
+        );
+        let fill = [SemBuf {
+            sem_num: 0,
+            sem_op: -32767,
+            sem_flg: SEM_UNDO,
+        }];
+        assert_eq!(
+            call(NR_SEMOP, s_undo as usize, fill.as_ptr() as usize, 1),
+            0
+        );
+        // 先加 1 使 sem[0]==1（不带 SEM_UNDO，undo 仍为 +32767）
+        let bump = [SemBuf {
+            sem_num: 0,
+            sem_op: 1,
+            sem_flg: 0,
+        }];
+        assert_eq!(
+            call(NR_SEMOP, s_undo as usize, bump.as_ptr() as usize, 1),
+            0
+        );
+        // 同批反向抵消：第一步 undo=+32768 已越界，须立即返 ERANGE (-34)
+        let cancel_ops = [
+            SemBuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: SEM_UNDO,
+            },
+            SemBuf {
+                sem_num: 0,
+                sem_op: 1,
+                sem_flg: SEM_UNDO,
+            },
+        ];
+        assert_eq!(
+            call(NR_SEMOP, s_undo as usize, cancel_ops.as_ptr() as usize, 2),
+            -34
+        );
+        // 后续未就绪操作：第一步 undo=+32768 已越界，须返 ERANGE (-34) 而非 EAGAIN (-11)
+        let block_ops = [
+            SemBuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: SEM_UNDO,
+            },
+            SemBuf {
+                sem_num: 1,
+                sem_op: -1,
+                sem_flg: IPC_NOWAIT as i16,
+            },
+        ];
+        assert_eq!(
+            call(NR_SEMOP, s_undo as usize, block_ops.as_ptr() as usize, 2),
+            -34
+        );
+        exit(0);
+    }
+    assert_eq!(wait(uchild), 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_undo as usize, 0, IPC_RMID, 0, 0, 0]),
+        0
+    );
+
+    // SHMALL (64 MiB = 16384 页) 总页数上限强制校验：33 MiB + 33 MiB > 64 MiB -> ENOSPC (-28)
+    let big_bytes = 33 * 1024 * 1024;
+    let big1 = call(NR_SHMGET, 0, big_bytes, IPC_CREAT | 0o600);
+    assert!(big1 > 0);
+    assert_eq!(call(NR_SHMGET, 0, big_bytes, IPC_CREAT | 0o600), -28);
+    assert_eq!(call(NR_SHMCTL, big1 as usize, IPC_RMID, 0), 0);
 }

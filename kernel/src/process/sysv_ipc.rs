@@ -846,6 +846,9 @@ impl SysvIpcTable {
         buf: usize,
         creds: &Creds,
     ) -> Result<usize> {
+        if msqid < 0 {
+            return Err(EINVAL);
+        }
         let mut inner = self.inner.borrow_mut();
         let cmd = (cmd as u32) as usize;
         match cmd {
@@ -1036,10 +1039,14 @@ impl SysvIpcTable {
             set.perm.check_perm(creds, req)?;
         }
 
-        // 先在临时副本上验证全部操作，保证原子性。
+        // 先在临时副本上逐项验证全部操作与 SEM_UNDO 越界，保证原子性。
         let mut vals: Vec<i32> = set.sems.iter().map(|s| s.val).collect();
-        let mut undo_delta: Vec<i32> = vec![0; set.sems.len()];
-        let existing_undo = set.undo.get(&undo_id);
+        let mut undo_vals: Vec<i32> = set
+            .undo
+            .get(&undo_id)
+            .cloned()
+            .unwrap_or_else(|| vec![0; set.sems.len()]);
+        let mut undo_touched = false;
         for op in ops {
             let idx = usize::from(op.sem_num);
             let cur = vals[idx];
@@ -1048,10 +1055,15 @@ impl SysvIpcTable {
                 if next > SEMVMX {
                     return Err(ERANGE);
                 }
-                vals[idx] = next;
                 if op.sem_flg & SEM_UNDO != 0 {
-                    undo_delta[idx] -= i32::from(op.sem_op);
+                    let next_adj = undo_vals[idx] - i32::from(op.sem_op);
+                    if !(-SEMVMX..=SEMVMX).contains(&next_adj) {
+                        return Err(ERANGE);
+                    }
+                    undo_vals[idx] = next_adj;
+                    undo_touched = true;
                 }
+                vals[idx] = next;
             } else if op.sem_op == 0 {
                 if cur != 0 {
                     if op.sem_flg as usize & IPC_NOWAIT != 0 {
@@ -1073,20 +1085,15 @@ impl SysvIpcTable {
                         for_zero: false,
                     });
                 }
-                vals[idx] = cur - dec;
                 if op.sem_flg & SEM_UNDO != 0 {
-                    undo_delta[idx] += dec;
+                    let next_adj = undo_vals[idx] + dec;
+                    if !(-SEMVMX..=SEMVMX).contains(&next_adj) {
+                        return Err(ERANGE);
+                    }
+                    undo_vals[idx] = next_adj;
+                    undo_touched = true;
                 }
-            }
-        }
-        // 校验 SEM_UNDO 累计调整值不越界。
-        for (idx, &delta) in undo_delta.iter().enumerate() {
-            if delta != 0 {
-                let base = existing_undo.map_or(0, |v| v[idx]);
-                let next_adj = base + delta;
-                if !(-SEMVMX..=SEMVMX).contains(&next_adj) {
-                    return Err(ERANGE);
-                }
+                vals[idx] = cur - dec;
             }
         }
         // 提交更新。
@@ -1096,14 +1103,8 @@ impl SysvIpcTable {
                 set.sems[idx].pid = tgid as i32;
             }
         }
-        if undo_delta.iter().any(|&d| d != 0) {
-            let entry = set
-                .undo
-                .entry(undo_id)
-                .or_insert_with(|| vec![0; set.sems.len()]);
-            for (slot, delta) in entry.iter_mut().zip(undo_delta) {
-                *slot += delta;
-            }
+        if undo_touched {
+            set.undo.insert(undo_id, undo_vals);
         }
         set.otime = now_secs();
         Ok(SemOpOutcome::Done)
@@ -1122,6 +1123,9 @@ impl SysvIpcTable {
         ncnt: usize,
         zcnt: usize,
     ) -> Result<usize> {
+        if semid < 0 {
+            return Err(EINVAL);
+        }
         let mut inner = self.inner.borrow_mut();
         let cmd = (cmd as u32) as usize;
         match cmd {

@@ -1280,6 +1280,9 @@ impl Scheduler {
     fn end_thread(&mut self, task: &Task) {
         self.release_vfork(task.pid);
         self.release_thread_words(task);
+        if Rc::strong_count(&task.sem_undo_id) == 1 {
+            self.sysv.on_undo_exit(*task.sem_undo_id, task.tgid);
+        }
         let final_cpu_ns =
             signal::cpu_ticks_to_ns(task.usage.user.saturating_add(task.usage.system));
         task.freeze_thread_cpu_timers(final_cpu_ns);
@@ -1300,9 +1303,6 @@ impl Scheduler {
             };
             let Some(member) = member else { break };
             self.end_thread(&member);
-            if Rc::strong_count(&member.sem_undo_id) == 1 {
-                self.sysv.on_undo_exit(*member.sem_undo_id, member.tgid);
-            }
         }
     }
 
@@ -1311,9 +1311,6 @@ impl Scheduler {
             self.end_peers(task.tgid);
         }
         self.end_thread(&task);
-        if Rc::strong_count(&task.sem_undo_id) == 1 {
-            self.sysv.on_undo_exit(*task.sem_undo_id, task.tgid);
-        }
         if task.pid == task.tgid {
             task.dead_threads.borrow_mut().leader_status = Some(status);
         }
