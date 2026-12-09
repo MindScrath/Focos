@@ -311,24 +311,31 @@ impl Epoll {
         }
     }
 
-    pub fn collect(&mut self, maxevents: usize, depth: usize) -> Vec<super::abi::EpollEvent> {
+    pub fn collect_checked(
+        &mut self,
+        maxevents: usize,
+        depth: usize,
+        check_writable: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<Vec<super::abi::EpollEvent>> {
         let mut out = Vec::new();
         if depth >= EPOLL_MAX_DEPTH || maxevents == 0 {
-            return out;
+            return Ok(out);
         }
         self.entries.retain(|_, e| e.target.strong_count() > 0);
         let total = self.entries.len();
         if total == 0 {
             self.cursor = 0;
-            return out;
+            return Ok(out);
         }
         let start = self.cursor % total;
         let keys: Vec<(usize, usize)> = self.entries.keys().copied().collect();
+        let mut updates = Vec::new();
         let mut scanned = 0usize;
         for step in 0..total {
             let idx = (start + step) % total;
             scanned = step + 1;
-            let Some(entry) = self.entries.get_mut(&keys[idx]) else {
+            let key = keys[idx];
+            let Some(entry) = self.entries.get(&key) else {
                 continue;
             };
             if entry.disabled {
@@ -341,32 +348,37 @@ impl Epoll {
             let ready = target.poll_events_depth(req, depth + 1);
             let (read_gen, write_gen) = target.epoll_event_gens_depth(depth + 1);
             let deliver = if entry.events & EPOLLET != 0 {
-                let edge = entry.et_deliver(ready, read_gen, write_gen);
-                entry.last_ready = ready;
-                entry.last_read_gen = read_gen;
-                entry.last_write_gen = write_gen;
-                edge
+                entry.et_deliver(ready, read_gen, write_gen)
             } else {
-                entry.last_ready = ready;
-                entry.last_read_gen = read_gen;
-                entry.last_write_gen = write_gen;
                 ready
             };
+            let disable = deliver != 0 && entry.events & EPOLLONESHOT != 0;
+            updates.push((key, ready, read_gen, write_gen, disable));
             if deliver != 0 {
                 out.push(super::abi::EpollEvent::new(
                     deliver as u16 as u32,
                     entry.data,
                 ));
-                if entry.events & EPOLLONESHOT != 0 {
-                    entry.disabled = true;
-                }
                 if out.len() >= maxevents {
                     break;
                 }
             }
         }
+        if !out.is_empty() {
+            check_writable(out.len())?;
+        }
+        for (key, ready, read_gen, write_gen, disable) in updates {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.last_ready = ready;
+                entry.last_read_gen = read_gen;
+                entry.last_write_gen = write_gen;
+                if disable {
+                    entry.disabled = true;
+                }
+            }
+        }
         self.cursor = (start + scanned) % total;
-        out
+        Ok(out)
     }
 
     pub fn has_ready(&self, depth: usize) -> bool {
@@ -544,7 +556,13 @@ impl OpenFile {
     }
     pub fn is_epoll_supported(&self) -> bool {
         match &self.kind {
-            Kind::Node(f) => !matches!(f.kind(), NodeKind::RegularFile | NodeKind::Directory),
+            Kind::Node(f) => !matches!(
+                f.kind(),
+                NodeKind::RegularFile
+                    | NodeKind::Directory
+                    | NodeKind::BlockDevice
+                    | NodeKind::Symlink
+            ),
             Kind::PathOnly(_) => false,
             Kind::ReadPipe(_)
             | Kind::WritePipe(_)
@@ -554,11 +572,25 @@ impl OpenFile {
             | Kind::Epoll(_) => true,
         }
     }
-    pub fn min_io_size(&self) -> usize {
+    pub fn check_io_request(&self, write: bool, len: usize) -> Result<()> {
         match &self.kind {
-            Kind::EventFd(_) | Kind::TimerFd(_) => 8,
-            _ => 0,
+            Kind::EventFd(_) => {
+                if len < 8 {
+                    return Err(EINVAL);
+                }
+            }
+            Kind::TimerFd(_) => {
+                if write || len < 8 {
+                    return Err(EINVAL);
+                }
+            }
+            Kind::Epoll(_) => return Err(EINVAL),
+            Kind::PathOnly(_) => return Err(EBADF),
+            Kind::ReadPipe(_) if write => return Err(EBADF),
+            Kind::WritePipe(_) if !write => return Err(EBADF),
+            _ => {}
         }
+        Ok(())
     }
     pub fn timerfd(&self) -> Result<&Rc<RefCell<TimerFd>>> {
         match &self.kind {
@@ -1170,7 +1202,7 @@ impl Fds {
             read_gen: 0,
         }));
         self.add(
-            OpenFile::new(Kind::TimerFd(tf), 0o600, flags & NONBLOCK),
+            OpenFile::new(Kind::TimerFd(tf), 0o600, 2 | (flags & NONBLOCK)),
             0,
             flags & CLOEXEC != 0,
         )
@@ -1187,7 +1219,7 @@ impl Fds {
             cursor: 0,
         }));
         self.add(
-            OpenFile::new(Kind::Epoll(ep), 0o600, 0),
+            OpenFile::new(Kind::Epoll(ep), 0o600, 2),
             0,
             flags & CLOEXEC != 0,
         )

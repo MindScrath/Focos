@@ -1439,6 +1439,8 @@ fn check_event_timer_epoll_posix_timers() {
     let mut short_buf = [0u8; 4];
     assert_eq!(read(efd as usize, &mut short_buf), -22); // EINVAL
     assert_eq!(write(efd as usize, &short_buf), -22);
+    assert_eq!(call(63, efd as usize, 0, 4), -22); // NULL + len < 8 -> EINVAL (not EFAULT)
+    assert_eq!(call(64, efd as usize, 0, 4), -22);
     assert_eq!(write(efd as usize, &u64::MAX.to_le_bytes()), -22);
     let mut ebuf = [0u8; 8];
     assert_eq!(read(efd as usize, &mut ebuf), 8);
@@ -1451,6 +1453,9 @@ fn check_event_timer_epoll_posix_timers() {
     // 2. timerfd_create / timerfd_settime / timerfd_gettime + 硬件定时器阻塞唤醒。
     let tfd = call(85, 1, 0x80000, 0); // CLOCK_MONOTONIC | TFD_CLOEXEC
     assert!(tfd >= 0);
+    assert_eq!(call(25, tfd as usize, 3, 0) & 3, 2); // F_GETFL & O_ACCMODE == O_RDWR
+    assert_eq!(call(64, tfd as usize, 0, 8), -22); // write(tfd, NULL, 8) -> EINVAL
+    assert_eq!(call(63, tfd as usize, 0, 4), -22); // read(tfd, NULL, 4) -> EINVAL
     let new_spec = Itimerspec {
         it_interval: Timespec {
             tv_sec: 0,
@@ -1497,6 +1502,11 @@ fn check_event_timer_epoll_posix_timers() {
     //    普通文件 EPERM、O_PATH EBADF、EPOLLET 读空再填再触发、EPOLLONESHOT、嵌套 ELOOP/深度上限。
     let ep = call(20, 0x80000, 0, 0); // EPOLL_CLOEXEC
     assert!(ep >= 0);
+    assert_eq!(call(25, ep as usize, 3, 0) & 3, 2); // F_GETFL & O_ACCMODE == O_RDWR
+    assert_eq!(call(63, ep as usize, 0, 8), -22); // read(epfd, NULL, 8) -> EINVAL
+    assert_eq!(call(64, ep as usize, 0, 8), -22); // write(epfd, NULL, 8) -> EINVAL
+    assert_eq!(call6(22, [ep as usize, 0, 2, 0, 0, 0]), 0); // 0 事件超时不要求 events 预映射
+    assert_eq!(call6(22, [ep as usize, 0, i32::MAX as usize, 0, 0, 0]), -22); // maxevents 超限 -> EINVAL
     let mut ev = EpollEvent {
         events: 1 | (1 << 31), // EPOLLIN | EPOLLET
         _pad: 0,
@@ -1646,6 +1656,8 @@ fn check_event_timer_epoll_posix_timers() {
         ),
         0
     );
+    // EPOLLONESHOT 写目标不可写时返回 EFAULT 且不得提前消费状态；大 maxevents 配小数组成功返回实际事件数。
+    assert_eq!(call6(22, [ep as usize, 0, 2, 0, 0, 0]), -14); // EFAULT, 未消耗 ONESHOT
     let ts_zero = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -1656,7 +1668,7 @@ fn check_event_timer_epoll_posix_timers() {
             [
                 ep as usize,
                 out_ev.as_mut_ptr() as usize,
-                2,
+                1024,
                 (&ts_zero as *const Timespec) as usize,
                 0,
                 0,
@@ -1867,6 +1879,44 @@ fn check_event_timer_epoll_posix_timers() {
             0
         );
         assert_eq!(call(111, cpu_tid as usize, 0, 0), 0);
+
+        // SIGEV_NONE 周期定时器跨多周期后 timer_getoverrun 恒返回 0。
+        let mut none_tid = -1i32;
+        assert_eq!(
+            call(
+                107,
+                1, // CLOCK_MONOTONIC
+                (&sev_none as *const Sigevent) as usize,
+                (&mut none_tid as *mut i32) as usize,
+            ),
+            0
+        );
+        let none_spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 1_000_000,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 1,
+            },
+        };
+        assert_eq!(
+            call6(
+                110,
+                [
+                    none_tid as usize,
+                    1, // TIMER_ABSTIME: 已跨越多周期
+                    (&none_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        assert_eq!(call(109, none_tid as usize, 0, 0), 0);
+        assert_eq!(call(111, none_tid as usize, 0, 0), 0);
 
         // timer_delete 撤回队列中尚未投递的 SI_TIMER 信号。
         let mask_usr1: u64 = 1 << (10 - 1);

@@ -2317,6 +2317,7 @@ fn io(
         };
         return Pending::Write(op).start(task, frequency);
     }
+    file.check_io_request(write, len)?;
     let mem = task.memory.borrow();
     let cap = file.pipe_read_len().unwrap_or(PIPE_BUF).min(len);
     let mut buf = io_buffer(cap)?;
@@ -2332,10 +2333,6 @@ fn io(
         if filled == cap {
             break;
         }
-    }
-    let min_size = file.min_io_size();
-    if min_size > 0 && len < min_size {
-        return Err(EINVAL);
     }
     if !write && len != 0 && !file.read_ready() {
         return if file.flags() & NONBLOCK != 0 {

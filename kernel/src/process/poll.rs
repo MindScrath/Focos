@@ -304,12 +304,17 @@ pub(super) fn start_epoll(
         return Err(EINVAL);
     }
     let maxevents = max_i32 as usize;
-    let bytes = maxevents
-        .checked_mul(EpollEvent::SIZE)
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or(EINVAL)?;
+    if maxevents > i32::MAX as usize / EpollEvent::SIZE {
+        return Err(EINVAL);
+    }
+    let bytes = maxevents * EpollEvent::SIZE;
+    if events_ptr
+        .checked_add(bytes)
+        .is_none_or(|end| end > crate::mm::address::USER_END)
+    {
+        return Err(EFAULT);
+    }
     let mem = task.memory.borrow();
-    mem.check(events_ptr, bytes, true)?;
     let deadline = if is_pwait2 {
         if timeout_arg == 0 {
             None
@@ -372,17 +377,33 @@ impl EpollWait {
     }
 
     pub(super) fn advance(&mut self, task: &mut Task) -> Result<Option<usize>> {
-        let ready = self.epoll.borrow_mut().collect(self.maxevents, 0);
+        let mem = task.memory.borrow();
+        let events_ptr = self.events_ptr;
+        let ready = match self
+            .epoll
+            .borrow_mut()
+            .collect_checked(self.maxevents, 0, |count| {
+                mem.check(events_ptr, count * EpollEvent::SIZE, true)
+            }) {
+            Ok(ready) => ready,
+            Err(e) => {
+                drop(mem);
+                if let Some(mask) = self.saved_mask.take() {
+                    task.signal_mask = mask;
+                }
+                return Err(e);
+            }
+        };
         let now = hal::read_time();
         if ready.is_empty() && self.deadline.is_none_or(|d| now < d) {
             return Ok(None);
         }
+        for (i, ev) in ready.iter().enumerate() {
+            mem.write(events_ptr + i * EpollEvent::SIZE, &ev.to_bytes())?;
+        }
+        drop(mem);
         if let Some(mask) = self.saved_mask.take() {
             task.signal_mask = mask;
-        }
-        let mem = task.memory.borrow();
-        for (i, ev) in ready.iter().enumerate() {
-            mem.write(self.events_ptr + i * EpollEvent::SIZE, &ev.to_bytes())?;
         }
         Ok(Some(ready.len()))
     }

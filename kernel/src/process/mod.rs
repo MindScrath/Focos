@@ -543,9 +543,9 @@ impl Scheduler {
         !notices.is_empty()
     }
 
-    fn wake(&mut self, running: Option<&Task>) -> bool {
+    fn wake(&mut self, mut running: Option<&mut Task>) -> bool {
         let mut i = 0;
-        let mut wrote = self.flush_parent_notices(running);
+        let mut wrote = self.flush_parent_notices(running.as_deref());
         let mut directed = Vec::new();
         while i < self.blocked.len() {
             let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&self.blocked[i].0);
@@ -602,6 +602,7 @@ impl Scheduler {
                     }
                     Wait::EventFdWrite(file, val) => match file.write(&val.to_le_bytes()) {
                         Ok(n) => {
+                            wrote = true;
                             task.finish(n as isize);
                             true
                         }
@@ -682,7 +683,7 @@ impl Scheduler {
                         };
                         let mut children = self
                             .live()
-                            .chain(running)
+                            .chain(running.as_deref())
                             .filter(|t| matches(t.parent, t.tgid, t.group, t.exit_signal))
                             .peekable();
                         (wanted.exited
@@ -708,8 +709,8 @@ impl Scheduler {
                 i += 1;
             }
         }
-        self.dispatch_directed_timer_signals(directed);
-        wrote |= self.flush_parent_notices(running);
+        wrote |= self.dispatch_directed_timer_signals(directed, running.as_deref_mut());
+        wrote |= self.flush_parent_notices(running.as_deref());
         if let Some(task) = running {
             task.sync_memory_limits();
         }
@@ -1369,7 +1370,7 @@ impl Scheduler {
                 task.sync_memory_limits();
                 let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
                 let directed = task.update_timer(proc_ns, thread_ns);
-                self.dispatch_directed_timer_signals(directed);
+                self.dispatch_directed_timer_signals(directed, Some(&mut task));
                 self.check_cpu_rlimit(&task, None);
                 if let Some(status) = task.deliver_signal() {
                     if let Some(exit) = self.exit_task(task, status, true) {
@@ -1405,7 +1406,7 @@ impl Scheduler {
                 match event {
                     UserEvent::Timer => {
                         self.timer.rearm();
-                        self.wake(Some(&task));
+                        self.wake(Some(&mut task));
                         let rank = task.sched_class();
                         if self.ready.has_higher_than(rank) {
                             self.preemptions += 1;
@@ -1510,7 +1511,7 @@ impl Scheduler {
                             .saturating_add(hal::read_time().wrapping_sub(trap_time));
                         let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
                         let directed = task.update_timer(proc_ns, thread_ns);
-                        self.dispatch_directed_timer_signals(directed);
+                        self.dispatch_directed_timer_signals(directed, Some(&mut task));
                         self.check_cpu_rlimit(&task, None);
                         if self.trace {
                             match &result {
@@ -1535,7 +1536,7 @@ impl Scheduler {
                             Ok(Action::Yield) => {
                                 task.finish(0);
                                 task.rr_ticks = self.timer.slice();
-                                self.wake(Some(&task));
+                                self.wake(Some(&mut task));
                                 task.usage.voluntary +=
                                     u64::from(self.ready.has_at_or_above(task.sched_class()));
                                 self.ready.push_back(task);
@@ -1563,7 +1564,7 @@ impl Scheduler {
                                 break;
                             }
                         }
-                        while self.wake(Some(&task)) {}
+                        while self.wake(Some(&mut task)) {}
                         if self.ready.has_higher_than(task.sched_class()) {
                             self.preemptions += 1;
                             task.usage.involuntary += 1;

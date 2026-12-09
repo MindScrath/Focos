@@ -236,9 +236,7 @@ impl PosixTimer {
             0
         };
         if self.notify == 1 {
-            // SIGEV_NONE：仅更新到期与 overrun，不投递信号。
-            self.overrun = self.overrun.saturating_add(extra);
-            self.last_overrun = self.overrun;
+            // SIGEV_NONE：不产生或排队信号，Linux 下 timer_getoverrun 恒返回 0。
             return None;
         }
         if self.pending_signal {
@@ -910,14 +908,21 @@ impl Scheduler {
             usize,
             Info,
         )>,
-    ) {
+        mut running: Option<&mut Task>,
+    ) -> bool {
+        let mut woke_blocked = false;
         for (group, tid, info) in pending {
-            let queued = self
-                .ready
-                .iter_mut()
-                .chain(self.blocked.iter_mut().map(|(t, _)| t))
-                .find(|t| t.pid == tid)
-                .is_some_and(|target| matches!(target.queue_thread_signal_checked(info), Ok(true)));
+            let queued = if let Some(target) = running.as_deref_mut().filter(|t| t.pid == tid) {
+                matches!(target.queue_thread_signal_checked(info), Ok(true))
+            } else if let Some(target) = self.ready.iter_mut().find(|t| t.pid == tid) {
+                matches!(target.queue_thread_signal_checked(info), Ok(true))
+            } else if let Some((target, _)) = self.blocked.iter_mut().find(|(t, _)| t.pid == tid) {
+                let ok = matches!(target.queue_thread_signal_checked(info), Ok(true));
+                woke_blocked |= ok;
+                ok
+            } else {
+                false
+            };
             if !queued
                 && let Some(pt) = group
                     .borrow_mut()
@@ -927,6 +932,7 @@ impl Scheduler {
                 pt.pending_signal = false;
             }
         }
+        woke_blocked
     }
 
     fn withdraw_posix_timer_signals(&mut self, task: &mut Task, timerid: i32) {
@@ -1126,11 +1132,10 @@ impl Scheduler {
                             pt.pending_signal = false;
                         }
                     } else {
-                        self.dispatch_directed_timer_signals(alloc::vec![(
-                            task.group_signals.clone(),
-                            tid,
-                            info,
-                        )]);
+                        self.dispatch_directed_timer_signals(
+                            alloc::vec![(task.group_signals.clone(), tid, info)],
+                            Some(task),
+                        );
                     }
                 } else if !matches!(task.queue_group_signal_checked(info), Ok(true))
                     && let Some(pt) = task
@@ -1145,7 +1150,7 @@ impl Scheduler {
         }
         let (cur_proc_ns, cur_thread_ns) = self.task_cpu_clocks_ns(task);
         let directed = task.update_timer(cur_proc_ns, cur_thread_ns);
-        self.dispatch_directed_timer_signals(directed);
+        self.dispatch_directed_timer_signals(directed, Some(task));
         Ok(0)
     }
 
@@ -1157,7 +1162,7 @@ impl Scheduler {
     ) -> Result<usize> {
         let (cur_proc_ns, cur_thread_ns) = self.task_cpu_clocks_ns(task);
         let directed = task.update_timer(cur_proc_ns, cur_thread_ns);
-        self.dispatch_directed_timer_signals(directed);
+        self.dispatch_directed_timer_signals(directed, Some(task));
         let owner_tid = task
             .group_signals
             .borrow()
