@@ -2317,11 +2317,8 @@ fn io(
         };
         return Pending::Write(op).start(task, frequency);
     }
-    if file.is_eventfd() || file.is_timerfd() {
+    if file.is_eventfd() {
         if write {
-            if file.is_timerfd() {
-                return Err(EINVAL);
-            }
             let op = EventFdWrite {
                 file: file.clone(),
                 vectors: vectors.into_owned(),
@@ -2329,6 +2326,52 @@ fn io(
                 written: 0,
             };
             return Pending::EventFdWrite(op).start(task, frequency);
+        }
+        // Linux 5.10+ eventfd 实现了 read_iter：单次读校验总长 >= 8 并跨 iovec 写出 8 字节。
+        if len < 8 {
+            return Err(EINVAL);
+        }
+        let mem = task.memory.borrow();
+        let mut rem = 8usize;
+        for &(addr, size) in vectors.iter() {
+            if rem == 0 {
+                break;
+            }
+            let n = size.min(rem);
+            if n > 0 {
+                mem.check(addr, n, true)?;
+                rem -= n;
+            }
+        }
+        let mut raw = [0u8; 8];
+        match file.read(&mut raw) {
+            Ok(n) => {
+                let mut copied = 0usize;
+                for &(addr, size) in vectors.iter() {
+                    if copied == n {
+                        break;
+                    }
+                    let count = size.min(n - copied);
+                    if count > 0 {
+                        mem.write(addr, &raw[copied..copied + count])?;
+                        copied += count;
+                    }
+                }
+                return Ok(Action::Return(n));
+            }
+            Err(EAGAIN) => {
+                return if file.flags() & NONBLOCK != 0 {
+                    Err(EAGAIN)
+                } else {
+                    Ok(Action::Block(Wait::Read(fd)))
+                };
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if file.is_timerfd() {
+        if write {
+            return Err(EINVAL);
         }
         let mut done = 0usize;
         let mem = task.memory.borrow();
@@ -2456,10 +2499,15 @@ impl EventFdWrite {
                     self.index += 1;
                 }
                 Err(EAGAIN) => {
-                    if self.written > 0 {
-                        return Ok(Some(self.written));
-                    }
-                    return if nonblocking { Err(EAGAIN) } else { Ok(None) };
+                    return if nonblocking {
+                        if self.written > 0 {
+                            Ok(Some(self.written))
+                        } else {
+                            Err(EAGAIN)
+                        }
+                    } else {
+                        Ok(None)
+                    };
                 }
                 Err(e) => {
                     return if self.written > 0 {

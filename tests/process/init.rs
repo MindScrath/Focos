@@ -2112,9 +2112,14 @@ fn check_event_timer_epoll_posix_timers() {
             len: 4,
         },
     ];
-    assert_eq!(call(65, efd_io as usize, iov_r4.as_ptr() as usize, 2), -22); // readv([4B, 4B]) -> EINVAL
+    // Linux 5.10+ eventfd 实现了 read_iter：readv([4B, 4B]) 成功返回 8，EFD_SEMAPHORE readv([8B, 8B]) 仅读一次返回 8。
+    assert_eq!(call(65, efd_io as usize, iov_r4.as_ptr() as usize, 2), 8);
+    let mut joined = [0u8; 8];
+    joined[..4].copy_from_slice(&r4a);
+    joined[4..].copy_from_slice(&r4b);
+    assert_eq!(u64::from_le_bytes(joined), 1);
     let mut r8a = [0u8; 8];
-    let mut r8b = [0u8; 8];
+    let mut r8b = [0xaa; 8];
     let iov_r8 = [
         IoVec {
             base: r8a.as_mut_ptr() as usize,
@@ -2125,9 +2130,9 @@ fn check_event_timer_epoll_posix_timers() {
             len: 8,
         },
     ];
-    assert_eq!(call(65, efd_io as usize, iov_r8.as_ptr() as usize, 2), 16); // EFD_SEMAPHORE readv([8B, 8B]) -> 16
+    assert_eq!(call(65, efd_io as usize, iov_r8.as_ptr() as usize, 2), 8);
     assert_eq!(u64::from_le_bytes(r8a), 1);
-    assert_eq!(u64::from_le_bytes(r8b), 1);
+    assert_eq!(r8b, [0xaa; 8]);
 
     // 页尾 8 字节 + 下一页 PROT_NONE，read(efd/tfd, page_end - 8, 16) 应成功返回 8。
     let guard_map = call6(222, [0, 8192, 3, 0x22, usize::MAX, 0]) as usize;
@@ -2172,15 +2177,27 @@ fn check_event_timer_epoll_posix_timers() {
     assert_eq!(call(57, tf_tail as usize, 0, 0), 0);
     assert_eq!(call(57, efd_io as usize, 0, 0), 0);
 
-    // eventfd 满计数阻塞写（子进程阻塞写，父进程读走后唤醒）。
+    // eventfd 满计数阻塞写（含阻塞 writev([8B_成功, 8B_满]) 在第二段阻塞等待空间）。
     let blk_efd = call(19, 0, 0x80000, 0); // blocking
     assert!(blk_efd >= 0);
-    let max_val = (u64::MAX - 1).to_le_bytes();
-    assert_eq!(write(blk_efd as usize, &max_val), 8);
+    let near_max = (u64::MAX - 2).to_le_bytes();
+    assert_eq!(write(blk_efd as usize, &near_max), 8);
     let efd_child = fork();
     if efd_child == 0 {
-        let one_val = 1u64.to_le_bytes();
-        assert_eq!(write(blk_efd as usize, &one_val), 8);
+        let one_a = 1u64.to_le_bytes();
+        let one_b = 1u64.to_le_bytes();
+        let iov_blk = [
+            IoVec {
+                base: one_a.as_ptr() as usize,
+                len: 8,
+            },
+            IoVec {
+                base: one_b.as_ptr() as usize,
+                len: 8,
+            },
+        ];
+        // 第一段写 1 凑满 u64::MAX - 1，第二段必须阻塞等待父进程读走后再完成，返回 16。
+        assert_eq!(call(66, blk_efd as usize, iov_blk.as_ptr() as usize, 2), 16);
         exit(0);
     }
     let sleep_5ms = Timespec {
@@ -2303,11 +2320,11 @@ fn check_event_timer_epoll_posix_timers() {
         call(101, (&sleep_10ms as *const Timespec) as usize, 0, 0),
         0
     );
-    // 跨越多周期但未 read，EPOLLET 不应重复触发。
+    // 跨越多周期但未 read，EPOLLET 阻塞超时等待不应重复触发或空转。
     assert_eq!(
         call6(
             22,
-            [per_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+            [per_ep as usize, out_ev.as_mut_ptr() as usize, 2, 10, 0, 0]
         ),
         0
     );
@@ -2565,6 +2582,65 @@ fn check_event_timer_epoll_posix_timers() {
         ),
         0
     );
+    // 往已有就绪 nest_tf 的 inner_ep 添加一个未就绪的 nest_tf2：不应立刻触发外层 EPOLLET 假唤醒，
+    // 但当 nest_tf2 5ms 后到期时，即使 nest_tf 在前导致 has_ready 短路，外层 EPOLLET 也必须收到唤醒。
+    let nest_tf2 = call(85, 1, 0x80000, 0);
+    assert!(nest_tf2 >= 0);
+    let inner_lt_ev2 = EpollEvent {
+        events: 1,
+        _pad: 0,
+        data: 0x104,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                nest_tf2 as usize,
+                (&inner_lt_ev2 as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    ); // 新增未就绪 fd 不得触发外层假唤醒
+    assert_eq!(
+        call6(
+            86,
+            [
+                nest_tf2 as usize,
+                0,
+                (&fast_spec as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [
+                outer_ep as usize,
+                out_ev.as_mut_ptr() as usize,
+                2,
+                -1isize as usize,
+                0,
+                0,
+            ]
+        ),
+        1
+    ); // nest_tf2 到期必须唤醒外层 EPOLLET，不漏通知也不假死锁
+    assert_eq!(call(57, nest_tf2 as usize, 0, 0), 0);
     assert_eq!(call(57, nest_tf as usize, 0, 0), 0);
     assert_eq!(call(57, nest_p[0] as usize, 0, 0), 0);
     assert_eq!(call(57, nest_p[1] as usize, 0, 0), 0);

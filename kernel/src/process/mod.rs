@@ -548,14 +548,17 @@ impl Scheduler {
     fn wake(&mut self, mut running: Option<&mut Task>) -> bool {
         let mut i = 0;
         let mut wrote = self.flush_parent_notices(running.as_deref());
-        let mut directed = Vec::new();
+        let mut timer_updates = signal::TimerUpdates::default();
         while i < self.blocked.len() {
             let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&self.blocked[i].0);
+            let group_mask = self.group_blocked_mask(self.blocked[i].0.tgid, running.as_deref());
             let (task, wait) = &mut self.blocked[i];
             task.sync_memory_limits();
-            let (more_directed, resumed) = task.update_timer(proc_ns, thread_ns);
-            directed.extend(more_directed);
-            wrote |= resumed;
+            let more = task.update_timer(proc_ns, thread_ns, group_mask);
+            timer_updates.directed.extend(more.directed);
+            timer_updates.stop_cont.extend(more.stop_cont);
+            timer_updates.changed |= more.changed;
+            wrote |= more.changed;
             let wanted_signal =
                 matches!(wait, Wait::SignalSet(set, ..) if task.pending_mask() & *set != 0);
             if !wanted_signal
@@ -701,7 +704,7 @@ impl Scheduler {
                 i += 1;
             }
         }
-        wrote |= self.dispatch_directed_timer_signals(directed, running.as_deref_mut());
+        wrote |= self.dispatch_timer_updates(timer_updates, running.as_deref_mut());
         wrote |= self.flush_parent_notices(running.as_deref());
         if let Some(task) = running {
             task.sync_memory_limits();
@@ -1372,8 +1375,9 @@ impl Scheduler {
             loop {
                 task.sync_memory_limits();
                 let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
-                let (directed, _) = task.update_timer(proc_ns, thread_ns);
-                self.dispatch_directed_timer_signals(directed, Some(&mut task));
+                let group_mask = self.group_blocked_mask(task.tgid, Some(&task));
+                let updates = task.update_timer(proc_ns, thread_ns, group_mask);
+                self.dispatch_timer_updates(updates, Some(&mut task));
                 self.check_cpu_rlimit(&task, None);
                 if let Some(status) = task.deliver_signal() {
                     if let Some(exit) = self.exit_task(task, status, true) {
@@ -1513,8 +1517,9 @@ impl Scheduler {
                             .system
                             .saturating_add(hal::read_time().wrapping_sub(trap_time));
                         let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
-                        let (directed, _) = task.update_timer(proc_ns, thread_ns);
-                        self.dispatch_directed_timer_signals(directed, Some(&mut task));
+                        let group_mask = self.group_blocked_mask(task.tgid, Some(&task));
+                        let updates = task.update_timer(proc_ns, thread_ns, group_mask);
+                        self.dispatch_timer_updates(updates, Some(&mut task));
                         self.check_cpu_rlimit(&task, None);
                         if self.trace {
                             match &result {

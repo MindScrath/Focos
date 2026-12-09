@@ -123,9 +123,12 @@ impl TimerFd {
         self.next_future_deadline_ticks_refreshed()
     }
 
-    /// 返回下一次未来到期时刻（忽略已累积的 `expirations`，用于已消费边沿的 `EPOLLET` 监听）。
+    /// 返回下一次未来到期时刻（用于已消费边沿的 `EPOLLET` 监听；已可读时不再唤醒）。
     fn next_future_deadline_ticks(&mut self) -> Option<u64> {
         self.refresh();
+        if self.expirations > 0 {
+            return None;
+        }
         self.next_future_deadline_ticks_refreshed()
     }
 
@@ -279,7 +282,9 @@ impl Epoll {
                         disabled: false,
                     },
                 );
-                self.notify_gen = self.notify_gen.wrapping_add(1);
+                if target.poll_events_depth((events & 0x7fff) as i16, 1) != 0 {
+                    self.notify_gen = self.notify_gen.wrapping_add(1);
+                }
                 Ok(())
             }
             EPOLL_CTL_DEL => {
@@ -304,7 +309,9 @@ impl Epoll {
                 entry.last_read_gen = u64::MAX;
                 entry.last_write_gen = u64::MAX;
                 entry.disabled = false;
-                self.notify_gen = self.notify_gen.wrapping_add(1);
+                if target.poll_events_depth((events & 0x7fff) as i16, 1) != 0 {
+                    self.notify_gen = self.notify_gen.wrapping_add(1);
+                }
                 Ok(())
             }
             _ => Err(EINVAL),
@@ -668,7 +675,11 @@ impl OpenFile {
                 let e = ev.borrow();
                 (e.read_gen, e.write_gen)
             }
-            Kind::TimerFd(tf) => (tf.borrow().read_gen, 0),
+            Kind::TimerFd(tf) => {
+                let mut t = tf.borrow_mut();
+                t.refresh();
+                (t.read_gen, 0)
+            }
             Kind::Epoll(ep) => ep.borrow().aggregate_event_gens(depth),
             _ => (0, 0),
         }

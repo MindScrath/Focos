@@ -379,6 +379,13 @@ pub(super) type DirectedTimerSignal = (
     Info,
 );
 
+#[derive(Default)]
+pub(super) struct TimerUpdates {
+    pub directed: alloc::vec::Vec<DirectedTimerSignal>,
+    pub stop_cont: alloc::vec::Vec<(usize, usize)>,
+    pub changed: bool,
+}
+
 impl Task {
     pub(super) fn ignores(&self, sig: usize) -> bool {
         let handler = self.signal_action(sig).handler;
@@ -444,12 +451,12 @@ impl Task {
         Ok(false)
     }
     pub(super) fn queue_group_signal(&self, info: Info) -> Result<()> {
-        let _ = self.queue_group_signal_checked(info)?;
+        let _ = self.queue_group_signal_checked(info, self.signal_mask)?;
         Ok(())
     }
-    fn queue_group_signal_checked(&self, info: Info) -> Result<bool> {
+    fn queue_group_signal_checked(&self, info: Info, group_blocked_mask: u64) -> Result<bool> {
         let mut group = self.group_signals.borrow_mut();
-        if !self.ignores(info.sig) || self.signal_mask & bit(info.sig) != 0 {
+        if !self.ignores(info.sig) || (self.signal_mask | group_blocked_mask) & bit(info.sig) != 0 {
             return group.pending.push_checked(info);
         }
         Ok(false)
@@ -557,7 +564,8 @@ impl Task {
         &mut self,
         proc_cpu_ns: u64,
         thread_cpu_ns: u64,
-    ) -> (alloc::vec::Vec<DirectedTimerSignal>, bool) {
+        group_blocked_mask: u64,
+    ) -> TimerUpdates {
         const TIMER_SIGS: [usize; 3] = [14, 26, 27]; // SIGALRM, SIGVTALRM, SIGPROF
         let now = hal::read_time();
         let mut fired = [false; 3];
@@ -590,28 +598,42 @@ impl Task {
                 }
             }
         }
+        let mut updates = TimerUpdates::default();
         for (hit, sig) in fired.into_iter().zip(TIMER_SIGS) {
-            if hit {
-                let _ = self.queue_group_signal(Info::kernel(sig));
+            if hit
+                && matches!(
+                    self.queue_group_signal_checked(Info::kernel(sig), group_blocked_mask),
+                    Ok(true)
+                )
+            {
+                updates.changed = true;
             }
         }
-        let mut resumed = false;
         for info in posix_group {
-            resumed |= self.apply_timer_stop_cont(info.sig);
-            if !matches!(self.queue_group_signal_checked(info), Ok(true))
-                && let Some(pt) = self
-                    .group_signals
-                    .borrow_mut()
-                    .posix_timers
-                    .get_mut(&(info.sender as i32))
+            if matches!(info.sig, 9 | 18 | 19..=22) {
+                updates.changed |= self.apply_timer_stop_cont(info.sig);
+                updates.stop_cont.push((self.tgid, info.sig));
+            }
+            if matches!(
+                self.queue_group_signal_checked(info, group_blocked_mask),
+                Ok(true)
+            ) {
+                updates.changed = true;
+            } else if let Some(pt) = self
+                .group_signals
+                .borrow_mut()
+                .posix_timers
+                .get_mut(&(info.sender as i32))
             {
                 pt.pending_signal = false;
             }
         }
-        let mut remote = alloc::vec::Vec::new();
         for (tid, info) in posix_directed {
             if tid == self.pid {
-                resumed |= self.apply_timer_stop_cont(info.sig);
+                if matches!(info.sig, 9 | 18 | 19..=22) {
+                    updates.changed |= self.apply_timer_stop_cont(info.sig);
+                    updates.stop_cont.push((self.tgid, info.sig));
+                }
                 if !matches!(self.queue_thread_signal_checked(info), Ok(true))
                     && let Some(pt) = self
                         .group_signals
@@ -622,10 +644,12 @@ impl Task {
                     pt.pending_signal = false;
                 }
             } else {
-                remote.push((self.group_signals.clone(), tid, info));
+                updates
+                    .directed
+                    .push((self.group_signals.clone(), tid, info));
             }
         }
-        (remote, resumed)
+        updates
     }
     pub(super) fn itimer(
         &mut self,
@@ -992,20 +1016,57 @@ impl Scheduler {
         Ok(Action::Return(0))
     }
 
-    pub(super) fn dispatch_directed_timer_signals(
+    pub(super) fn group_blocked_mask(&self, tgid: usize, extra: Option<&Task>) -> u64 {
+        self.live()
+            .chain(extra)
+            .filter(|t| t.tgid == tgid)
+            .fold(0u64, |acc, t| acc | t.signal_mask)
+    }
+
+    fn clear_group_stop_cont_conflict(
         &mut self,
-        pending: alloc::vec::Vec<DirectedTimerSignal>,
+        tgid: usize,
+        sig: usize,
+        running: Option<&mut Task>,
+    ) -> bool {
+        if !matches!(sig, 9 | 18 | 19..=22) {
+            return false;
+        }
+        let mut resumed = false;
+        for t in self
+            .ready
+            .iter_mut()
+            .chain(self.blocked.iter_mut().map(|(t, _)| t))
+            .chain(running)
+        {
+            if t.tgid == tgid {
+                resumed |= t.apply_timer_stop_cont(sig);
+            }
+        }
+        resumed
+    }
+
+    pub(super) fn dispatch_timer_updates(
+        &mut self,
+        updates: TimerUpdates,
         mut running: Option<&mut Task>,
     ) -> bool {
-        let mut woke_blocked = false;
-        for (group, tid, info) in pending {
+        let mut woke_blocked = updates.changed;
+        for (tgid, sig) in updates.stop_cont {
+            woke_blocked |= self.clear_group_stop_cont_conflict(tgid, sig, running.as_deref_mut());
+        }
+        for (group, tid, info) in updates.directed {
+            let mut target_tgid = None;
             let queued = if let Some(target) = running.as_deref_mut().filter(|t| t.pid == tid) {
+                target_tgid = Some(target.tgid);
                 woke_blocked |= target.apply_timer_stop_cont(info.sig);
                 matches!(target.queue_thread_signal_checked(info), Ok(true))
             } else if let Some(target) = self.ready.iter_mut().find(|t| t.pid == tid) {
+                target_tgid = Some(target.tgid);
                 woke_blocked |= target.apply_timer_stop_cont(info.sig);
                 matches!(target.queue_thread_signal_checked(info), Ok(true))
             } else if let Some((target, _)) = self.blocked.iter_mut().find(|(t, _)| t.pid == tid) {
+                target_tgid = Some(target.tgid);
                 let resumed = target.apply_timer_stop_cont(info.sig);
                 let ok = matches!(target.queue_thread_signal_checked(info), Ok(true));
                 woke_blocked |= ok || resumed;
@@ -1013,6 +1074,12 @@ impl Scheduler {
             } else {
                 false
             };
+            if let Some(tgid) = target_tgid
+                && matches!(info.sig, 9 | 18 | 19..=22)
+            {
+                woke_blocked |=
+                    self.clear_group_stop_cont_conflict(tgid, info.sig, running.as_deref_mut());
+            }
             if !queued
                 && let Some(pt) = group
                     .borrow_mut()
@@ -1023,6 +1090,67 @@ impl Scheduler {
             }
         }
         woke_blocked
+    }
+
+    fn refresh_posix_timer_for_owner(
+        &mut self,
+        task: &mut Task,
+        timerid: i32,
+        owner_tid: usize,
+        proc_cpu_ns: u64,
+        thread_cpu_ns: u64,
+    ) {
+        let fired = task
+            .group_signals
+            .borrow_mut()
+            .posix_timers
+            .get_mut(&timerid)
+            .and_then(|pt| {
+                pt.poll_fire(owner_tid, proc_cpu_ns, thread_cpu_ns)
+                    .map(|(target_tid, mut info)| {
+                        info.sender = timerid as usize;
+                        (target_tid, info)
+                    })
+            });
+        let Some((target_tid, info)) = fired else {
+            return;
+        };
+        let mut updates = TimerUpdates::default();
+        if let Some(tid) = target_tid {
+            if tid == task.pid {
+                if matches!(info.sig, 9 | 18 | 19..=22) {
+                    updates.stop_cont.push((task.tgid, info.sig));
+                }
+                if !matches!(task.queue_thread_signal_checked(info), Ok(true))
+                    && let Some(pt) = task
+                        .group_signals
+                        .borrow_mut()
+                        .posix_timers
+                        .get_mut(&timerid)
+                {
+                    pt.pending_signal = false;
+                }
+            } else {
+                updates
+                    .directed
+                    .push((task.group_signals.clone(), tid, info));
+            }
+        } else {
+            let group_mask = self.group_blocked_mask(task.tgid, Some(task));
+            if matches!(info.sig, 9 | 18 | 19..=22) {
+                updates.stop_cont.push((task.tgid, info.sig));
+            }
+            if !matches!(task.queue_group_signal_checked(info, group_mask), Ok(true))
+                && let Some(pt) = task
+                    .group_signals
+                    .borrow_mut()
+                    .posix_timers
+                    .get_mut(&timerid)
+            {
+                pt.pending_signal = false;
+            }
+        }
+        self.dispatch_timer_updates(updates, Some(task));
     }
 
     fn withdraw_posix_timer_signals(&mut self, task: &mut Task, timerid: i32) {
@@ -1168,10 +1296,11 @@ impl Scheduler {
             .owner_tid;
         let (proc_cpu_ns, thread_cpu_ns) = self.task_cpu_clocks_ns_for_tid(task, owner_tid);
         drop(mem);
-        self.withdraw_posix_timer_signals(task, timerid);
+        // 读 old_value 前先刷新周期定时器，确保跨过到期点时返回下一周期剩余时间而非 0。
         let (old_rem, old_iv) = {
             let mut g = task.group_signals.borrow_mut();
             let pt = g.posix_timers.get_mut(&timerid).ok_or(EINVAL)?;
+            let _ = pt.poll_fire(owner_tid, proc_cpu_ns, thread_cpu_ns);
             let old = pt.remaining_and_interval(proc_cpu_ns, thread_cpu_ns);
             pt.overrun = 0;
             pt.last_overrun = 0;
@@ -1191,61 +1320,25 @@ impl Scheduler {
             }
             old
         };
+        self.withdraw_posix_timer_signals(task, timerid);
         if old_ptr != 0 {
             let out = Itimerspec::from_ns(old_iv, old_rem).to_bytes();
             task.memory.borrow().write(old_ptr, &out)?;
         }
         // 若设置的绝对时间已到期，立即刷新投递（含跨线程 CLOCK_THREAD_CPUTIME_ID）。
         if owner_tid != task.pid {
-            let fired = task
-                .group_signals
-                .borrow_mut()
-                .posix_timers
-                .get_mut(&timerid)
-                .and_then(|pt| {
-                    pt.poll_fire(owner_tid, proc_cpu_ns, thread_cpu_ns).map(
-                        |(target_tid, mut info)| {
-                            info.sender = timerid as usize;
-                            (target_tid, info)
-                        },
-                    )
-                });
-            if let Some((target_tid, info)) = fired {
-                if let Some(tid) = target_tid {
-                    if tid == task.pid {
-                        let _ = task.apply_timer_stop_cont(info.sig);
-                        if !matches!(task.queue_thread_signal_checked(info), Ok(true))
-                            && let Some(pt) = task
-                                .group_signals
-                                .borrow_mut()
-                                .posix_timers
-                                .get_mut(&timerid)
-                        {
-                            pt.pending_signal = false;
-                        }
-                    } else {
-                        self.dispatch_directed_timer_signals(
-                            alloc::vec![(task.group_signals.clone(), tid, info)],
-                            Some(task),
-                        );
-                    }
-                } else {
-                    let _ = task.apply_timer_stop_cont(info.sig);
-                    if !matches!(task.queue_group_signal_checked(info), Ok(true))
-                        && let Some(pt) = task
-                            .group_signals
-                            .borrow_mut()
-                            .posix_timers
-                            .get_mut(&timerid)
-                    {
-                        pt.pending_signal = false;
-                    }
-                }
-            }
+            self.refresh_posix_timer_for_owner(
+                task,
+                timerid,
+                owner_tid,
+                proc_cpu_ns,
+                thread_cpu_ns,
+            );
         }
         let (cur_proc_ns, cur_thread_ns) = self.task_cpu_clocks_ns(task);
-        let (directed, _) = task.update_timer(cur_proc_ns, cur_thread_ns);
-        self.dispatch_directed_timer_signals(directed, Some(task));
+        let group_mask = self.group_blocked_mask(task.tgid, Some(task));
+        let updates = task.update_timer(cur_proc_ns, cur_thread_ns, group_mask);
+        self.dispatch_timer_updates(updates, Some(task));
         Ok(0)
     }
 
@@ -1256,8 +1349,9 @@ impl Scheduler {
         curr_ptr: usize,
     ) -> Result<usize> {
         let (cur_proc_ns, cur_thread_ns) = self.task_cpu_clocks_ns(task);
-        let (directed, _) = task.update_timer(cur_proc_ns, cur_thread_ns);
-        self.dispatch_directed_timer_signals(directed, Some(task));
+        let group_mask = self.group_blocked_mask(task.tgid, Some(task));
+        let updates = task.update_timer(cur_proc_ns, cur_thread_ns, group_mask);
+        self.dispatch_timer_updates(updates, Some(task));
         let owner_tid = task
             .group_signals
             .borrow()
@@ -1266,6 +1360,15 @@ impl Scheduler {
             .ok_or(EINVAL)?
             .owner_tid;
         let (proc_cpu_ns, thread_cpu_ns) = self.task_cpu_clocks_ns_for_tid(task, owner_tid);
+        if owner_tid != task.pid {
+            self.refresh_posix_timer_for_owner(
+                task,
+                timerid,
+                owner_tid,
+                proc_cpu_ns,
+                thread_cpu_ns,
+            );
+        }
         let (rem, iv) = {
             let g = task.group_signals.borrow();
             let pt = g.posix_timers.get(&timerid).ok_or(EINVAL)?;
