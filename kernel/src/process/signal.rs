@@ -555,12 +555,13 @@ impl Task {
         }
         Some(info)
     }
-    pub(super) fn timer_deadline(&self) -> Option<u64> {
+    pub(super) fn timer_deadline(&self, mut is_live_tid: impl FnMut(usize) -> bool) -> Option<u64> {
         let g = self.group_signals.borrow();
         let itimer_min = g.timers.iter().filter_map(|t| t.deadline).min();
         let posix_min = g
             .posix_timers
             .values()
+            .filter(|pt| pt.target_tid.is_none_or(&mut is_live_tid))
             .filter_map(PosixTimer::deadline_ticks)
             .min();
         match (itimer_min, posix_min) {

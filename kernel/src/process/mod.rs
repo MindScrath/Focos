@@ -1335,7 +1335,10 @@ impl Scheduler {
                         task.stopped_wake_timer_deadline(|tid| self.live().any(|t| t.pid == tid))
                             .is_some()
                     } else {
-                        w.external_wakeup(&task.fds) || task.timer_deadline().is_some()
+                        w.external_wakeup(&task.fds)
+                            || task
+                                .timer_deadline(|tid| self.live().any(|t| t.pid == tid))
+                                .is_some()
                     }
                 }) {
                     hal::console_write_fmt(format_args!(
@@ -1357,7 +1360,7 @@ impl Scheduler {
                             ]
                         } else {
                             [
-                                task.timer_deadline(),
+                                task.timer_deadline(|tid| self.live().any(|t| t.pid == tid)),
                                 match w {
                                     Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
                                     Wait::Futex(f) => f.deadline,

@@ -2427,7 +2427,10 @@ impl FdRead {
         let nonblocking = self.file.flags() & NONBLOCK != 0;
         let mem = task.memory.borrow();
         if self.file.is_eventfd() {
-            // Linux 5.10+ eventfd 实现了 read_iter：单次读校验总长 >= 8，未就绪先返回 EAGAIN/阻塞再检目标页。
+            // Linux 5.10+ eventfd 实现了 read_iter：向量总长为 0 返回 0；其余校验总长 >= 8，未就绪先返回 EAGAIN/阻塞再检目标页。
+            if self.vectored && self.total == 0 {
+                return Ok(Some(0));
+            }
             if self.total < 8 {
                 return Err(EINVAL);
             }

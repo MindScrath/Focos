@@ -2164,6 +2164,8 @@ fn check_event_timer_epoll_posix_timers() {
     let empty_efd = call(19, 0, 0x800 | 0x80000, 0);
     assert!(empty_efd >= 0);
     assert_eq!(call(63, empty_efd as usize, 0, 8), -11); // 非阻塞空 eventfd read(NULL, 8) -> EAGAIN
+    assert_eq!(call(63, empty_efd as usize, 0, 0), -22); // 标量 read(efd, NULL, 0) -> EINVAL
+    assert_eq!(call(65, empty_efd as usize, 0, 0), 0); // 向量 readv(efd, NULL, 0) -> 0
     assert_eq!(call(57, empty_efd as usize, 0, 0), 0);
 
     // 页尾 8 字节 + 下一页 PROT_NONE，read(efd/tfd, page_end - 8, 16) 应成功返回 8。
@@ -2816,7 +2818,76 @@ fn check_event_timer_epoll_posix_timers() {
         ),
         0
     ); // 删除无关 fd 不得假唤醒
-    assert_eq!(call(57, used_efd as usize, 0, 0), 0);
+    // 直接 close(fd)（不调 EPOLL_CTL_DEL）回收曾有 I/O 的条目也不得触发外层 EPOLLET 假唤醒。
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                used_efd as usize,
+                (&used_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(write(used_efd as usize, &1u64.to_le_bytes()), 8);
+    assert_eq!(read(used_efd as usize, &mut tmp8), 8);
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        1
+    ); // 消费 used_efd 产生的边沿
+    assert_eq!(call(57, used_efd as usize, 0, 0), 0); // 直接 close 触发弱引用回收
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    ); // 不得假唤醒
+    // 内层以 events = 0 监听管道读端，关闭写端触发隐式 EPOLLHUP 时外层 EPOLLET 必须唤醒。
+    let mut hup_p = [0i32; 2];
+    assert_eq!(call(59, hup_p.as_mut_ptr() as usize, 0, 0), 0);
+    let zero_ev = EpollEvent {
+        events: 0,
+        _pad: 0,
+        data: 0x106,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                hup_p[0] as usize,
+                (&zero_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(call(57, hup_p[1] as usize, 0, 0), 0); // 关闭写端触发 EPOLLHUP
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        1
+    );
+    assert_eq!(call(57, hup_p[0] as usize, 0, 0), 0);
     assert_eq!(call(57, nest_tf2 as usize, 0, 0), 0);
     assert_eq!(call(57, nest_tf as usize, 0, 0), 0);
     assert_eq!(call(57, nest_p[0] as usize, 0, 0), 0);

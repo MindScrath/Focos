@@ -39,6 +39,7 @@ struct Pipe {
     writer: bool,
     read_gen: u64,
     write_gen: u64,
+    hup_err_gen: u64,
 }
 
 struct EventFd {
@@ -151,6 +152,8 @@ struct EpollEntry {
     last_write_gen: u64,
     base_read_gen: u64,
     base_write_gen: u64,
+    base_hup_err_gen: u64,
+    last_contrib: Cell<u64>,
     disabled: bool,
 }
 
@@ -159,11 +162,16 @@ impl EpollEntry {
         events: u32,
         read_gen: u64,
         write_gen: u64,
+        hup_err_gen: u64,
         base_read_gen: u64,
         base_write_gen: u64,
+        base_hup_err_gen: u64,
     ) -> u64 {
         use super::poll::{IN, OUT, RDNORM, WRNORM};
-        let mut acc = 0u64;
+        let mut acc = hup_err_gen
+            .wrapping_sub(base_hup_err_gen)
+            .rotate_left(31)
+            .wrapping_mul(0x517c_c1b7_2722_0a95);
         if (events as i16) & (IN | RDNORM) != 0 {
             acc = acc.wrapping_add(
                 read_gen
@@ -264,6 +272,19 @@ impl Epoll {
         best
     }
 
+    fn prune_dead_entries(&mut self) {
+        self.entries.retain(|_, e| {
+            if e.target.strong_count() > 0 {
+                true
+            } else {
+                if !e.disabled {
+                    self.retired_gen = self.retired_gen.wrapping_add(e.last_contrib.get());
+                }
+                false
+            }
+        });
+    }
+
     pub fn ctl(
         &mut self,
         self_file: &Rc<OpenFile>,
@@ -279,7 +300,7 @@ impl Epoll {
         if !target.is_epoll_supported() {
             return Err(EPERM);
         }
-        self.entries.retain(|_, e| e.target.strong_count() > 0);
+        self.prune_dead_entries();
         self.parents.retain(|p| p.strong_count() > 0);
         let key = (Rc::as_ptr(target) as usize, fd);
         match op {
@@ -301,6 +322,7 @@ impl Epoll {
                     sub.borrow_mut().parents.push(Rc::downgrade(self_file));
                 }
                 let (base_read_gen, base_write_gen) = target.epoll_event_gens_depth(1);
+                let base_hup_err_gen = target.epoll_hup_err_gen();
                 self.entries.insert(
                     key,
                     EpollEntry {
@@ -312,6 +334,8 @@ impl Epoll {
                         last_write_gen: u64::MAX,
                         base_read_gen,
                         base_write_gen,
+                        base_hup_err_gen,
+                        last_contrib: Cell::new(0),
                         disabled: false,
                     },
                 );
@@ -324,12 +348,15 @@ impl Epoll {
                 let entry = self.entries.remove(&key).ok_or(ENOENT)?;
                 if !entry.disabled {
                     let (rg, wg) = target.epoll_event_gens_depth(1);
+                    let hg = target.epoll_hup_err_gen();
                     self.retired_gen = self.retired_gen.wrapping_add(EpollEntry::gen_contribution(
                         entry.events,
                         rg,
                         wg,
+                        hg,
                         entry.base_read_gen,
                         entry.base_write_gen,
+                        entry.base_hup_err_gen,
                     ));
                 }
                 if let Kind::Epoll(sub) = &target.kind {
@@ -347,13 +374,16 @@ impl Epoll {
             EPOLL_CTL_MOD => {
                 let entry = self.entries.get_mut(&key).ok_or(ENOENT)?;
                 let (rg, wg) = target.epoll_event_gens_depth(1);
+                let hg = target.epoll_hup_err_gen();
                 if !entry.disabled {
                     self.retired_gen = self.retired_gen.wrapping_add(EpollEntry::gen_contribution(
                         entry.events,
                         rg,
                         wg,
+                        hg,
                         entry.base_read_gen,
                         entry.base_write_gen,
+                        entry.base_hup_err_gen,
                     ));
                 }
                 entry.events = events;
@@ -363,6 +393,8 @@ impl Epoll {
                 entry.last_write_gen = u64::MAX;
                 entry.base_read_gen = rg;
                 entry.base_write_gen = wg;
+                entry.base_hup_err_gen = hg;
+                entry.last_contrib.set(0);
                 entry.disabled = false;
                 if target.poll_events_depth((events & 0x7fff) as i16, 1) != 0 {
                     self.notify_gen = self.notify_gen.wrapping_add(1);
@@ -383,7 +415,7 @@ impl Epoll {
         if depth >= EPOLL_MAX_DEPTH || maxevents == 0 {
             return Ok(out);
         }
-        self.entries.retain(|_, e| e.target.strong_count() > 0);
+        self.prune_dead_entries();
         let total = self.entries.len();
         if total == 0 {
             self.cursor = 0;
@@ -409,13 +441,14 @@ impl Epoll {
             let req = (entry.events & 0x7fff) as i16;
             let ready = target.poll_events_depth(req, depth + 1);
             let (read_gen, write_gen) = target.epoll_event_gens_depth(depth + 1);
+            let hup_err_gen = target.epoll_hup_err_gen();
             let deliver = if entry.events & EPOLLET != 0 {
                 entry.et_deliver(ready, read_gen, write_gen)
             } else {
                 ready
             };
             let disable = deliver != 0 && entry.events & EPOLLONESHOT != 0;
-            updates.push((key, ready, read_gen, write_gen, disable));
+            updates.push((key, ready, read_gen, write_gen, hup_err_gen, disable));
             if deliver != 0 {
                 // EPOLLET 用边沿决定是否投递，一旦投递须写出完整的当前就绪掩码 ready。
                 out.push(super::abi::EpollEvent::new(ready as u16 as u32, entry.data));
@@ -427,7 +460,7 @@ impl Epoll {
         if !out.is_empty() {
             check_writable(out.len())?;
         }
-        for (key, ready, read_gen, write_gen, disable) in updates {
+        for (key, ready, read_gen, write_gen, hup_err_gen, disable) in updates {
             if let Some(entry) = self.entries.get_mut(&key) {
                 entry.last_ready = ready;
                 entry.last_read_gen = read_gen;
@@ -437,9 +470,12 @@ impl Epoll {
                         entry.events,
                         read_gen,
                         write_gen,
+                        hup_err_gen,
                         entry.base_read_gen,
                         entry.base_write_gen,
+                        entry.base_hup_err_gen,
                     ));
+                    entry.last_contrib.set(0);
                     entry.disabled = true;
                 }
             }
@@ -547,17 +583,24 @@ impl Epoll {
             if entry.disabled {
                 continue;
             }
-            let Some(target) = entry.target.upgrade() else {
-                continue;
+            let contrib = if let Some(target) = entry.target.upgrade() {
+                let (rg, wg) = target.epoll_event_gens_depth(depth + 1);
+                let hg = target.epoll_hup_err_gen();
+                let c = EpollEntry::gen_contribution(
+                    entry.events,
+                    rg,
+                    wg,
+                    hg,
+                    entry.base_read_gen,
+                    entry.base_write_gen,
+                    entry.base_hup_err_gen,
+                );
+                entry.last_contrib.set(c);
+                c
+            } else {
+                entry.last_contrib.get()
             };
-            let (rg, wg) = target.epoll_event_gens_depth(depth + 1);
-            combined = combined.wrapping_add(EpollEntry::gen_contribution(
-                entry.events,
-                rg,
-                wg,
-                entry.base_read_gen,
-                entry.base_write_gen,
-            ));
+            combined = combined.wrapping_add(contrib);
         }
         (combined, 0)
     }
@@ -590,22 +633,26 @@ impl Drop for OpenFile {
                 let mut p = p.borrow_mut();
                 p.reader = false;
                 p.write_gen = p.write_gen.wrapping_add(1);
+                p.hup_err_gen = p.hup_err_gen.wrapping_add(1);
             }
             Kind::WritePipe(p) => {
                 let mut p = p.borrow_mut();
                 p.writer = false;
                 p.read_gen = p.read_gen.wrapping_add(1);
+                p.hup_err_gen = p.hup_err_gen.wrapping_add(1);
             }
             Kind::SocketPair { rx, tx } => {
                 {
                     let mut r = rx.borrow_mut();
                     r.reader = false;
                     r.write_gen = r.write_gen.wrapping_add(1);
+                    r.hup_err_gen = r.hup_err_gen.wrapping_add(1);
                 }
                 {
                     let mut t = tx.borrow_mut();
                     t.writer = false;
                     t.read_gen = t.read_gen.wrapping_add(1);
+                    t.hup_err_gen = t.hup_err_gen.wrapping_add(1);
                 }
             }
             _ => {}
@@ -734,6 +781,17 @@ impl OpenFile {
         } else {
             Err(EPIPE)
         })
+    }
+
+    fn epoll_hup_err_gen(&self) -> u64 {
+        match &self.kind {
+            Kind::ReadPipe(p) | Kind::WritePipe(p) => p.borrow().hup_err_gen,
+            Kind::SocketPair { rx, tx } => rx
+                .borrow()
+                .hup_err_gen
+                .wrapping_add(tx.borrow().hup_err_gen),
+            _ => 0,
+        }
     }
 
     fn epoll_event_gens_depth(&self, depth: usize) -> (u64, u64) {
@@ -1339,6 +1397,7 @@ impl Fds {
             writer: true,
             read_gen: 0,
             write_gen: 0,
+            hup_err_gen: 0,
         }));
         let r = self.add(
             OpenFile::new(Kind::ReadPipe(shared.clone()), 0o010400, flags & NONBLOCK),
@@ -1372,6 +1431,7 @@ impl Fds {
                 writer: true,
                 read_gen: 0,
                 write_gen: 0,
+                hup_err_gen: 0,
             })))
         };
         let a_to_b = make_pipe()?;
