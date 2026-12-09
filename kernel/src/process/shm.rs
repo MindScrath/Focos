@@ -287,7 +287,7 @@ impl ShmTable {
                     }
                 }
                 seg.perm.mode |= SHM_LOCKED;
-                seg.locked_uid = Some(creds.uid);
+                seg.locked_uid = (creds.euid != 0).then_some(creds.uid);
                 Ok(0)
             }
             SHM_UNLOCK => {

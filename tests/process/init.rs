@@ -5271,6 +5271,7 @@ static THREAD_MODE: AtomicU32 = AtomicU32::new(0);
 static TIMER_SEEN_OVERRUN: AtomicU32 = AtomicU32::new(0);
 static EFD_READ_FD: AtomicU32 = AtomicU32::new(0);
 static EFD_READ_VAL: AtomicU32 = AtomicU32::new(0);
+static SEM_UNDO_TARGET: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -5357,6 +5358,22 @@ extern "C" fn runtime_thread() -> ! {
             EFD_READ_VAL.store(u64::from_le_bytes(buf) as u32, Ordering::SeqCst);
             THREAD_STATE.store(1, Ordering::SeqCst);
             call(98, THREAD_STATE.as_ptr() as usize, 129, 1);
+            exit(0);
+        }
+        5 => {
+            #[repr(C)]
+            struct SemOpBuf {
+                sem_num: u16,
+                sem_op: i16,
+                sem_flg: i16,
+            }
+            let semid = SEM_UNDO_TARGET.load(Ordering::SeqCst) as usize;
+            let dec = [SemOpBuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: 0x1000, // SEM_UNDO
+            }];
+            assert_eq!(call(193, semid, dec.as_ptr() as usize, 1), 0);
             exit(0);
         }
         _ => {}
@@ -7432,4 +7449,77 @@ fn check_sysv_ipc() {
     assert!(big1 > 0);
     assert_eq!(call(NR_SHMGET, 0, big_bytes, IPC_CREAT | 0o600), -28);
     assert_eq!(call(NR_SHMCTL, big1 as usize, IPC_RMID, 0), 0);
+
+    // 不带 CLONE_SYSVSEM 的单线程退出须立即回滚其 SEM_UNDO（即使同线程组主线程仍存活）
+    let s_thr = call(NR_SEMGET, 0, 1, IPC_CREAT | 0o600);
+    assert!(s_thr > 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_thr as usize, 0, SEM_SETVAL, 1, 0, 0]),
+        0
+    );
+    let t_stack = syscall(222, [0, 32768, 3, 0x22, usize::MAX, 0]) as usize;
+    assert!(t_stack > 0);
+    SEM_UNDO_TARGET.store(s_thr as u32, Ordering::SeqCst);
+    THREAD_MODE.store(5, Ordering::SeqCst);
+    THREAD_TID.store(1, Ordering::SeqCst);
+    let tid_ptr = THREAD_TID.as_ptr() as usize;
+    // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_CLEARTID (不含 CLONE_SYSVSEM 0x40000)
+    let ctid = unsafe { clone_worker(0x210f00, t_stack + 32768, 0, 0, tid_ptr) };
+    assert!(ctid > 0);
+    while THREAD_TID.load(Ordering::SeqCst) != 0 {
+        let _ = call(98, tid_ptr, 0, 1);
+    }
+    THREAD_MODE.store(0, Ordering::SeqCst);
+    assert_eq!(call(215, t_stack, 32768, 0), 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_thr as usize, 0, SEM_GETVAL, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_thr as usize, 0, IPC_RMID, 0, 0, 0]),
+        0
+    );
+
+    // 特权进程 (ruid=1000, euid=0) 执行 SHM_LOCK 不计入 ruid=1000 的非 root 配额
+    let priv_s1 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+    let priv_s2 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+    assert!(priv_s1 > 0 && priv_s2 > 0);
+    let mut pds2 = Shmid64Ds::default();
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            priv_s2 as usize,
+            IPC_STAT,
+            (&mut pds2 as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    pds2.shm_perm.uid = 1000;
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            priv_s2 as usize,
+            IPC_SET,
+            (&pds2 as *const Shmid64Ds) as usize
+        ),
+        0
+    );
+    let priv_locker = fork();
+    if priv_locker == 0 {
+        assert_eq!(call(147, 1000, 0, 0), 0); // setresuid(1000, 0, 0)
+        assert_eq!(call(NR_SHMCTL, priv_s1 as usize, SHM_LOCK, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(priv_locker), 0);
+    let unpriv_locker = fork();
+    if unpriv_locker == 0 {
+        let lim = [4096usize, 4096usize];
+        assert_eq!(syscall(261, [0, 8, lim.as_ptr() as usize, 0, 0, 0]), 0);
+        assert_eq!(call(147, 1000, 1000, 1000), 0);
+        assert_eq!(call(NR_SHMCTL, priv_s2 as usize, SHM_LOCK, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(unpriv_locker), 0);
+    assert_eq!(call(NR_SHMCTL, priv_s1 as usize, IPC_RMID, 0), 0);
+    assert_eq!(call(NR_SHMCTL, priv_s2 as usize, IPC_RMID, 0), 0);
 }
