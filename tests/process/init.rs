@@ -8243,6 +8243,42 @@ fn check_loop_device() {
         8
     );
     assert_eq!(&swapped, b"NEW-BACK");
+    // 切换到 O_RDONLY 底层文件后，BLKROSET(0) 须返 EACCES (-13)；切回 O_RDWR 后恢复允许
+    let img_same_ro = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/loop-same.img".as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(img_same_ro >= 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            LOOP_CHANGE_FD,
+            img_same_ro as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKROSET,
+            (&set_rw as *const i32) as usize
+        ),
+        -13
+    );
+    assert_eq!(
+        call(NR_IOCTL, lfd3 as usize, LOOP_CHANGE_FD, img_same as usize),
+        0
+    );
+    assert_eq!(call(NR_CLOSE, img_same_ro as usize, 0, 0), 0);
     // 切回可写后 LOOP_CHANGE_FD 须返 EINVAL (-22)
     assert_eq!(
         call(

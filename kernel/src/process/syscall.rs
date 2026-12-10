@@ -3453,9 +3453,10 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 if backing_node.kind() != NodeKind::RegularFile {
                     return Err(EINVAL);
                 }
+                let new_backing_ro = !backing_node.writable() || backing_node.is_read_only();
                 let name = backing_file.path().unwrap_or("");
                 loop_dev
-                    .change_fd(backing_node, name)
+                    .change_fd(backing_node, new_backing_ro, name)
                     .map_err(map_loop_err)?;
                 return Ok(0);
             }

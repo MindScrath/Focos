@@ -450,6 +450,7 @@ impl LoopDevice {
     pub fn change_fd(
         &self,
         new_backing: Arc<OpenFileDescription>,
+        new_backing_ro: bool,
         new_name: &str,
     ) -> Result<(), FsError> {
         let new_size = new_backing.stat()?.size;
@@ -469,13 +470,17 @@ impl LoopDevice {
         }
         let replaced = {
             let mut st = self.inner.lock();
-            if st.backing.is_none() {
+            let Some(ref cur) = st.backing else {
                 return Err(FsError::NoDevice);
+            };
+            if !Arc::ptr_eq(cur, &old_backing) {
+                return Err(FsError::Busy);
             }
             if st.flags & LO_FLAGS_READ_ONLY == 0 {
                 return Err(FsError::InvalidInput);
             }
             let prev = st.backing.replace(new_backing);
+            st.backing_ro = new_backing_ro;
             st.sectors = Self::calc_sectors(new_size, st.offset, st.sizelimit, st.block_size);
             st.file_name = encode_name64(new_name);
             prev
