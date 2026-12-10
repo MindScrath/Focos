@@ -707,9 +707,20 @@ impl Scheduler {
                 } else {
                     task.real_fs_creds()
                 };
-                let info = self.with_proc_view(task, || {
-                    volume.info_at_as(path.base(), &path.name, follow, &creds)
-                })?;
+                let info = match self.with_proc_view(task, || {
+                    volume.vfs.stat_as(path.base(), &path.name, follow, &creds)
+                }) {
+                    Ok(meta) => meta,
+                    Err(FsError::ExternalFd(pid, target_fd)) => {
+                        let target_tgid = match pid {
+                            None => task.tgid,
+                            Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
+                        };
+                        let target = self.check_proc_ptrace_read(task, target_tgid)?;
+                        target.fds.get(target_fd).map_err(|_| ENOENT)?.metadata()?
+                    }
+                    Err(err) => return Err(err.to_errno()),
+                };
                 if c & usize::from(MAY_WRITE) != 0
                     && info.kind.writes_filesystem_data()
                     && self.with_proc_view(task, || {
@@ -769,10 +780,38 @@ impl Scheduler {
                 };
                 let creds = task.fs_creds();
                 let mode = d & !task.fs_context.borrow().umask;
-                self.with_proc_view(task, || {
+                match self.with_proc_view(task, || {
                     task.fds
-                        .open_as(&volume, path.base(), &path.name, c, mode, &creds)
-                })?
+                        .open_as_fs_err(&volume, path.base(), &path.name, c, mode, &creds)
+                }) {
+                    Ok(new_fd) => new_fd,
+                    Err(Ok(FsError::ExternalFd(pid, target_fd))) => {
+                        if c & 0x10000 != 0 {
+                            return Err(ENOTDIR);
+                        }
+                        let target_tgid = match pid {
+                            None => task.tgid,
+                            Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
+                        };
+                        let target = self.check_proc_ptrace_read(task, target_tgid)?;
+                        let orig = target.fds.get(target_fd).map_err(|_| ENOENT)?;
+                        if c & super::fd::O_PATH == 0 {
+                            let ok = match c & 3 {
+                                0 => orig.can_read(),
+                                1 => orig.can_write(),
+                                2 => orig.can_read() && orig.can_write(),
+                                _ => return Err(EINVAL),
+                            };
+                            if !ok {
+                                return Err(EACCES);
+                            }
+                        }
+                        task.fds
+                            .install_existing(orig, c & super::fd::CLOEXEC != 0)?
+                    }
+                    Err(Ok(fs_err)) => return Err(fs_err.to_errno()),
+                    Err(Err(errno)) => return Err(errno),
+                }
             }
             nr::CLOSE => {
                 if let Ok(file) = task.fds.get(a)
@@ -2062,14 +2101,25 @@ impl Scheduler {
                     .info_at_as(PathBase::Root, &target.exe_path, true, &task.fs_creds())
             };
         }
-        self.with_proc_view(task, || {
-            volume.info_at_as(
+        match self.with_proc_view(task, || {
+            volume.vfs.stat_as(
                 path.base(),
                 &path.name,
                 flags & NOFOLLOW == 0,
                 &task.fs_creds(),
             )
-        })
+        }) {
+            Ok(meta) => Ok(meta),
+            Err(FsError::ExternalFd(pid, target_fd)) => {
+                let target_tgid = match pid {
+                    None => task.tgid,
+                    Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
+                };
+                let target = self.check_proc_ptrace_read(task, target_tgid)?;
+                target.fds.get(target_fd).map_err(|_| ENOENT)?.metadata()
+            }
+            Err(err) => Err(err.to_errno()),
+        }
     }
 
     fn set_group(&mut self, task: &mut Task, pid: usize, pgid: usize) -> Result<()> {

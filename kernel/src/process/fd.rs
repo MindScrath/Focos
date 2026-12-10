@@ -1225,6 +1225,27 @@ impl Fds {
             .ok()
             .map(|f| f.proc_fd_target())
     }
+
+    /// 返回指定 fd 对应的 VFS `OpenFileDescription`（`Some(Ok(desc))`）或非 VFS 对象标记（`Some(Err(()))`）。
+    pub fn proc_fd_vfs_node(
+        &self,
+        fd: usize,
+    ) -> Option<core::result::Result<Arc<OpenFileDescription>, ()>> {
+        let table = self.table.borrow();
+        let file = table.get_ref(fd).ok()?;
+        match &file.kind {
+            Kind::Node(f) | Kind::PathOnly(f) => Some(Ok(f.clone())),
+            _ => Some(Err(())),
+        }
+    }
+
+    /// 供跟随指向非 VFS 内核对象的 `/proc/<pid>/fd/<n>` 魔法链接时安装复用句柄。
+    pub fn install_existing(&self, file: Rc<OpenFile>, cloexec: bool) -> Result<usize> {
+        let limit = self.soft_limit();
+        let fd = self.table.borrow().free_from(0, limit).ok_or(EMFILE)?;
+        self.table.borrow_mut().install(fd, file, cloexec);
+        Ok(fd)
+    }
     pub fn close(&mut self, n: usize) -> Result<()> {
         self.table.borrow_mut().close(n).map_err(FsError::to_errno)
     }
@@ -1493,7 +1514,8 @@ impl Fds {
             }
         }
     }
-    pub fn open_as(
+    /// 供 `OPENAT` 区分 `FsError::ExternalFd` 以接管非 VFS 的 `/proc/<pid>/fd/<n>` 魔法链接。
+    pub fn open_as_fs_err(
         &self,
         fs: &BootVolume,
         base: PathBase<'_>,
@@ -1501,12 +1523,12 @@ impl Fds {
         flags: usize,
         mode: usize,
         creds: &FsCreds,
-    ) -> Result<usize> {
+    ) -> core::result::Result<usize, core::result::Result<FsError, isize>> {
         let fd = self
             .table
             .borrow()
             .free_from(0, self.soft_limit())
-            .ok_or(EMFILE)?;
+            .ok_or(Err(EMFILE))?;
         const CREAT: usize = 0x40;
         const EXCL: usize = 0x80;
         const TRUNC: usize = 0x200;
@@ -1529,7 +1551,7 @@ impl Fds {
                 | O_PATH)
             != 0
         {
-            return Err(EOPNOTSUPP);
+            return Err(Err(EOPNOTSUPP));
         }
         let path_only = flags & O_PATH != 0;
         let mut options = if path_only {
@@ -1539,7 +1561,7 @@ impl Fds {
                 0 => OpenFlags::RDONLY,
                 1 => OpenFlags::WRONLY,
                 2 => OpenFlags::RDWR,
-                _ => return Err(EINVAL),
+                _ => return Err(Err(EINVAL)),
             }
         };
         for (bit, opt) in [
@@ -1554,7 +1576,10 @@ impl Fds {
                 options |= opt;
             }
         }
-        let node = fs.open_at_as(base, path, options, mode as u16 & 0o7777, creds)?;
+        let node = fs
+            .vfs
+            .open_as(base, path, options, mode as u16 & 0o7777, creds)
+            .map_err(Ok)?;
         let (kind, keep) = if path_only {
             (
                 Kind::PathOnly(node),
@@ -1570,5 +1595,21 @@ impl Fds {
             .borrow_mut()
             .install(fd, OpenFile::new(kind, 0, keep), flags & CLOEXEC != 0);
         Ok(fd)
+    }
+
+    pub fn open_as(
+        &self,
+        fs: &BootVolume,
+        base: PathBase<'_>,
+        path: &str,
+        flags: usize,
+        mode: usize,
+        creds: &FsCreds,
+    ) -> Result<usize> {
+        self.open_as_fs_err(fs, base, path, flags, mode, creds)
+            .map_err(|e| match e {
+                Ok(fs_err) => fs_err.to_errno(),
+                Err(errno) => errno,
+            })
     }
 }

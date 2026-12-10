@@ -581,6 +581,14 @@ pub trait ProcStateProvider: Send + Sync {
     fn pid_fd_target(&self, _pid: Option<u64>, _fd: usize) -> Result<String, FsError> {
         Err(FsError::NotFound)
     }
+    /// 跟随 `/proc/{self,<pid>}/fd/<fd>` 魔法链接时返回底层 VFS 打开文件描述或非 VFS 对象标记。
+    fn pid_fd_magic_target(
+        &self,
+        _pid: Option<u64>,
+        _fd: usize,
+    ) -> Result<Option<super::MagicLinkTarget>, FsError> {
+        Ok(None)
+    }
     /// 返回 `/proc/{self,<pid>}/fd` 目录及其条目的属主 `(uid, gid)`（用于 `0500`/`0700` DAC 校验）。
     fn pid_fd_owner(&self, _pid: Option<u64>) -> Option<(u32, u32)> {
         None
@@ -1115,6 +1123,13 @@ impl Filesystem for ProcFs {
             return Err(FsError::InvalidInput);
         };
         self.provider.pid_fd_target(pid, fd)
+    }
+
+    fn magic_link_target(&self, ino: u64) -> Result<Option<super::MagicLinkTarget>, FsError> {
+        let Some((pid, fd)) = Self::decode_fd_link_ino(ino) else {
+            return Ok(None);
+        };
+        self.provider.pid_fd_magic_target(pid, fd)
     }
 
     fn hard_link(&self, _target: u64, _parent: u64, _name: &str) -> Result<Metadata, FsError> {

@@ -215,6 +215,14 @@ bitflags! {
 }
 
 /// 统一文件系统后端抽象（Ext4、FAT32、DevFs、ProcFs 均实现此接口）。
+/// `/proc/<pid>/fd/<n>` 等魔法符号链接的跳转目标（对齐 Linux `nd_jump_link`）。
+pub enum MagicLinkTarget {
+    /// 跳转到真实 VFS 打开文件描述（即使原路径已 `unlink`/`rename` 仍保留原 inode 身份）。
+    VfsNode(Arc<OpenFileDescription>),
+    /// 指向非 VFS 内核对象（pipe/socketpair/eventfd/timerfd/epoll），交由进程层按 `(pid, fd)` 接管。
+    NonVfsFd(Option<u64>, usize),
+}
+
 pub trait Filesystem: Send + Sync {
     /// 若节点是块设备，返回其共享块设备句柄供用户态 `mount` 打开。
     fn block_device(&self, _ino: u64) -> Option<Arc<dyn SharedBlockDevice>> {
@@ -322,6 +330,10 @@ pub trait Filesystem: Send + Sync {
     fn create_dir(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError>;
     fn create_symlink(&self, parent: u64, name: &str, target: &str) -> Result<Metadata, FsError>;
     fn read_symlink(&self, ino: u64) -> Result<String, FsError>;
+    /// 若符号链接为魔法链接（如 `/proc/<pid>/fd/<n>`），返回直接跳转目标而非按路径字符串重解析。
+    fn magic_link_target(&self, _ino: u64) -> Result<Option<MagicLinkTarget>, FsError> {
+        Ok(None)
+    }
     fn hard_link(&self, target: u64, parent: u64, name: &str) -> Result<Metadata, FsError>;
     /// 返回 `(unlinked_ino, requires_reap)`。
     fn unlink(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError>;
@@ -2963,6 +2975,27 @@ impl Vfs {
                         symlink_depth += 1;
                         if symlink_depth > MAX_SYMLINK_DEPTH {
                             return Err(FsError::TooManySymlinks);
+                        }
+                        if let Some(magic) = cur.mount.fs.magic_link_target(next_meta.ino)? {
+                            match magic {
+                                MagicLinkTarget::VfsNode(desc) => {
+                                    let target_meta = desc.stat()?;
+                                    cur = ResolvedNode {
+                                        mount: desc.mount.clone(),
+                                        meta: target_meta,
+                                        parent_ino: None,
+                                        parent_meta: None,
+                                        abs_path: desc.path_hint().to_string(),
+                                    };
+                                    continue;
+                                }
+                                MagicLinkTarget::NonVfsFd(pid, fd) => {
+                                    if !is_last || trailing_slash {
+                                        return Err(FsError::NotADirectory);
+                                    }
+                                    return Err(FsError::ExternalFd(pid, fd));
+                                }
+                            }
                         }
                         let target = cur.mount.fs.read_symlink(next_meta.ino)?;
                         if target.is_empty() {

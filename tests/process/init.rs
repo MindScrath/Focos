@@ -8601,6 +8601,7 @@ fn check_procfs_unify() {
     const NR_EVENTFD2: usize = 19;
     const NR_SETRESUID: usize = 147;
     const NR_PRCTL: usize = 167;
+    const NR_BRK: usize = 214;
     const NR_MMAP: usize = 222;
     const NR_MUNMAP: usize = 215;
 
@@ -8643,7 +8644,11 @@ fn check_procfs_unify() {
         -30
     ); // EROFS
 
-    // 2. /proc/self/maps：实时反映 mmap / munmap，支持 lseek / pread64，拒绝非规范 /proc/01/maps
+    // 2. /proc/self/maps：实时反映 mmap/munmap、非页对齐 brk 的 [heap] 与文件映射元数据
+    let cur_brk = call(NR_BRK, 0, 0, 0);
+    assert!(cur_brk > 0);
+    let new_brk = call(NR_BRK, (cur_brk as usize) + 128, 0, 0);
+    assert!(new_brk >= cur_brk + 128);
     let mapped = syscall(NR_MMAP, [0, 4096, 3, 0x22, (-1isize) as usize, 0]);
     assert!(mapped > 0);
     let maps_fd = syscall(
@@ -8673,6 +8678,7 @@ fn check_procfs_unify() {
     }
     let maps_text = core::str::from_utf8(&maps_buf[..maps_len]).unwrap();
     assert!(maps_text.contains("[stack]"));
+    assert!(maps_text.contains("[heap]"));
     assert!(maps_text.contains("r-xp"));
     // 校验新 mmap 页出现在 maps 中
     let mut hex = [0u8; 12];
@@ -8851,6 +8857,77 @@ fn check_procfs_unify() {
     assert_eq!(read(reopened as usize, &mut back), 10);
     assert_eq!(&back, b"PROC-FD-OK");
     assert_eq!(call(NR_CLOSE, reopened as usize, 0, 0), 0);
+    // 文件映射在 /proc/self/maps 中必须带出后端路径与非零 inode
+    let fmapped = syscall(NR_MMAP, [0, 4096, 1, 2, f as usize, 0]);
+    assert!(fmapped > 0);
+    let mfd_file = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/proc/self/maps".as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(mfd_file >= 0);
+    let mut fmaps_len = 0usize;
+    loop {
+        let got = read(mfd_file as usize, &mut maps_buf[fmaps_len..]);
+        assert!(got >= 0);
+        if got == 0 {
+            break;
+        }
+        fmaps_len += got as usize;
+        if fmaps_len == maps_buf.len() {
+            break;
+        }
+    }
+    let fmaps_text = core::str::from_utf8(&maps_buf[..fmaps_len]).unwrap();
+    assert!(fmaps_text.contains(" /tmp/proc-fd-test"));
+    assert_eq!(call(NR_CLOSE, mfd_file as usize, 0, 0), 0);
+    assert_eq!(call(NR_MUNMAP, fmapped as usize, 4096, 0), 0);
+    // 删除原路径并在同路径创建替换文件后，通过 /proc/self/fd/<f> 仍打开原未链接 inode
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/proc-fd-test".as_ptr() as usize,
+            0
+        ),
+        0
+    );
+    let repl = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/proc-fd-test".as_ptr() as usize,
+            O_RDWR | O_CREAT | O_TRUNC,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(repl >= 0);
+    assert_eq!(write(repl as usize, b"REPLACED!!"), 10);
+    assert_eq!(call(NR_CLOSE, repl as usize, 0, 0), 0);
+    let unlinked_open = syscall(
+        NR_OPENAT,
+        [
+            fd_dir as usize,
+            name_buf.as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(unlinked_open >= 0);
+    let mut orig_back = [0u8; 10];
+    assert_eq!(read(unlinked_open as usize, &mut orig_back), 10);
+    assert_eq!(&orig_back, b"PROC-FD-OK");
+    assert_eq!(call(NR_CLOSE, unlinked_open as usize, 0, 0), 0);
     // O_PATH | O_NOFOLLOW 打开符号链接本身，再空路径 readlinkat
     let sym_fd = syscall(
         NR_OPENAT,
@@ -8897,6 +8974,38 @@ fn check_procfs_unify() {
             .unwrap()
             .starts_with("pipe:[")
     );
+    // 跟随指向管道读端的 /proc/self/fd/<p[0]> 魔法链接：O_RDONLY 成功并读出管道数据，O_WRONLY 返 EACCES
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                fd_dir as usize,
+                name_buf.as_ptr() as usize,
+                O_WRONLY,
+                0,
+                0,
+                0
+            ]
+        ),
+        -13
+    );
+    let pipe_via_proc = syscall(
+        NR_OPENAT,
+        [
+            fd_dir as usize,
+            name_buf.as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(pipe_via_proc >= 0);
+    assert_eq!(write(p[1] as usize, b"PIPE"), 4);
+    let mut pbuf = [0u8; 4];
+    assert_eq!(read(pipe_via_proc as usize, &mut pbuf), 4);
+    assert_eq!(&pbuf, b"PIPE");
+    assert_eq!(call(NR_CLOSE, pipe_via_proc as usize, 0, 0), 0);
 
     format_fd_cstr(efd as usize, &mut name_buf);
     let ln_e = syscall(

@@ -15,7 +15,7 @@ pub use sysfs::SysFs;
 pub use vfs::{
     ConsoleIo, DevFs, DirEntry, Ext4Filesystem, Fat32Filesystem, FdTable, FileTime, Filesystem,
     FsCreds, FsStats, LoopConfig, LoopControl, LoopDevice, LoopInfo, LoopInfo64, MAY_EXEC,
-    MAY_READ, MAY_WRITE, Metadata, Mount, MountId, MountNamespace, NodeKind, NullConsole,
-    OpenFileDescription, OpenFlags, PathBase, ProcFs, ProcStateProvider, ProcTaskStatus, SeekFrom,
-    SharedVfsCore, TmpFs, Vfs,
+    MAY_READ, MAY_WRITE, MagicLinkTarget, Metadata, Mount, MountId, MountNamespace, NodeKind,
+    NullConsole, OpenFileDescription, OpenFlags, PathBase, ProcFs, ProcStateProvider,
+    ProcTaskStatus, SeekFrom, SharedVfsCore, TmpFs, Vfs,
 };

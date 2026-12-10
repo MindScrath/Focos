@@ -133,6 +133,27 @@ pub fn pid_fd_target(pid: Option<u64>, fd: usize) -> Result<String, FsError> {
     .unwrap_or(Err(FsError::NotFound))
 }
 
+pub fn pid_fd_magic_target(
+    pid: Option<u64>,
+    fd: usize,
+) -> Result<Option<crate::fs::MagicLinkTarget>, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = scheduler
+            .check_proc_ptrace_read(caller, target_tgid)
+            .map_err(map_ptrace_err)?;
+        match target.fds.proc_fd_vfs_node(fd) {
+            Some(Ok(desc)) => Ok(Some(crate::fs::MagicLinkTarget::VfsNode(desc))),
+            Some(Err(())) => Ok(Some(crate::fs::MagicLinkTarget::NonVfsFd(pid, fd))),
+            None => Err(FsError::NotFound),
+        }
+    })
+    .unwrap_or(Ok(None))
+}
+
 pub fn pid_fd_owner(pid: Option<u64>) -> Option<(u32, u32)> {
     with_active_proc_view(|scheduler, caller| {
         let target_tgid = match pid {
