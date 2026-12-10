@@ -611,7 +611,11 @@ enum NonVfsObj {
     ReadPipe(Rc<RefCell<Pipe>>),
     WritePipe(Rc<RefCell<Pipe>>),
     SocketPair(Rc<RefCell<Pipe>>),
-    EventFd(Rc<RefCell<EventFd>>),
+    EventFd {
+        inner: Rc<RefCell<EventFd>>,
+        read: bool,
+        write: bool,
+    },
     TimerFd(Rc<RefCell<TimerFd>>),
     Epoll(Rc<RefCell<Epoll>>),
 }
@@ -703,6 +707,19 @@ impl OpenFile {
     pub fn is_path_only(&self) -> bool {
         matches!(self.kind, Kind::PathOnly(_) | Kind::NonVfsPath(_))
     }
+    /// 返回经 `/proc/<pid>/fd/<n>` 跟随该对象时的有效读/写能力（供 `openat` 重开与 `faccessat` 共用）。
+    pub fn proc_access_caps(&self) -> (bool, bool) {
+        match &self.kind {
+            Kind::ReadPipe(_) | Kind::NonVfsPath(NonVfsObj::ReadPipe(_)) => (true, false),
+            Kind::WritePipe(_) | Kind::NonVfsPath(NonVfsObj::WritePipe(_)) => (false, true),
+            Kind::SocketPair { .. } | Kind::NonVfsPath(NonVfsObj::SocketPair(_)) => (true, true),
+            Kind::EventFd(_) => (self.can_read(), self.can_write()),
+            Kind::NonVfsPath(NonVfsObj::EventFd { read, write, .. }) => (*read, *write),
+            Kind::TimerFd(_) | Kind::NonVfsPath(NonVfsObj::TimerFd(_)) => (true, false),
+            Kind::Epoll(_) | Kind::NonVfsPath(NonVfsObj::Epoll(_)) => (false, false),
+            Kind::Node(_) | Kind::PathOnly(_) => (self.can_read(), self.can_write()),
+        }
+    }
     pub fn reopen_proc_fd(&self, flags: usize) -> Result<Rc<Self>> {
         const CREAT: usize = 0x40;
         const EXCL: usize = 0x80;
@@ -735,7 +752,11 @@ impl OpenFile {
             Kind::ReadPipe(p) => NonVfsObj::ReadPipe(p.clone()),
             Kind::WritePipe(p) => NonVfsObj::WritePipe(p.clone()),
             Kind::SocketPair { rx, .. } => NonVfsObj::SocketPair(rx.clone()),
-            Kind::EventFd(e) => NonVfsObj::EventFd(e.clone()),
+            Kind::EventFd(e) => NonVfsObj::EventFd {
+                inner: e.clone(),
+                read: self.can_read(),
+                write: self.can_write(),
+            },
             Kind::TimerFd(t) => NonVfsObj::TimerFd(t.clone()),
             Kind::Epoll(e) => NonVfsObj::Epoll(e.clone()),
             Kind::NonVfsPath(o) => o.clone(),
@@ -756,29 +777,41 @@ impl OpenFile {
                 if acc != 0 {
                     return Err(EACCES);
                 }
-                p.borrow_mut().readers += 1;
+                {
+                    let mut pipe = p.borrow_mut();
+                    if pipe.readers == 0 {
+                        pipe.write_gen = pipe.write_gen.wrapping_add(1);
+                        pipe.hup_err_gen = pipe.hup_err_gen.wrapping_add(1);
+                    }
+                    pipe.readers += 1;
+                }
                 Ok(Self::new(Kind::ReadPipe(p), self.mode, keep))
             }
             NonVfsObj::WritePipe(p) => {
                 if acc != 1 {
                     return Err(EACCES);
                 }
-                p.borrow_mut().writers += 1;
+                {
+                    let mut pipe = p.borrow_mut();
+                    if pipe.writers == 0 {
+                        pipe.read_gen = pipe.read_gen.wrapping_add(1);
+                        pipe.hup_err_gen = pipe.hup_err_gen.wrapping_add(1);
+                    }
+                    pipe.writers += 1;
+                }
                 Ok(Self::new(Kind::WritePipe(p), self.mode, keep))
             }
-            NonVfsObj::EventFd(e) => {
-                if !self.is_path_only() {
-                    let ok = match acc {
-                        0 => self.can_read(),
-                        1 => self.can_write(),
-                        2 => self.can_read() && self.can_write(),
-                        _ => false,
-                    };
-                    if !ok {
-                        return Err(EACCES);
-                    }
+            NonVfsObj::EventFd { inner, read, write } => {
+                let ok = match acc {
+                    0 => read,
+                    1 => write,
+                    2 => read && write,
+                    _ => false,
+                };
+                if !ok {
+                    return Err(EACCES);
                 }
-                Ok(Self::new(Kind::EventFd(e), self.mode, keep))
+                Ok(Self::new(Kind::EventFd(inner), self.mode, keep))
             }
             NonVfsObj::TimerFd(t) => {
                 if acc != 0 {
@@ -895,7 +928,7 @@ impl OpenFile {
             Kind::SocketPair { rx, .. } | Kind::NonVfsPath(NonVfsObj::SocketPair(rx)) => {
                 alloc::format!("socket:[{}]", rx.borrow().ino)
             }
-            Kind::EventFd(_) | Kind::NonVfsPath(NonVfsObj::EventFd(_)) => {
+            Kind::EventFd(_) | Kind::NonVfsPath(NonVfsObj::EventFd { .. }) => {
                 alloc::string::String::from("anon_inode:[eventfd]")
             }
             Kind::TimerFd(_) | Kind::NonVfsPath(NonVfsObj::TimerFd(_)) => {
@@ -1282,7 +1315,7 @@ impl OpenFile {
             | Kind::TimerFd(_)
             | Kind::Epoll(_)
             | Kind::NonVfsPath(
-                NonVfsObj::EventFd(_) | NonVfsObj::TimerFd(_) | NonVfsObj::Epoll(_),
+                NonVfsObj::EventFd { .. } | NonVfsObj::TimerFd(_) | NonVfsObj::Epoll(_),
             ) => Ok(FsStats::pseudo(0x0904_1934, 9, false)),
         }
     }
@@ -1298,7 +1331,7 @@ impl OpenFile {
             Kind::SocketPair { rx, .. } | Kind::NonVfsPath(NonVfsObj::SocketPair(rx)) => {
                 (7, rx.borrow().ino, NodeKind::Socket)
             }
-            Kind::EventFd(e) | Kind::NonVfsPath(NonVfsObj::EventFd(e)) => {
+            Kind::EventFd(e) | Kind::NonVfsPath(NonVfsObj::EventFd { inner: e, .. }) => {
                 (9, e.borrow().ino, NodeKind::CharDevice)
             }
             Kind::TimerFd(t) | Kind::NonVfsPath(NonVfsObj::TimerFd(t)) => {

@@ -62,10 +62,16 @@ fn elf_page_flags(elf: &Headers, page: u64, flags: Flags) -> Result<Flags> {
     Ok(page_flags)
 }
 
+static NEXT_SHARED_ANON_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_shared_anon_id() -> u64 {
+    NEXT_SHARED_ANON_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 enum PageFrame {
     Private(RefCell<Rc<FrameTracker>>),
-    SharedAnon(Rc<FrameTracker>),
+    SharedAnon(Rc<FrameTracker>, u64),
     Shared {
         page: Rc<FilePage>,
         may_write: bool,
@@ -84,7 +90,7 @@ impl PageFrame {
     fn ppn(&self) -> PhysPageNum {
         match self {
             Self::Private(f) => f.borrow().ppn,
-            Self::SharedAnon(f) => f.ppn,
+            Self::SharedAnon(f, _) => f.ppn,
             Self::Shared { page, .. } => page.frame.ppn,
             Self::FilePrivate { page, copy } => {
                 copy.borrow().as_ref().map_or(page.frame.ppn, |f| f.ppn)
@@ -93,14 +99,14 @@ impl PageFrame {
     }
     fn present(&self) -> bool {
         match self {
-            Self::Private(_) | Self::SharedAnon(_) => true,
+            Self::Private(_) | Self::SharedAnon(_, _) => true,
             Self::Shared { page, .. } | Self::FilePrivate { page, .. } => page.present(),
         }
     }
     fn needs_copy(&self) -> bool {
         match self {
             Self::Private(f) => Rc::strong_count(&f.borrow()) > 1,
-            Self::Shared { .. } | Self::SharedAnon(_) => false,
+            Self::Shared { .. } | Self::SharedAnon(_, _) => false,
             Self::FilePrivate { copy, .. } => copy
                 .borrow()
                 .as_ref()
@@ -134,7 +140,7 @@ impl PageFrame {
             Self::FilePrivate { copy, .. } => {
                 copy.replace(Some(dst));
             }
-            Self::Shared { .. } | Self::SharedAnon(_) => unreachable!(),
+            Self::Shared { .. } | Self::SharedAnon(_, _) => unreachable!(),
         }
         Ok(())
     }
@@ -152,7 +158,7 @@ enum TailKind {
     Private {
         lazy_locked: bool,
     },
-    SharedAnon,
+    SharedAnon(u64),
     SharedFile {
         file: Arc<OpenFileDescription>,
         last_offset: u64,
@@ -275,6 +281,7 @@ impl Memory {
             end: usize,
             flags: Flags,
             shared: bool,
+            shared_anon_id: u64,
             file_offset: u64,
             dev: u64,
             ino: u64,
@@ -287,9 +294,9 @@ impl Memory {
             let end = start + PAGE_SIZE;
             let shared = matches!(
                 page.frame,
-                PageFrame::SharedAnon(_) | PageFrame::Shared { .. }
+                PageFrame::SharedAnon(_, _) | PageFrame::Shared { .. }
             );
-            let (file_offset, dev, ino, label) = match &page.frame {
+            let (shared_anon_id, file_offset, dev, ino, label) = match &page.frame {
                 PageFrame::Shared { page: fp, .. } | PageFrame::FilePrivate { page: fp, .. } => {
                     let file = fp.file();
                     let file_key = alloc::sync::Arc::as_ptr(&file) as usize;
@@ -302,17 +309,17 @@ impl Memory {
                     } else {
                         alloc::format!(" {path}")
                     };
-                    (fp.offset(), dev, ino, label)
+                    (0, fp.offset(), dev, ino, label)
                 }
-                PageFrame::Private(_) | PageFrame::SharedAnon(_) => {
-                    (0, 0, 0, classify_anon(start, end))
-                }
+                PageFrame::Private(_) => (0, 0, 0, 0, classify_anon(start, end)),
+                PageFrame::SharedAnon(_, rid) => (*rid, 0, 0, 0, classify_anon(start, end)),
             };
             segs.push(Seg {
                 start,
                 end,
                 flags: page.flags,
                 shared,
+                shared_anon_id,
                 file_offset,
                 dev,
                 ino,
@@ -344,6 +351,7 @@ impl Memory {
                     end: e,
                     flags: area.flags,
                     shared: false,
+                    shared_anon_id: 0,
                     file_offset: 0,
                     dev: 0,
                     ino: 0,
@@ -358,10 +366,10 @@ impl Memory {
                 last.end == seg.start
                     && last.flags == seg.flags
                     && last.shared == seg.shared
+                    && last.shared_anon_id == seg.shared_anon_id
                     && last.dev == seg.dev
                     && last.ino == seg.ino
                     && last.label == seg.label
-                    && !(last.shared && last.ino == 0)
                     && (last.ino == 0
                         || last
                             .file_offset
@@ -394,8 +402,8 @@ impl Memory {
                 '-'
             };
             let s = if seg.shared { 's' } else { 'p' };
-            let major = ((seg.dev >> 8) & 0xfff) | ((seg.dev >> 32) & !0xfff);
-            let minor = (seg.dev & 0xff) | ((seg.dev >> 12) & !0xff);
+            let major = ((seg.dev >> 8) & 0xfff) | ((seg.dev >> 32) & 0xffff_f000);
+            let minor = (seg.dev & 0xff) | ((seg.dev >> 12) & 0xffff_ff00);
             let _ = writeln!(
                 out,
                 "{:012x}-{:012x} {r}{w}{x}{s} {:08x} {major:02x}:{minor:02x} {}{}",
@@ -1423,7 +1431,7 @@ impl Memory {
                 PageFrame::Shared { page, .. } => {
                     return Ok(Key::File(page.clone(), va.page_offset()));
                 }
-                PageFrame::SharedAnon(frame) => {
+                PageFrame::SharedAnon(frame, _) => {
                     return Ok(Key::Anonymous(frame.clone(), va.page_offset()));
                 }
                 _ => {}
@@ -1485,9 +1493,12 @@ impl Memory {
             return Err(EAGAIN);
         }
         let start = range.start;
+        let region_id = next_shared_anon_id();
         for (i, frame) in frames.iter().enumerate() {
             let vpn = VirtAddr(start + i * PAGE_SIZE).floor();
-            if let Err(e) = self.insert_frame(vpn, flags, PageFrame::SharedAnon(frame.clone())) {
+            if let Err(e) =
+                self.insert_frame(vpn, flags, PageFrame::SharedAnon(frame.clone(), region_id))
+            {
                 self.release(start..start + i * PAGE_SIZE);
                 self.prune_range(start..start + (i + 1) * PAGE_SIZE);
                 return Err(e);
@@ -1901,6 +1912,11 @@ impl Memory {
             .get_mut()
             .try_reserve(1)
             .map_err(|_| ENOMEM)?;
+        let shared_anon_id = if file.is_none() && shared {
+            next_shared_anon_id()
+        } else {
+            0
+        };
         for addr in range.clone().step_by(PAGE_SIZE) {
             let vpn = VirtAddr(addr).floor();
             let frame = if let Some(f) = file {
@@ -1914,7 +1930,7 @@ impl Memory {
                     }
                 }
             } else if shared {
-                PageFrame::SharedAnon(Rc::new(mm::alloc_frame().ok_or(ENOMEM)?))
+                PageFrame::SharedAnon(Rc::new(mm::alloc_frame().ok_or(ENOMEM)?), shared_anon_id)
             } else {
                 PageFrame::zeroed()?
             };
@@ -2340,7 +2356,7 @@ impl Memory {
                 }
                 0
             }
-            TailKind::SharedAnon => {
+            TailKind::SharedAnon(_) => {
                 if count > mm::available_frames() {
                     return Err(ENOMEM);
                 }
@@ -2362,8 +2378,8 @@ impl Memory {
         for (idx, addr) in tail.range.clone().step_by(PAGE_SIZE).enumerate() {
             let frame = match &kind {
                 TailKind::Private { .. } => PageFrame::zeroed()?,
-                TailKind::SharedAnon => {
-                    PageFrame::SharedAnon(Rc::new(mm::alloc_frame().ok_or(ENOMEM)?))
+                TailKind::SharedAnon(rid) => {
+                    PageFrame::SharedAnon(Rc::new(mm::alloc_frame().ok_or(ENOMEM)?), *rid)
                 }
                 TailKind::SharedFile {
                     file,
@@ -2448,7 +2464,7 @@ impl Memory {
                     PageFrame::Private(_) | PageFrame::FilePrivate { .. } => {
                         TailKind::Private { lazy_locked: false }
                     }
-                    PageFrame::SharedAnon(_) => TailKind::SharedAnon,
+                    PageFrame::SharedAnon(_, rid) => TailKind::SharedAnon(*rid),
                     PageFrame::Shared { page, may_write } => TailKind::SharedFile {
                         file: page.file(),
                         last_offset: page.offset(),

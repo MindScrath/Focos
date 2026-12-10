@@ -8592,6 +8592,8 @@ fn check_procfs_unify() {
     const O_NOFOLLOW: usize = 0x20000;
     const O_PATH: usize = 0x200000;
     const NR_FCNTL: usize = 25;
+    const NR_STATFS: usize = 43;
+    const NR_TRUNCATE: usize = 45;
     const NR_FACCESSAT: usize = 48;
     const NR_CHDIR: usize = 49;
     const NR_OPENAT: usize = 56;
@@ -8730,6 +8732,56 @@ fn check_procfs_unify() {
     let maps_text2 = core::str::from_utf8(&maps_buf[..maps_len2]).unwrap();
     assert!(!maps_text2.contains(hex_str));
     assert_eq!(call(NR_CLOSE, maps_fd as usize, 0, 0), 0);
+    // 2 页 MAP_SHARED | MAP_ANONYMOUS 在 /proc/self/maps 中应合并为单行（8192 字节）
+    let sh_mapped = syscall(NR_MMAP, [0, 8192, 3, 0x21, (-1isize) as usize, 0]);
+    assert!(sh_mapped > 0);
+    let sh_mfd = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/proc/self/maps".as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(sh_mfd >= 0);
+    let mut sh_mlen = 0usize;
+    loop {
+        let got = read(sh_mfd as usize, &mut maps_buf[sh_mlen..]);
+        assert!(got >= 0);
+        if got == 0 {
+            break;
+        }
+        sh_mlen += got as usize;
+        if sh_mlen == maps_buf.len() {
+            break;
+        }
+    }
+    let sh_mtext = core::str::from_utf8(&maps_buf[..sh_mlen]).unwrap();
+    let fmt_hex12 = |mut val: usize, out: &mut [u8; 12]| {
+        for i in (0..12).rev() {
+            let nib = (val & 0xf) as u8;
+            out[i] = if nib < 10 {
+                b'0' + nib
+            } else {
+                b'a' + nib - 10
+            };
+            val >>= 4;
+        }
+    };
+    let mut sh_range = [0u8; 25];
+    let mut h1 = [0u8; 12];
+    let mut h2 = [0u8; 12];
+    fmt_hex12(sh_mapped as usize, &mut h1);
+    fmt_hex12(sh_mapped as usize + 8192, &mut h2);
+    sh_range[..12].copy_from_slice(&h1);
+    sh_range[12] = b'-';
+    sh_range[13..25].copy_from_slice(&h2);
+    assert!(sh_mtext.contains(core::str::from_utf8(&sh_range).unwrap()));
+    assert_eq!(call(NR_CLOSE, sh_mfd as usize, 0, 0), 0);
+    assert_eq!(call(NR_MUNMAP, sh_mapped as usize, 8192, 0), 0);
     assert_eq!(
         syscall(
             NR_OPENAT,
@@ -9129,8 +9181,25 @@ fn check_procfs_unify() {
     assert_eq!(read(pipe_opath as usize, &mut pbuf), -9);
     assert_eq!(write(pipe_opath as usize, b"x"), -9);
     assert_eq!(call(NR_FCNTL, pipe_opath as usize, 4, O_NONBLOCK), -9);
+    // faccessat 对 O_PATH 管道句柄与 openat 一致：R_OK 成功、W_OK 返 -EACCES (-13)
+    let mut opath_name = [0u8; 16];
+    format_fd_cstr(pipe_opath as usize, &mut opath_name);
+    assert_eq!(
+        syscall(
+            NR_FACCESSAT,
+            [fd_dir as usize, opath_name.as_ptr() as usize, 4, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_FACCESSAT,
+            [fd_dir as usize, opath_name.as_ptr() as usize, 2, 0, 0, 0]
+        ),
+        -13
+    );
     assert_eq!(call(NR_CLOSE, pipe_opath as usize, 0, 0), 0);
-    // chdir("/proc/self/fd/<pipe>") 返回 -ENOTDIR (-20)
+    // chdir("/proc/self/fd/<pipe>") 返回 -ENOTDIR (-20)，statfs 成功，truncate 返 -EINVAL (-22)
     let mut pipe_abs = [0u8; 32];
     let prefix = b"/proc/self/fd/";
     pipe_abs[..prefix.len()].copy_from_slice(prefix);
@@ -9138,6 +9207,17 @@ fn check_procfs_unify() {
     pipe_abs[prefix.len()..prefix.len() + plen].copy_from_slice(&name_buf[..plen]);
     pipe_abs[prefix.len() + plen] = 0;
     assert_eq!(call(NR_CHDIR, pipe_abs.as_ptr() as usize, 0, 0), -20);
+    let mut sfs_buf = [0u8; 120];
+    assert_eq!(
+        call(
+            NR_STATFS,
+            pipe_abs.as_ptr() as usize,
+            sfs_buf.as_mut_ptr() as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(call(NR_TRUNCATE, pipe_abs.as_ptr() as usize, 0, 0), -22);
 
     format_fd_cstr(efd as usize, &mut name_buf);
     let ln_e = syscall(
@@ -9153,7 +9233,7 @@ fn check_procfs_unify() {
     );
     assert!(ln_e > 0);
     assert_eq!(&link_buf[..ln_e as usize], b"anon_inode:[eventfd]");
-    // eventfd 以 O_RDONLY 重开后权限收窄：新 fd 写返 -EBADF (-9)，原 efd 仍可写
+    // eventfd 以 O_RDONLY 重开后权限收窄：新 fd 写返 -EBADF (-9，含短写 4B)；经 O_PATH 不可再提权为 O_RDWR
     let efd_ro = syscall(
         NR_OPENAT,
         [
@@ -9167,9 +9247,56 @@ fn check_procfs_unify() {
     );
     assert!(efd_ro >= 0);
     let one = 1u64.to_le_bytes();
+    assert_eq!(write(efd_ro as usize, &one[..4]), -9);
     assert_eq!(write(efd_ro as usize, &one), -9);
-    assert_eq!(write(efd as usize, &one), 8);
+    let mut efd_ro_name = [0u8; 16];
+    format_fd_cstr(efd_ro as usize, &mut efd_ro_name);
+    let efd_ro_opath = syscall(
+        NR_OPENAT,
+        [
+            fd_dir as usize,
+            efd_ro_name.as_ptr() as usize,
+            O_PATH,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(efd_ro_opath >= 0);
+    let mut efd_ro_opath_name = [0u8; 16];
+    format_fd_cstr(efd_ro_opath as usize, &mut efd_ro_opath_name);
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                fd_dir as usize,
+                efd_ro_opath_name.as_ptr() as usize,
+                O_RDWR,
+                0,
+                0,
+                0
+            ]
+        ),
+        -13
+    );
+    assert_eq!(call(NR_CLOSE, efd_ro_opath as usize, 0, 0), 0);
+    // eventfd 以 O_WRONLY 重开且 count==0 时，read 必须立即返 -EBADF (-9) 而非阻塞或 -EAGAIN
+    let efd_wo = syscall(
+        NR_OPENAT,
+        [
+            fd_dir as usize,
+            name_buf.as_ptr() as usize,
+            O_WRONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(efd_wo >= 0);
     let mut ebuf = [0u8; 8];
+    assert_eq!(read(efd_wo as usize, &mut ebuf), -9);
+    assert_eq!(call(NR_CLOSE, efd_wo as usize, 0, 0), 0);
+    assert_eq!(write(efd as usize, &one), 8);
     assert_eq!(read(efd_ro as usize, &mut ebuf), 8);
     assert_eq!(u64::from_le_bytes(ebuf), 1);
     assert_eq!(call(NR_CLOSE, efd_ro as usize, 0, 0), 0);

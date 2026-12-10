@@ -317,12 +317,22 @@ impl Scheduler {
                 } else {
                     let path =
                         task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
-                    self.with_proc_view(task, || {
+                    match self.with_proc_view(task, || {
                         volume
                             .vfs
                             .stats_as(path.base(), &path.name, &task.fs_creds())
-                            .map_err(FsError::to_errno)
-                    })?
+                    }) {
+                        Ok(stats) => stats,
+                        Err(FsError::ExternalFd(pid, target_fd)) => {
+                            let target_tgid = match pid {
+                                None => task.tgid,
+                                Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
+                            };
+                            let target = self.check_proc_ptrace_read(task, target_tgid)?;
+                            target.fds.get(target_fd).map_err(|_| ENOENT)?.fs_stats()?
+                        }
+                        Err(err) => return Err(err.to_errno()),
+                    }
                 };
                 let words = [
                     stats.magic,
@@ -354,15 +364,27 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 let path = task.path(-100isize as usize, &task.memory.borrow().string(a, 4096)?)?;
-                let node = self.with_proc_view(task, || {
-                    volume.open_at_as(
+                let node = match self.with_proc_view(task, || {
+                    volume.open_at_as_fs_err(
                         path.base(),
                         &path.name,
                         OpenFlags::WRONLY,
                         0,
                         &task.fs_creds(),
                     )
-                })?;
+                }) {
+                    Ok(node) => node,
+                    Err(FsError::ExternalFd(pid, target_fd)) => {
+                        let target_tgid = match pid {
+                            None => task.tgid,
+                            Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
+                        };
+                        let target = self.check_proc_ptrace_read(task, target_tgid)?;
+                        target.fds.get(target_fd).map_err(|_| ENOENT)?;
+                        return Err(EINVAL);
+                    }
+                    Err(err) => return Err(err.to_errno()),
+                };
                 check_fsize_truncate(task, &node, b as u64)?;
                 node.truncate(b as u64).map_err(FsError::to_errno)?;
                 task.files.mappings.truncated(&node, b as u64);
@@ -775,13 +797,14 @@ impl Scheduler {
                         };
                         let target = self.check_proc_ptrace_read(task, target_tgid)?;
                         let orig = target.fds.get(target_fd).map_err(|_| ENOENT)?;
+                        let (can_read, can_write) = orig.proc_access_caps();
                         if c & usize::from(MAY_EXEC) != 0 {
                             return Err(EACCES);
                         }
-                        if c & usize::from(super::MAY_READ) != 0 && !orig.can_read() {
+                        if c & usize::from(super::MAY_READ) != 0 && !can_read {
                             return Err(EACCES);
                         }
-                        if c & usize::from(MAY_WRITE) != 0 && !orig.can_write() {
+                        if c & usize::from(MAY_WRITE) != 0 && !can_write {
                             return Err(EACCES);
                         }
                     }
@@ -2563,6 +2586,9 @@ fn io(
         return Pending::Write(op).start(task, frequency);
     }
     if file.is_eventfd() || file.is_timerfd() {
+        if file.is_eventfd() && ((write && !file.can_write()) || (!write && !file.can_read())) {
+            return Err(EBADF);
+        }
         if write {
             if file.is_timerfd() {
                 return Err(EINVAL);
