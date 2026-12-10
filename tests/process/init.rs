@@ -7609,17 +7609,32 @@ fn check_loop_device() {
         }
     }
     const _: () = assert!(core::mem::size_of::<LoopInfo64>() == 232);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo64, lo_rdevice) == 16);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo64, lo_offset) == 24);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo64, lo_flags) == 52);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo64, lo_file_name) == 56);
     const _: () = assert!(core::mem::size_of::<LoopConfig>() == 304);
+    const _: () = assert!(core::mem::offset_of!(LoopConfig, info) == 8);
+    const _: () = assert!(core::mem::offset_of!(LoopConfig, reserved) == 240);
     const _: () = assert!(core::mem::size_of::<LoopInfo>() == 160);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo, lo_rdevice) == 16);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo, lo_offset) == 20);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo, lo_flags) == 32);
 
     const NR_OPENAT: usize = 56;
     const NR_CLOSE: usize = 57;
     const NR_IOCTL: usize = 29;
+    const NR_MKDIRAT: usize = 34;
+    const NR_UNLINKAT: usize = 35;
+    const NR_UMOUNT2: usize = 39;
+    const NR_MOUNT: usize = 40;
     const NR_FTRUNCATE: usize = 46;
     const NR_PREAD64: usize = 67;
     const NR_PWRITE64: usize = 68;
-    const NR_UNLINKAT: usize = 35;
+    const NR_SETRESUID: usize = 147;
     const AT_FDCWD: usize = (-100isize) as usize;
+    const AT_REMOVEDIR: usize = 0x200;
+    const O_RDONLY: usize = 0;
     const O_RDWR: usize = 2;
     const O_CREAT: usize = 0x40;
     const O_TRUNC: usize = 0x200;
@@ -7629,23 +7644,28 @@ fn check_loop_device() {
     const LOOP_CTL_GET_FREE: usize = 0x4C82;
     const LOOP_SET_FD: usize = 0x4C00;
     const LOOP_CLR_FD: usize = 0x4C01;
+    const LOOP_SET_STATUS: usize = 0x4C02;
     const LOOP_GET_STATUS: usize = 0x4C03;
     const LOOP_SET_STATUS64: usize = 0x4C04;
     const LOOP_GET_STATUS64: usize = 0x4C05;
+    const LOOP_SET_DIRECT_IO: usize = 0x4C08;
     const LOOP_SET_BLOCK_SIZE: usize = 0x4C09;
     const LOOP_CONFIGURE: usize = 0x4C0A;
     const LO_FLAGS_READ_ONLY: u32 = 1;
     const LO_FLAGS_AUTOCLEAR: u32 = 4;
+    const LO_FLAGS_PARTSCAN: u32 = 8;
+    const LO_FLAGS_DIRECT_IO: u32 = 16;
 
     const BLKROSET: usize = 0x125D;
     const BLKROGET: usize = 0x125E;
+    const BLKRRPART: usize = 0x125F;
     const BLKGETSIZE: usize = 0x1260;
     const BLKFLSBUF: usize = 0x1261;
     const BLKSSZGET: usize = 0x1268;
     const BLKBSZGET: usize = 0x8008_1270;
     const BLKGETSIZE64: usize = 0x8008_1272;
 
-    // 1. /dev/loop-control：GET_FREE、ADD/REMOVE 及负号/重复/打开占用校验
+    // 1. /dev/loop-control：GET_FREE、ADD/REMOVE 及负号/高 32 位截断/重复/非法路径名校验
     let ctl = syscall(
         NR_OPENAT,
         [
@@ -7665,8 +7685,45 @@ fn check_loop_device() {
         call(NR_IOCTL, ctl as usize, LOOP_CTL_ADD, (-1isize) as usize),
         -22
     ); // EINVAL
+    assert_eq!(
+        call(NR_IOCTL, ctl as usize, LOOP_CTL_ADD, 1usize << 32),
+        -22
+    ); // 高 32 位非零拒绝
+    assert_eq!(
+        call(NR_IOCTL, ctl as usize, LOOP_CTL_REMOVE, 1usize << 32),
+        -22
+    );
     assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_ADD, 9), 9);
     assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_REMOVE, 9), 0);
+    // 非规范路径名（前导零、+ 号）必须返回 ENOENT (-2)
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/dev/loop00".as_ptr() as usize,
+                O_RDONLY,
+                0,
+                0,
+                0
+            ],
+        ),
+        -2
+    );
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/dev/loop+0".as_ptr() as usize,
+                O_RDONLY,
+                0,
+                0,
+                0
+            ],
+        ),
+        -2
+    );
 
     // 2. 准备 16 KiB 镜像文件
     let img = syscall(
@@ -7728,6 +7785,48 @@ fn check_loop_device() {
             (&bad_flag_cfg as *const LoopConfig) as usize
         ),
         -22
+    );
+    // 未实现的 LO_FLAGS_PARTSCAN / LO_FLAGS_DIRECT_IO 必须拒绝 EINVAL (-22)
+    bad_flag_cfg.info.lo_flags = LO_FLAGS_PARTSCAN;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&bad_flag_cfg as *const LoopConfig) as usize
+        ),
+        -22
+    );
+    bad_flag_cfg.info.lo_flags = LO_FLAGS_DIRECT_IO;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&bad_flag_cfg as *const LoopConfig) as usize
+        ),
+        -22
+    );
+    // LOOP_SET_FD 高 32 位非零须返回 EBADF (-9)
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_SET_FD,
+            (1usize << 32) | (img as usize)
+        ),
+        -9
+    );
+    // 未绑定时 LOOP_SET_BLOCK_SIZE / LOOP_SET_STATUS64 须优先返 ENXIO (-6)
+    assert_eq!(call(NR_IOCTL, lfd as usize, LOOP_SET_BLOCK_SIZE, 123), -6);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_SET_STATUS64,
+            (&info64 as *const LoopInfo64) as usize
+        ),
+        -6
     );
 
     // 合法 LOOP_CONFIGURE：offset=4096, sizelimit=8192, block_size=1024
@@ -7833,7 +7932,7 @@ fn check_loop_device() {
     );
     assert_eq!(&back, b"LOOP-IO!");
 
-    // LOOP_GET_STATUS64 / LOOP_GET_STATUS (160B)
+    // LOOP_GET_STATUS64 / LOOP_GET_STATUS (160B) 与 lo_rdevice == 0
     assert_eq!(
         call(
             NR_IOCTL,
@@ -7843,6 +7942,7 @@ fn check_loop_device() {
         ),
         0
     );
+    assert_eq!(info64.lo_rdevice, 0);
     assert_eq!(info64.lo_offset, 4096);
     assert_eq!(info64.lo_sizelimit, 8192);
     assert_eq!(info64.lo_number, 0);
@@ -7856,8 +7956,55 @@ fn check_loop_device() {
         ),
         0
     );
+    assert_eq!(info32.lo_rdevice, 0);
     assert_eq!(info32.lo_offset, 4096);
     assert_eq!(info32.lo_number, 0);
+    // LOOP_SET_DIRECT_IO(1) 拒绝 EINVAL，(0) 成功；BLKRRPART 未实现拒绝 EINVAL
+    assert_eq!(call(NR_IOCTL, lfd as usize, LOOP_SET_DIRECT_IO, 1), -22);
+    assert_eq!(call(NR_IOCTL, lfd as usize, LOOP_SET_DIRECT_IO, 0), 0);
+    assert_eq!(call(NR_IOCTL, lfd as usize, BLKRRPART, 0), -22);
+    // block_size=1024 且 sizelimit=1536 时，BLKGETSIZE64 须向下对齐到 1024
+    let mut align_info = info64;
+    align_info.lo_sizelimit = 1536;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_SET_STATUS64,
+            (&align_info as *const LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKGETSIZE64,
+            (&mut size64 as *mut u64) as usize
+        ),
+        0
+    );
+    assert_eq!(size64, 1024);
+    // 旧版 LOOP_SET_STATUS 须清零 sizelimit
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_SET_STATUS,
+            (&info32 as *const LoopInfo) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_eq!(info64.lo_sizelimit, 0);
 
     // 5. 多打开者 LOOP_CLR_FD 置 AUTOCLEAR，最后一个 fd 关闭后自动解绑
     let lfd2 = syscall(
@@ -7904,8 +8051,53 @@ fn check_loop_device() {
         -6
     );
 
-    // 6. LOOP_SET_FD + BLKROSET + LOOP_SET_BLOCK_SIZE + LOOP_SET_STATUS64 + LOOP_CLR_FD
-    assert_eq!(call(NR_IOCTL, lfd3 as usize, LOOP_SET_FD, img as usize), 0);
+    // 6. O_RDONLY 绑定可写 backing 后，允许 BLKROSET(0) 恢复可写并再以 O_RDWR 打开
+    assert_eq!(call(NR_CLOSE, lfd3 as usize, 0, 0), 0);
+    let lfd_ro = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDONLY, 0, 0, 0],
+    );
+    assert!(lfd_ro >= 0);
+    assert_eq!(
+        call(NR_IOCTL, lfd_ro as usize, LOOP_SET_FD, img as usize),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd_ro as usize,
+            BLKROGET,
+            (&mut ro as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(ro, 1);
+    let set_rw = 0i32;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd_ro as usize,
+            BLKROSET,
+            (&set_rw as *const i32) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd_ro as usize,
+            BLKROGET,
+            (&mut ro as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(ro, 0);
+    assert_eq!(call(NR_CLOSE, lfd_ro as usize, 0, 0), 0);
+    let lfd3 = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    assert!(lfd3 >= 0);
     assert_eq!(call(NR_IOCTL, lfd3 as usize, LOOP_SET_BLOCK_SIZE, 2048), 0);
     let set_ro = 1i32;
     assert_eq!(
@@ -7938,8 +8130,262 @@ fn check_loop_device() {
         ),
         0
     );
+    // LOOP_SET_STATUS64 拒绝 LO_FLAGS_PARTSCAN (-22)
+    ro_info.lo_flags = LO_FLAGS_PARTSCAN;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            LOOP_SET_STATUS64,
+            (&ro_info as *const LoopInfo64) as usize
+        ),
+        -22
+    );
     assert_eq!(call(NR_IOCTL, lfd3 as usize, LOOP_CLR_FD, 0), 0);
     assert_eq!(call(NR_CLOSE, lfd3 as usize, 0, 0), 0);
+
+    // 7. 非 loop 块设备：可写 /dev/vda2 BLKROSET(1) 返 EOPNOTSUPP (-95)、BLKRRPART 返 EINVAL (-22)；
+    //    已挂载只读根盘 /dev/vda BLKRRPART 返 EBUSY (-16)、BLKROSET(0) 返 EACCES (-13)
+    let vda2 = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/vda2".as_ptr() as usize, O_RDONLY, 0, 0, 0],
+    );
+    assert!(vda2 >= 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            vda2 as usize,
+            BLKROSET,
+            (&set_ro as *const i32) as usize
+        ),
+        -95
+    ); // EOPNOTSUPP
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            vda2 as usize,
+            BLKROSET,
+            (&set_rw as *const i32) as usize
+        ),
+        0
+    );
+    assert_eq!(call(NR_IOCTL, vda2 as usize, BLKRRPART, 0), -22);
+    let vda = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/vda".as_ptr() as usize, O_RDONLY, 0, 0, 0],
+    );
+    assert!(vda >= 0);
+    assert_eq!(call(NR_IOCTL, vda as usize, BLKRRPART, 0), -16); // EBUSY
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            vda as usize,
+            BLKROSET,
+            (&set_rw as *const i32) as usize
+        ),
+        -13
+    ); // EACCES
+    assert_eq!(call(NR_CLOSE, vda as usize, 0, 0), 0);
+
+    // 8. 非 root 权限校验（先由 root 打开 fd，子进程降权后测试 LOOP_* -> EPERM (-1)、BLKROSET -> EACCES (-13)）
+    let perm_child = fork();
+    if perm_child == 0 {
+        let u_lfd = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDONLY, 0, 0, 0],
+        );
+        assert!(u_lfd >= 0);
+        assert_eq!(call(NR_SETRESUID, 1000, 1000, 1000), 0);
+        assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_GET_FREE, 0), -1);
+        assert_eq!(
+            call(NR_IOCTL, u_lfd as usize, LOOP_SET_FD, img as usize),
+            -1
+        );
+        assert_eq!(
+            call(
+                NR_IOCTL,
+                u_lfd as usize,
+                BLKROSET,
+                (&set_ro as *const i32) as usize
+            ),
+            -13
+        );
+        exit(0);
+    }
+    assert_eq!(wait(perm_child), 0);
+
+    // 9. 用户态 mount(2) + close(lfd) + umount2(2) 端到端 LO_FLAGS_AUTOCLEAR 回归
+    //    仅拷贝 /dev/vda2 的 BPB + FAT1/FAT2 首页（3 页 12 KiB）到稀疏 tmpfs 文件，即可构成合法 vfat 镜像。
+    let mut vda2_bytes = 0u64;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            vda2 as usize,
+            BLKGETSIZE64,
+            (&mut vda2_bytes as *mut u64) as usize
+        ),
+        0
+    );
+    let fat_img = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/loop-vfat.img".as_ptr() as usize,
+            O_RDWR | O_CREAT | O_TRUNC,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(fat_img >= 0);
+    assert_eq!(
+        call(NR_FTRUNCATE, fat_img as usize, vda2_bytes as usize, 0),
+        0
+    );
+    let mut page = [0u8; 4096];
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [vda2 as usize, page.as_mut_ptr() as usize, 4096, 0, 0, 0]
+        ),
+        4096
+    );
+    let rsvd = u16::from_le_bytes([page[14], page[15]]) as usize;
+    let fatsz = u32::from_le_bytes([page[36], page[37], page[38], page[39]]) as usize;
+    assert_eq!(
+        syscall(
+            NR_PWRITE64,
+            [fat_img as usize, page.as_ptr() as usize, 4096, 0, 0, 0]
+        ),
+        4096
+    );
+    for fat_off in [rsvd * 512, (rsvd + fatsz) * 512] {
+        assert_eq!(
+            syscall(
+                NR_PREAD64,
+                [
+                    vda2 as usize,
+                    page.as_mut_ptr() as usize,
+                    4096,
+                    fat_off,
+                    0,
+                    0
+                ]
+            ),
+            4096
+        );
+        assert_eq!(
+            syscall(
+                NR_PWRITE64,
+                [
+                    fat_img as usize,
+                    page.as_ptr() as usize,
+                    4096,
+                    fat_off,
+                    0,
+                    0
+                ]
+            ),
+            4096
+        );
+    }
+    assert_eq!(call(NR_CLOSE, vda2 as usize, 0, 0), 0);
+
+    let mnt_lfd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    assert!(mnt_lfd >= 0);
+    let mut auto_cfg = LoopConfig::default();
+    auto_cfg.fd = fat_img as u32;
+    auto_cfg.info.lo_flags = LO_FLAGS_AUTOCLEAR;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            mnt_lfd as usize,
+            LOOP_CONFIGURE,
+            (&auto_cfg as *const LoopConfig) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_MKDIRAT,
+            AT_FDCWD,
+            c"/tmp/loop-mnt".as_ptr() as usize,
+            0o755
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_MOUNT,
+            [
+                c"/dev/loop0".as_ptr() as usize,
+                c"/tmp/loop-mnt".as_ptr() as usize,
+                c"vfat".as_ptr() as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    // 已挂载时改 offset / LOOP_CLR_FD / BLKRRPART 均须返回 EBUSY (-16)
+    let mut busy_info = LoopInfo64::default();
+    busy_info.lo_offset = 512;
+    busy_info.lo_flags = LO_FLAGS_AUTOCLEAR;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            mnt_lfd as usize,
+            LOOP_SET_STATUS64,
+            (&busy_info as *const LoopInfo64) as usize
+        ),
+        -16
+    );
+    assert_eq!(call(NR_IOCTL, mnt_lfd as usize, LOOP_CLR_FD, 0), -16);
+    assert_eq!(call(NR_IOCTL, mnt_lfd as usize, BLKRRPART, 0), -16);
+    // 先关闭 loop fd（挂载期间不得解绑），再 umount2 触发自动解绑
+    assert_eq!(call(NR_CLOSE, mnt_lfd as usize, 0, 0), 0);
+    assert_eq!(
+        call(NR_UMOUNT2, c"/tmp/loop-mnt".as_ptr() as usize, 0, 0),
+        0
+    );
+    let check_fd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDONLY, 0, 0, 0],
+    );
+    assert!(check_fd >= 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            check_fd as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        -6
+    ); // ENXIO：umount2 后已自动解绑
+    assert_eq!(call(NR_CLOSE, check_fd as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/loop-mnt".as_ptr() as usize,
+            AT_REMOVEDIR
+        ),
+        0
+    );
+    assert_eq!(call(NR_CLOSE, fat_img as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/loop-vfat.img".as_ptr() as usize,
+            0
+        ),
+        0
+    );
     assert_eq!(call(NR_CLOSE, img as usize, 0, 0), 0);
     assert_eq!(call(NR_CLOSE, ctl as usize, 0, 0), 0);
     assert_eq!(

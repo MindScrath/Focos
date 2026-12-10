@@ -3277,7 +3277,10 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 if task.creds.euid != 0 {
                     return Err(EPERM);
                 }
-                let nr = u32::try_from(arg as i32).map_err(|_| EINVAL)?;
+                let nr = i32::try_from(arg as isize)
+                    .ok()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or(EINVAL)?;
                 let added = ctl.ctl_add(nr).map_err(FsError::to_errno)?;
                 Ok(added as usize)
             }
@@ -3285,12 +3288,17 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 if task.creds.euid != 0 {
                     return Err(EPERM);
                 }
-                let nr = u32::try_from(arg as i32).map_err(|_| EINVAL)?;
-                ctl.ctl_remove(nr, |n, key| {
-                    vfs.is_backing_dev_mounted(key)
-                        || vfs.open_inode_count(fs_key, DevFs::loop_ino(n)) > 0
-                })
-                .map_err(FsError::to_errno)?;
+                let nr = i32::try_from(arg as isize)
+                    .ok()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or(EINVAL)?;
+                let removed_key = ctl
+                    .ctl_remove(nr, |n, key| {
+                        vfs.is_backing_dev_mounted(key)
+                            || vfs.open_inode_count(fs_key, DevFs::loop_ino(n)) > 0
+                    })
+                    .map_err(FsError::to_errno)?;
+                vfs.unregister_loop_autoclear(removed_key);
                 Ok(0)
             }
             LOOP_CTL_GET_FREE => {
@@ -3316,7 +3324,10 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 if task.creds.euid != 0 {
                     return Err(EPERM);
                 }
-                let bfd = usize::try_from(arg as i32).map_err(|_| EBADF)?;
+                let bfd = i32::try_from(arg as isize)
+                    .ok()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or(EBADF)?;
                 let backing_file = task.fds.get(bfd)?;
                 if backing_file.is_path_only() {
                     return Err(EBADF);
@@ -3328,11 +3339,11 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 if backing_node.kind() != NodeKind::RegularFile {
                     return Err(EINVAL);
                 }
-                let ro =
-                    !backing_node.writable() || backing_node.is_read_only() || !node.writable();
+                let backing_ro = !backing_node.writable() || backing_node.is_read_only();
+                let read_only = backing_ro || !node.writable();
                 let name = backing_file.path().unwrap_or("");
                 loop_dev
-                    .set_fd(backing_node, ro, name)
+                    .set_fd(backing_node, backing_ro, read_only, name)
                     .map_err(map_loop_err)?;
                 return Ok(0);
             }
@@ -3349,10 +3360,11 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 if vfs.open_inode_count(fs_key, ino) > 1 {
                     // 对齐 Linux `loop_clr_fd`：尚有其他打开描述符时置 AUTOCLEAR，待最后关闭时自动解绑。
                     loop_dev.set_autoclear(true);
-                    vfs.register_loop_autoclear(fs_key, ino, loop_dev);
+                    vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
                     return Ok(0);
                 }
                 loop_dev.clear_fd().map_err(map_loop_err)?;
+                vfs.unregister_loop_autoclear(loop_dev.dev_key());
                 return Ok(0);
             }
             LOOP_GET_STATUS64 => {
@@ -3367,9 +3379,14 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 let mut raw = [0u8; LoopInfo64::SIZE];
                 task.memory.borrow().read(arg, &mut raw)?;
                 let info = LoopInfo64::from_bytes(&raw);
-                loop_dev.set_status64(&info).map_err(map_loop_err)?;
+                let mounted = vfs.is_backing_dev_mounted(loop_dev.dev_key());
+                loop_dev
+                    .set_status64(&info, mounted)
+                    .map_err(map_loop_err)?;
                 if loop_dev.autoclear_enabled() {
-                    vfs.register_loop_autoclear(fs_key, ino, loop_dev);
+                    vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
+                } else {
+                    vfs.unregister_loop_autoclear(loop_dev.dev_key());
                 }
                 return Ok(0);
             }
@@ -3385,9 +3402,14 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 let mut raw = [0u8; LoopInfo::SIZE];
                 task.memory.borrow().read(arg, &mut raw)?;
                 let info = LoopInfo::from_bytes(&raw);
-                loop_dev.set_status32(&info).map_err(map_loop_err)?;
+                let mounted = vfs.is_backing_dev_mounted(loop_dev.dev_key());
+                loop_dev
+                    .set_status32(&info, mounted)
+                    .map_err(map_loop_err)?;
                 if loop_dev.autoclear_enabled() {
-                    vfs.register_loop_autoclear(fs_key, ino, loop_dev);
+                    vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
+                } else {
+                    vfs.unregister_loop_autoclear(loop_dev.dev_key());
                 }
                 return Ok(0);
             }
@@ -3410,6 +3432,9 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
             LOOP_SET_BLOCK_SIZE => {
                 if task.creds.euid != 0 {
                     return Err(EPERM);
+                }
+                if !loop_dev.is_bound() {
+                    return Err(ENXIO);
                 }
                 if vfs.is_backing_dev_mounted(loop_dev.dev_key()) {
                     return Err(EBUSY);
@@ -3438,14 +3463,14 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 if backing_node.kind() != NodeKind::RegularFile {
                     return Err(EINVAL);
                 }
-                let ro =
-                    !backing_node.writable() || backing_node.is_read_only() || !node.writable();
+                let backing_ro = !backing_node.writable() || backing_node.is_read_only();
+                let read_only = backing_ro || !node.writable();
                 let name = backing_file.path().unwrap_or("");
                 loop_dev
-                    .configure(backing_node, ro, name, &cfg)
+                    .configure(backing_node, backing_ro, read_only, name, &cfg)
                     .map_err(map_loop_err)?;
                 if loop_dev.autoclear_enabled() {
-                    vfs.register_loop_autoclear(fs_key, ino, loop_dev);
+                    vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
                 }
                 return Ok(0);
             }
@@ -3468,10 +3493,12 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 if let Some(loop_dev) = node.loop_device() {
                     loop_dev.set_read_only(ro).map_err(FsError::to_errno)?;
                     Ok(0)
+                } else if ro == blk.read_only() {
+                    Ok(0)
                 } else if !ro && blk.read_only() {
                     Err(EACCES)
                 } else {
-                    Ok(0)
+                    Err(EOPNOTSUPP)
                 }
             }
             BLKROGET => {
@@ -3483,12 +3510,12 @@ fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
                 if task.creds.euid != 0 {
                     return Err(EACCES);
                 }
-                if let Some(loop_dev) = node.loop_device()
-                    && task.vfs().is_backing_dev_mounted(loop_dev.dev_key())
-                {
+                let blk_key = Arc::as_ptr(&blk) as *const () as usize;
+                if task.vfs().is_backing_dev_mounted(blk_key) {
                     return Err(EBUSY);
                 }
-                Ok(0)
+                // 未实现分区表解析与 `/dev/loop<n>p<m>` 节点，不静默返回成功。
+                Err(EINVAL)
             }
             BLKGETSIZE => {
                 let sectors = blk.block_count() as usize;

@@ -22,8 +22,8 @@ pub const LO_FLAGS_AUTOCLEAR: u32 = 4;
 pub const LO_FLAGS_PARTSCAN: u32 = 8;
 pub const LO_FLAGS_DIRECT_IO: u32 = 16;
 
-pub const LOOP_CONFIGURE_SETTABLE_FLAGS: u32 =
-    LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN | LO_FLAGS_DIRECT_IO;
+pub const LOOP_CONFIGURE_SETTABLE_FLAGS: u32 = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR;
+pub const LOOP_SET_STATUS_ALLOWED_FLAGS: u32 = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR;
 
 /// RV64 Linux `struct loop_info64`（`include/uapi/linux/loop.h`，232 字节）。
 #[repr(C)]
@@ -296,6 +296,7 @@ struct LoopInner {
     block_size: u32,
     file_name: [u8; LO_NAME_SIZE],
     backing_ro: bool,
+    bind_gen: u64,
 }
 
 /// 单个回环块设备（`/dev/loop<n>`），绑定任意普通文件后作为 `SharedBlockDevice` 读写与挂载。
@@ -316,6 +317,7 @@ impl LoopDevice {
                 block_size: BLOCK_SIZE as u32,
                 file_name: [0u8; LO_NAME_SIZE],
                 backing_ro: false,
+                bind_gen: 0,
             }),
         }
     }
@@ -330,6 +332,10 @@ impl LoopDevice {
 
     pub fn is_bound(&self) -> bool {
         self.inner.lock().backing.is_some()
+    }
+
+    pub fn bind_gen(&self) -> u64 {
+        self.inner.lock().bind_gen
     }
 
     pub fn autoclear_enabled(&self) -> bool {
@@ -368,6 +374,7 @@ impl LoopDevice {
     pub fn set_fd(
         &self,
         backing: Arc<OpenFileDescription>,
+        backing_ro: bool,
         read_only: bool,
         name: &str,
     ) -> Result<(), FsError> {
@@ -375,14 +382,35 @@ impl LoopDevice {
         if st.backing.is_some() {
             return Err(FsError::Busy);
         }
+        let effective_ro = backing_ro || read_only;
         st.backing = Some(backing);
         st.offset = 0;
         st.sizelimit = 0;
-        st.flags = if read_only { LO_FLAGS_READ_ONLY } else { 0 };
+        st.flags = if effective_ro { LO_FLAGS_READ_ONLY } else { 0 };
         st.block_size = BLOCK_SIZE as u32;
         st.file_name = encode_name64(name);
-        st.backing_ro = read_only;
+        st.backing_ro = backing_ro;
+        st.bind_gen = st.bind_gen.wrapping_add(1);
         Ok(())
+    }
+
+    /// 若当前仍处于 `expected_gen` 绑定且开启 `LO_FLAGS_AUTOCLEAR`，原子取出底层 `backing`
+    /// 供调用方在释放 VFS 锁后 `drop`，避免竞态与锁重入死锁。
+    pub fn take_backing_if_autoclear(&self, expected_gen: u64) -> Option<Arc<OpenFileDescription>> {
+        let mut st = self.inner.lock();
+        if st.backing.is_none() || st.flags & LO_FLAGS_AUTOCLEAR == 0 || st.bind_gen != expected_gen
+        {
+            return None;
+        }
+        let old = st.backing.take();
+        st.offset = 0;
+        st.sizelimit = 0;
+        st.flags = 0;
+        st.block_size = BLOCK_SIZE as u32;
+        st.file_name = [0u8; LO_NAME_SIZE];
+        st.backing_ro = false;
+        st.bind_gen = st.bind_gen.wrapping_add(1);
+        old
     }
 
     pub fn clear_fd(&self) -> Result<(), FsError> {
@@ -399,6 +427,7 @@ impl LoopDevice {
             st.block_size = BLOCK_SIZE as u32;
             st.file_name = [0u8; LO_NAME_SIZE];
             st.backing_ro = false;
+            st.bind_gen = st.bind_gen.wrapping_add(1);
             old
         };
         drop(old);
@@ -406,26 +435,25 @@ impl LoopDevice {
     }
 
     pub fn set_block_size(&self, block_size: u32) -> Result<(), FsError> {
-        if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
-            return Err(FsError::InvalidInput);
-        }
         let mut st = self.inner.lock();
         if st.backing.is_none() {
             return Err(FsError::NoDevice);
+        }
+        if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
+            return Err(FsError::InvalidInput);
         }
         st.block_size = block_size;
         Ok(())
     }
 
     pub fn set_direct_io(&self, enable: bool) -> Result<(), FsError> {
-        let mut st = self.inner.lock();
+        let st = self.inner.lock();
         if st.backing.is_none() {
             return Err(FsError::NoDevice);
         }
+        // 当前后端文件系统未提供 Direct I/O 路径，对齐 Linux 在不支持 O_DIRECT 的后端上返回 EINVAL。
         if enable {
-            st.flags |= LO_FLAGS_DIRECT_IO;
-        } else {
-            st.flags &= !LO_FLAGS_DIRECT_IO;
+            return Err(FsError::InvalidInput);
         }
         Ok(())
     }
@@ -439,11 +467,10 @@ impl LoopDevice {
             (b.clone(), st.offset, st.sizelimit, st.flags, st.file_name)
         };
         let meta = backing.stat()?;
-        let rdev: u64 = (7u64 << 8) | u64::from(self.number);
         Ok(LoopInfo64 {
             lo_device: meta.dev,
             lo_inode: meta.ino,
-            lo_rdevice: rdev,
+            lo_rdevice: 0,
             lo_offset: offset,
             lo_sizelimit: sizelimit,
             lo_number: self.number,
@@ -455,21 +482,24 @@ impl LoopDevice {
         })
     }
 
-    pub fn set_status64(&self, info: &LoopInfo64) -> Result<(), FsError> {
-        if info.lo_encrypt_type != 0 || info.lo_encrypt_key_size != 0 {
-            return Err(FsError::InvalidInput);
-        }
+    pub fn set_status64(&self, info: &LoopInfo64, mounted: bool) -> Result<(), FsError> {
         let mut st = self.inner.lock();
         if st.backing.is_none() {
             return Err(FsError::NoDevice);
         }
+        if info.lo_encrypt_type != 0
+            || info.lo_encrypt_key_size != 0
+            || info.lo_flags & !LOOP_SET_STATUS_ALLOWED_FLAGS != 0
+        {
+            return Err(FsError::InvalidInput);
+        }
+        if mounted && (info.lo_offset != st.offset || info.lo_sizelimit != st.sizelimit) {
+            return Err(FsError::Busy);
+        }
         st.offset = info.lo_offset;
         st.sizelimit = info.lo_sizelimit;
-        // 不可清除已有的只读与 PARTSCAN 标志；允许置/清 AUTOCLEAR，以及单向置位 READ_ONLY/PARTSCAN。
-        let sticky = st.flags & (LO_FLAGS_READ_ONLY | LO_FLAGS_PARTSCAN | LO_FLAGS_DIRECT_IO);
-        let updatable =
-            info.lo_flags & (LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN);
-        st.flags = sticky | updatable;
+        // 对齐 Linux `LOOP_SET_STATUS_SETTABLE_FLAGS`：仅允许置/清 AUTOCLEAR，只读位由 BLKROSET 控制。
+        st.flags = (st.flags & !LO_FLAGS_AUTOCLEAR) | (info.lo_flags & LO_FLAGS_AUTOCLEAR);
         if info.lo_file_name[0] != 0 {
             st.file_name = info.lo_file_name;
             st.file_name[LO_NAME_SIZE - 1] = 0;
@@ -479,41 +509,46 @@ impl LoopDevice {
 
     pub fn get_status32(&self) -> Result<LoopInfo, FsError> {
         let info64 = self.get_status64()?;
-        let offset = i32::try_from(info64.lo_offset).map_err(|_| FsError::Overflow)?;
+        let lo_number = i32::try_from(info64.lo_number).map_err(|_| FsError::Overflow)?;
+        let lo_device = u32::try_from(info64.lo_device).map_err(|_| FsError::Overflow)?;
+        let lo_rdevice = u32::try_from(info64.lo_rdevice).map_err(|_| FsError::Overflow)?;
+        let lo_offset = i32::try_from(info64.lo_offset).map_err(|_| FsError::Overflow)?;
+        let lo_flags = i32::try_from(info64.lo_flags).map_err(|_| FsError::Overflow)?;
         Ok(LoopInfo {
-            lo_number: info64.lo_number as i32,
-            lo_device: info64.lo_device as u32,
+            lo_number,
+            lo_device,
             lo_inode: info64.lo_inode,
-            lo_rdevice: info64.lo_rdevice as u32,
-            lo_offset: offset,
+            lo_rdevice,
+            lo_offset,
             lo_encrypt_type: 0,
             lo_encrypt_key_size: 0,
-            lo_flags: info64.lo_flags as i32,
+            lo_flags,
             lo_name: info64.lo_file_name,
             ..LoopInfo::default()
         })
     }
 
-    pub fn set_status32(&self, info: &LoopInfo) -> Result<(), FsError> {
-        if info.lo_encrypt_type != 0 || info.lo_encrypt_key_size != 0 || info.lo_offset < 0 {
-            return Err(FsError::InvalidInput);
-        }
-        let info64 = LoopInfo64 {
-            lo_offset: info.lo_offset as u64,
-            lo_sizelimit: 0,
-            lo_flags: info.lo_flags as u32,
-            lo_file_name: info.lo_name,
-            ..LoopInfo64::default()
-        };
+    pub fn set_status32(&self, info: &LoopInfo, mounted: bool) -> Result<(), FsError> {
         let mut st = self.inner.lock();
         if st.backing.is_none() {
             return Err(FsError::NoDevice);
         }
-        st.offset = info64.lo_offset;
-        let sticky = st.flags & (LO_FLAGS_READ_ONLY | LO_FLAGS_PARTSCAN | LO_FLAGS_DIRECT_IO);
-        let updatable =
-            info64.lo_flags & (LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN);
-        st.flags = sticky | updatable;
+        let flags = info.lo_flags as u32;
+        if info.lo_encrypt_type != 0
+            || info.lo_encrypt_key_size != 0
+            || info.lo_offset < 0
+            || flags & !LOOP_SET_STATUS_ALLOWED_FLAGS != 0
+        {
+            return Err(FsError::InvalidInput);
+        }
+        let new_offset = info.lo_offset as u64;
+        // 对齐 Linux `loop_info64_from_old`：旧版 32 位接口不含 sizelimit，调用时将其归零。
+        if mounted && (new_offset != st.offset || st.sizelimit != 0) {
+            return Err(FsError::Busy);
+        }
+        st.offset = new_offset;
+        st.sizelimit = 0;
+        st.flags = (st.flags & !LO_FLAGS_AUTOCLEAR) | (flags & LO_FLAGS_AUTOCLEAR);
         if info.lo_name[0] != 0 {
             st.file_name = info.lo_name;
             st.file_name[LO_NAME_SIZE - 1] = 0;
@@ -525,6 +560,7 @@ impl LoopDevice {
     pub fn configure(
         &self,
         backing: Arc<OpenFileDescription>,
+        backing_ro: bool,
         read_only: bool,
         name: &str,
         cfg: &LoopConfig,
@@ -534,10 +570,11 @@ impl LoopDevice {
         if st.backing.is_some() {
             return Err(FsError::Busy);
         }
+        let effective_ro = backing_ro || read_only;
         st.backing = Some(backing);
         st.offset = cfg.info.lo_offset;
         st.sizelimit = cfg.info.lo_sizelimit;
-        st.flags = cfg.info.lo_flags | if read_only { LO_FLAGS_READ_ONLY } else { 0 };
+        st.flags = cfg.info.lo_flags | if effective_ro { LO_FLAGS_READ_ONLY } else { 0 };
         st.block_size = if cfg.block_size != 0 {
             cfg.block_size
         } else {
@@ -550,20 +587,28 @@ impl LoopDevice {
         } else {
             encode_name64(name)
         };
-        st.backing_ro = read_only;
+        st.backing_ro = backing_ro;
+        st.bind_gen = st.bind_gen.wrapping_add(1);
         Ok(())
     }
 
-    fn effective_bytes(backing: &Arc<OpenFileDescription>, offset: u64, sizelimit: u64) -> u64 {
+    fn effective_bytes(
+        backing: &Arc<OpenFileDescription>,
+        offset: u64,
+        sizelimit: u64,
+        block_size: u32,
+    ) -> u64 {
         let Ok(meta) = backing.stat() else {
             return 0;
         };
         let avail = meta.size.saturating_sub(offset);
-        if sizelimit > 0 {
+        let bytes = if sizelimit > 0 {
             avail.min(sizelimit)
         } else {
             avail
-        }
+        };
+        let bsz = u64::from(block_size.max(BLOCK_SIZE as u32));
+        (bytes / bsz) * bsz
     }
 }
 
@@ -573,28 +618,29 @@ impl SharedBlockDevice for LoopDevice {
     }
 
     fn block_count(&self) -> u64 {
-        let (backing, offset, sizelimit) = {
+        let (backing, offset, sizelimit, block_size) = {
             let st = self.inner.lock();
             let Some(ref b) = st.backing else {
                 return 0;
             };
-            (b.clone(), st.offset, st.sizelimit)
+            (b.clone(), st.offset, st.sizelimit, st.block_size)
         };
-        Self::effective_bytes(&backing, offset, sizelimit) / BLOCK_SIZE as u64
+        Self::effective_bytes(&backing, offset, sizelimit, block_size) / BLOCK_SIZE as u64
     }
 
     fn read_block(&self, block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
         if buffer.len() != BLOCK_SIZE {
             return Err(BlockError::InvalidBufferLength);
         }
-        let (backing, offset, sizelimit) = {
+        let (backing, offset, sizelimit, block_size) = {
             let st = self.inner.lock();
             let Some(ref b) = st.backing else {
                 return Err(BlockError::OutOfBounds);
             };
-            (b.clone(), st.offset, st.sizelimit)
+            (b.clone(), st.offset, st.sizelimit, st.block_size)
         };
-        let total_blocks = Self::effective_bytes(&backing, offset, sizelimit) / BLOCK_SIZE as u64;
+        let total_blocks =
+            Self::effective_bytes(&backing, offset, sizelimit, block_size) / BLOCK_SIZE as u64;
         if block >= total_blocks {
             return Err(BlockError::OutOfBounds);
         }
@@ -623,7 +669,7 @@ impl SharedBlockDevice for LoopDevice {
         if buffer.len() != BLOCK_SIZE {
             return Err(BlockError::InvalidBufferLength);
         }
-        let (backing, offset, sizelimit, read_only) = {
+        let (backing, offset, sizelimit, block_size, read_only) = {
             let st = self.inner.lock();
             let Some(ref b) = st.backing else {
                 return Err(BlockError::OutOfBounds);
@@ -632,13 +678,15 @@ impl SharedBlockDevice for LoopDevice {
                 b.clone(),
                 st.offset,
                 st.sizelimit,
+                st.block_size,
                 st.flags & LO_FLAGS_READ_ONLY != 0,
             )
         };
         if read_only {
             return Err(BlockError::Io);
         }
-        let total_blocks = Self::effective_bytes(&backing, offset, sizelimit) / BLOCK_SIZE as u64;
+        let total_blocks =
+            Self::effective_bytes(&backing, offset, sizelimit, block_size) / BLOCK_SIZE as u64;
         if block >= total_blocks {
             return Err(BlockError::OutOfBounds);
         }
@@ -713,14 +761,19 @@ impl LoopControl {
         }
     }
 
-    pub fn ctl_remove(&self, nr: u32, is_busy: impl Fn(u32, usize) -> bool) -> Result<(), FsError> {
+    pub fn ctl_remove(
+        &self,
+        nr: u32,
+        is_busy: impl Fn(u32, usize) -> bool,
+    ) -> Result<usize, FsError> {
         let mut map = self.devices.lock();
         let dev = map.get(&nr).ok_or(FsError::NoDevice)?;
-        if dev.is_bound() || is_busy(nr, dev.dev_key()) {
+        let key = dev.dev_key();
+        if dev.is_bound() || is_busy(nr, key) {
             return Err(FsError::Busy);
         }
         map.remove(&nr);
-        Ok(())
+        Ok(key)
     }
 
     pub fn ctl_get_free(&self, is_busy: impl Fn(u32, usize) -> bool) -> Result<u32, FsError> {
@@ -777,25 +830,45 @@ mod tests {
         assert_eq!(loop0.block_count(), 0);
         assert_eq!(loop0.clear_fd(), Err(FsError::NoDevice));
 
-        // LoopConfig 校验：非零 reserved 与未知 lo_flags 必须拒绝 InvalidInput。
+        // LoopConfig 校验：非零 reserved、LO_FLAGS_PARTSCAN 与未知 lo_flags 必须拒绝 InvalidInput。
         let mut bad_cfg = LoopConfig::default();
         bad_cfg.reserved[7] = 1;
         assert_eq!(
-            loop0.configure(backing.clone(), false, "/disk.img", &bad_cfg),
+            loop0.configure(backing.clone(), false, false, "/disk.img", &bad_cfg),
             Err(FsError::InvalidInput)
         );
         let mut bad_flag_cfg = LoopConfig::default();
         bad_flag_cfg.info.lo_flags = 0x80;
         assert_eq!(
-            loop0.configure(backing.clone(), false, "/disk.img", &bad_flag_cfg),
+            loop0.configure(backing.clone(), false, false, "/disk.img", &bad_flag_cfg),
+            Err(FsError::InvalidInput)
+        );
+        let mut partscan_cfg = LoopConfig::default();
+        partscan_cfg.info.lo_flags = LO_FLAGS_PARTSCAN;
+        assert_eq!(
+            loop0.configure(backing.clone(), false, false, "/disk.img", &partscan_cfg),
             Err(FsError::InvalidInput)
         );
         assert!(!loop0.is_bound());
+        // 未绑定时 set_status64 / set_block_size 须先返回 NoDevice(ENXIO) 而非 InvalidInput。
+        let mut bad_status = LoopInfo64::default();
+        bad_status.lo_encrypt_type = 1;
+        assert_eq!(
+            loop0.set_status64(&bad_status, false),
+            Err(FsError::NoDevice)
+        );
+        assert_eq!(loop0.set_block_size(123), Err(FsError::NoDevice));
 
-        loop0.set_fd(backing.clone(), false, "/disk.img").unwrap();
+        loop0
+            .set_fd(backing.clone(), false, true, "/disk.img")
+            .unwrap();
+        // 仅因 loop fd O_RDONLY 导致的只读，允许后续切回可写（backing 本身可写）。
+        assert!(loop0.read_only());
+        loop0.set_read_only(false).unwrap();
+        assert!(!loop0.read_only());
         assert_eq!(loop0.block_count(), 32 * 1024 * 1024 / BLOCK_SIZE as u64);
         assert_eq!(
-            loop0.set_fd(backing.clone(), false, "/disk.img"),
+            loop0.set_fd(backing.clone(), false, false, "/disk.img"),
             Err(FsError::Busy)
         );
         assert_eq!(ctl.ctl_remove(0, |_, _| false), Err(FsError::Busy));
@@ -814,14 +887,25 @@ mod tests {
         );
         ext4_ro.unmount().unwrap();
 
-        // 测试 offset / sizelimit / LO_FLAGS_READ_ONLY 生效。
+        // 测试 offset / sizelimit / block_size 对齐 / lo_rdevice == 0 / 挂载态拒绝改 offset。
         let mut info = loop0.get_status64().unwrap();
+        assert_eq!(info.lo_rdevice, 0);
         info.lo_offset = 4096;
-        info.lo_sizelimit = 8192;
-        info.lo_flags = LO_FLAGS_READ_ONLY;
-        loop0.set_status64(&info).unwrap();
+        info.lo_sizelimit = 1536;
+        assert_eq!(loop0.set_status64(&info, true), Err(FsError::Busy));
+        loop0.set_status64(&info, false).unwrap();
+        loop0.set_block_size(1024).unwrap();
+        // 1536 按 1024 向下对齐为 1024 字节 = 2 个 512B 扇区。
+        assert_eq!(loop0.block_count(), 2);
+        // 旧版 32 位 set_status32 须清零 sizelimit。
+        let mut info32 = loop0.get_status32().unwrap();
+        assert_eq!(info32.lo_rdevice, 0);
+        info32.lo_offset = 4096;
+        loop0.set_status32(&info32, false).unwrap();
+        assert_eq!(loop0.get_status64().unwrap().lo_sizelimit, 0);
+
+        loop0.set_read_only(true).unwrap();
         assert!(loop0.read_only());
-        assert_eq!(loop0.block_count(), 8192 / BLOCK_SIZE as u64);
         assert_eq!(
             loop0.write_block(0, &[0u8; BLOCK_SIZE]),
             Err(BlockError::Io)
@@ -851,9 +935,9 @@ mod tests {
         let mut cfg = LoopConfig::default();
         cfg.info.lo_flags = LO_FLAGS_AUTOCLEAR;
         loop0
-            .configure(img.clone(), false, "/auto.img", &cfg)
+            .configure(img.clone(), false, false, "/auto.img", &cfg)
             .unwrap();
-        vfs.register_loop_autoclear(loop_fd.identity().0, loop_fd.identity().1, loop0.clone());
+        vfs.register_loop_autoclear(loop_fd.identity().0, loop_fd.identity().1, &loop0);
 
         // 格式化后通过 mount_device_as 挂载，再先关闭 loop_fd（挂载期间不得解绑），最后 umount 自动解绑。
         let shared: Arc<dyn SharedBlockDevice> = loop0.clone();

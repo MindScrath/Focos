@@ -203,6 +203,8 @@ impl Filesystem for DevFs {
             other => {
                 if let Some(rest) = other.strip_prefix("loop")
                     && !rest.is_empty()
+                    && rest.bytes().all(|b| b.is_ascii_digit())
+                    && (rest == "0" || !rest.starts_with('0'))
                     && let Ok(nr) = rest.parse::<u32>()
                     && self.loops.get(nr).is_some()
                 {

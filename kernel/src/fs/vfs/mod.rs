@@ -433,24 +433,24 @@ impl Mount {
         Arc::new(self)
     }
 
-    fn unregister(&self, core: &SharedVfsCore) -> bool {
-        let last = decrement_mount_count(&mut core.active_fs_mounts.lock(), self.fs_key);
+    fn unregister_mount_count(&self, core: &SharedVfsCore) -> bool {
+        decrement_mount_count(&mut core.active_fs_mounts.lock(), self.fs_key)
+    }
+
+    fn release_backing_devices(&self, core: &SharedVfsCore) {
         // Bind 挂载不登记新设备，原设备仍由同一个文件系统实例占用。
-        if last {
-            let mut released_devs = Vec::new();
-            core.active_backing_devices.lock().retain(|&dev, fs_key| {
-                if *fs_key == self.fs_key {
-                    released_devs.push(dev);
-                    false
-                } else {
-                    true
-                }
-            });
-            for dev in released_devs {
-                core.queue_autoclear_if_idle(dev);
+        let mut released_devs = Vec::new();
+        core.active_backing_devices.lock().retain(|&dev, fs_key| {
+            if *fs_key == self.fs_key {
+                released_devs.push(dev);
+                false
+            } else {
+                true
             }
+        });
+        for dev in released_devs {
+            core.queue_autoclear_if_idle(dev);
         }
-        last
     }
 
     fn release_root(&self, core: &SharedVfsCore) {
@@ -547,17 +547,23 @@ impl Drop for Mount {
     fn drop(&mut self) {
         if let Some(core) = self.core.upgrade() {
             if self.unmounted_explicitly.load(Ordering::Relaxed) {
-                self.unregister(&core);
+                if self.unregister_mount_count(&core) {
+                    self.release_backing_devices(&core);
+                }
                 return;
             }
             {
                 let _op = core.op_lock.lock();
                 self.release_root(&core);
-                if self.unregister(&core) && core.reap_pending_locked(Some(self.fs_key)).is_ok() {
+                if self.unregister_mount_count(&core)
+                    && core.reap_pending_locked(Some(self.fs_key)).is_ok()
+                {
                     // 启动根盘由传入 Vfs::with_clock 的调用方负责显式卸载。
                     if self.attachment != MountAttachment::Root {
                         let _ = self.fs.unmount();
                     }
+                    // 仅在文件系统卸载完成后再释放底层设备并入队 AUTOCLEAR。
+                    self.release_backing_devices(&core);
                 }
             }
             core.drain_pending_autoclear();
@@ -572,7 +578,8 @@ struct OpenInodeState {
     pending_fs: Option<Arc<dyn Filesystem>>,
 }
 
-type LoopAutoclearEntry = (FsKey, u64, Arc<LoopDevice>);
+type LoopAutoclearEntry = (FsKey, u64, Weak<LoopDevice>);
+type PendingAutoclear = (FsKey, u64, Weak<LoopDevice>, u64);
 
 pub struct SharedVfsCore {
     clock: FsClock,
@@ -584,7 +591,7 @@ pub struct SharedVfsCore {
     active_backing_devices: Mutex<BTreeMap<usize, FsKey>>,
     open_inodes: Mutex<BTreeMap<(FsKey, u64), OpenInodeState>>,
     loop_autoclear: Mutex<BTreeMap<usize, LoopAutoclearEntry>>,
-    pending_autoclear: Mutex<Vec<Arc<LoopDevice>>>,
+    pending_autoclear: Mutex<Vec<PendingAutoclear>>,
 }
 
 impl SharedVfsCore {
@@ -592,16 +599,24 @@ impl SharedVfsCore {
         self.next_mount_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn register_loop_autoclear(&self, fs_key: FsKey, ino: u64, dev: Arc<LoopDevice>) {
+    fn register_loop_autoclear(&self, fs_key: FsKey, ino: u64, dev: &Arc<LoopDevice>) {
         self.loop_autoclear
             .lock()
-            .insert(dev.dev_key(), (fs_key, ino, dev));
+            .insert(dev.dev_key(), (fs_key, ino, Arc::downgrade(dev)));
+    }
+
+    fn unregister_loop_autoclear(&self, dev_key: usize) {
+        self.loop_autoclear.lock().remove(&dev_key);
     }
 
     fn queue_autoclear_if_idle(&self, dev_key: usize) {
         let candidate = {
             let mut hooks = self.loop_autoclear.lock();
-            if let Some((fs_key, ino, dev)) = hooks.get(&dev_key) {
+            if let Some((fs_key, ino, weak_dev)) = hooks.get(&dev_key) {
+                let Some(dev) = weak_dev.upgrade() else {
+                    hooks.remove(&dev_key);
+                    return;
+                };
                 let open = self
                     .open_inodes
                     .lock()
@@ -609,8 +624,11 @@ impl SharedVfsCore {
                     .map_or(0, |s| s.open_count);
                 let mounted = self.active_backing_devices.lock().contains_key(&dev_key);
                 if open == 0 && !mounted && dev.autoclear_enabled() {
-                    hooks.remove(&dev_key).map(|(_, _, d)| d)
-                } else if !dev.is_bound() {
+                    let expected_gen = dev.bind_gen();
+                    hooks
+                        .remove(&dev_key)
+                        .map(|(fk, i, wd)| (fk, i, wd, expected_gen))
+                } else if !dev.is_bound() || !dev.autoclear_enabled() {
                     hooks.remove(&dev_key);
                     None
                 } else {
@@ -620,30 +638,47 @@ impl SharedVfsCore {
                 None
             }
         };
-        if let Some(dev) = candidate {
-            self.pending_autoclear.lock().push(dev);
+        if let Some(item) = candidate {
+            self.pending_autoclear.lock().push(item);
         }
     }
 
-    /// 必须在释放 `op_lock` 之后调用，避免 `backing` 关闭时重入 `op_lock` 死锁。
+    /// 必须在释放 `op_lock` 之后调用：在 `op_lock` 内复查条件并原子取出 `backing`，
+    /// 释放 `op_lock` 后再 `drop(backing)`，避免竞态与关闭 `backing` 重入 `op_lock` 死锁。
     fn drain_pending_autoclear(&self) {
         loop {
-            let batch: Vec<Arc<LoopDevice>> = {
+            let batch: Vec<PendingAutoclear> = {
                 let mut pending = self.pending_autoclear.lock();
                 if pending.is_empty() {
                     break;
                 }
                 core::mem::take(&mut *pending)
             };
-            for dev in batch {
-                if dev.autoclear_enabled()
-                    && !self
+            for (fs_key, ino, weak_dev, expected_gen) in batch {
+                let old_backing = {
+                    let _op = self.op_lock.lock();
+                    let Some(dev) = weak_dev.upgrade() else {
+                        continue;
+                    };
+                    let open = self
+                        .open_inodes
+                        .lock()
+                        .get(&(fs_key, ino))
+                        .map_or(0, |s| s.open_count);
+                    let mounted = self
                         .active_backing_devices
                         .lock()
-                        .contains_key(&dev.dev_key())
-                {
-                    let _ = dev.clear_fd();
-                }
+                        .contains_key(&dev.dev_key());
+                    if open == 0 && !mounted {
+                        dev.take_backing_if_autoclear(expected_gen)
+                    } else {
+                        if dev.autoclear_enabled() {
+                            self.register_loop_autoclear(fs_key, ino, &dev);
+                        }
+                        None
+                    }
+                };
+                drop(old_backing);
             }
         }
     }
@@ -661,7 +696,7 @@ impl SharedVfsCore {
             if let Some(loop_dev) = fs.loop_device(ino)
                 && loop_dev.autoclear_enabled()
             {
-                self.register_loop_autoclear(fs_key, ino, loop_dev.clone());
+                self.register_loop_autoclear(fs_key, ino, &loop_dev);
                 self.queue_autoclear_if_idle(loop_dev.dev_key());
             }
         }
@@ -1737,8 +1772,13 @@ impl Vfs {
     }
 
     /// 登记 `LO_FLAGS_AUTOCLEAR` 回环设备：在最后一个 fd 关闭且所有挂载点卸载后自动解绑。
-    pub fn register_loop_autoclear(&self, fs_key: usize, ino: u64, dev: Arc<LoopDevice>) {
+    pub fn register_loop_autoclear(&self, fs_key: usize, ino: u64, dev: &Arc<LoopDevice>) {
         self.ns.core.register_loop_autoclear(fs_key, ino, dev);
+    }
+
+    /// 取消 `LO_FLAGS_AUTOCLEAR` 登记，避免表项滞留。
+    pub fn unregister_loop_autoclear(&self, dev_key: usize) {
+        self.ns.core.unregister_loop_autoclear(dev_key);
     }
 
     fn umount_by_id(&self, id: MountId) -> Result<(), FsError> {
