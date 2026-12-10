@@ -70,8 +70,8 @@ UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单�
 ## 回环块设备（`/dev/loop*`）
 
 - `DevFs` 提供 `/dev/loop-control`（字符设备）及默认 `/dev/loop0`..`/dev/loop7`（可扩展至 `16` 个块设备，严格拒绝前导零/`+` 号等非规范路径名，架构无关、`0 unsafe`）。
-- 支持 `LOOP_CTL_{ADD,REMOVE,GET_FREE}`、`LOOP_{SET,CLR}_FD`、`LOOP_{GET,SET}_STATUS{,64}`、`LOOP_SET_{CAPACITY,DIRECT_IO,BLOCK_SIZE}`、`LOOP_CONFIGURE` 以及通用块设备 `BLK{ROGET,ROSET,RRPART,GETSIZE,GETSIZE64,SSZGET,BSZGET,FLSBUF}` ioctl；所有 ABI 结构体均按 RV64 Linux UAPI 具名 `#[repr(C)]` 定义（`LoopInfo64` 232B 且 `lo_rdevice = 0`、`LoopConfig` 304B 含 64B 全零 `__reserved` 与已知标志位校验、`LoopInfo` 160B、`BLKBSZGET` 4B `i32`）；未实现的 `LO_FLAGS_PARTSCAN`、Direct I/O、`BLKRRPART` 分区重扫及非 loop 块设备动态切只读均显式返回错误（`-EINVAL` / `-EOPNOTSUPP`）而不静默假成功，`BLKGETSIZE64` 按逻辑块大小向下对齐。
-- `LO_FLAGS_AUTOCLEAR`（及多打开描述符下的 `LOOP_CLR_FD`）由 `SharedVfsCore` 以弱引用与单调 `bind_gen` 登记，在最后一个打开描述符关闭且全部挂载点完成 `unmount()` 后，于 `op_lock` 内原子复查并取出 `backing`、释放锁后再 `drop`，兼顾无竞态与无锁重入死锁。
+- 支持 `LOOP_CTL_{ADD,REMOVE,GET_FREE}`、`LOOP_{SET,CLR,CHANGE}_FD`、`LOOP_{GET,SET}_STATUS{,64}`、`LOOP_SET_{CAPACITY,DIRECT_IO,BLOCK_SIZE}`、`LOOP_CONFIGURE` 以及通用块设备 `BLK{ROGET,ROSET,RRPART,GETSIZE,GETSIZE64,SSZGET,BSZGET,FLSBUF}` ioctl；所有 ABI 结构体均按 RV64 Linux UAPI 具名 `#[repr(C)]` 定义（`LoopInfo64` 232B 且 `lo_rdevice = 0`、`LoopConfig` 304B 含 64B 全零 `__reserved` 与已知标志位校验、`LoopInfo` 160B、`BLKBSZGET` 4B `i32`）；有效扇区数在绑定/改配置/`LOOP_SET_CAPACITY` 时缓存并按逻辑块大小向下对齐，`lo_offset`/`lo_sizelimit` 超过 `i64::MAX` 返回 `-EOVERFLOW`；未实现的 `LO_FLAGS_PARTSCAN`、Direct I/O、`BLKRRPART` 分区重扫及非 loop 块设备动态切只读均显式返回错误（`-EINVAL` / `-EOPNOTSUPP`）而不静默假成功。
+- `LO_FLAGS_AUTOCLEAR`（及多打开描述符或已挂载状态下的 `LOOP_CLR_FD`）由 `SharedVfsCore` 在 `op_lock` 下以弱引用与单调 `bind_gen` 原子登记，仅在最后一个打开描述符关闭且全部挂载点完成 `unmount()` 后于 `op_lock` 内取出 `backing`、释放锁后再 `drop`；隐式或显式卸载失败时保留底层设备并登记 `pending_unmounts` 供 `sync_all`/`umount_mounts_except` 重试。
 
 ## 怎样验收
 

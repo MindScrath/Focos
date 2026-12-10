@@ -531,7 +531,9 @@ impl Drop for Mount {
     fn drop(&mut self) {
         if let Some(core) = self.core.upgrade() {
             if self.unmounted_explicitly.load(Ordering::Relaxed) {
-                if self.unregister_mount_count(&core) {
+                if self.unregister_mount_count(&core)
+                    && !core.pending_unmounts.lock().contains_key(&self.fs_key)
+                {
                     core.release_backing_devices_for_fs(self.fs_key);
                 }
                 return;
@@ -1681,7 +1683,7 @@ impl Vfs {
 
     /// 卸载当前可见的非根挂载点。
     pub fn umount(&self, mount_point: &str) -> Result<(), FsError> {
-        let result = {
+        let result = (|| {
             let _op = self.ns.core.op_lock.lock();
             if !mount_point.starts_with('/') {
                 return Err(FsError::InvalidInput);
@@ -1708,7 +1710,7 @@ impl Vfs {
             let id = node.mount.id;
             drop(node);
             self.umount_by_id(id)
-        };
+        })();
         self.ns.core.drain_pending_autoclear();
         result
     }
@@ -1730,7 +1732,7 @@ impl Vfs {
         nofollow: bool,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
-        let result = {
+        let result = (|| {
             let cwd = cwd.into();
             let _op = self.lock_paths([cwd]);
             let node = self.resolve_existing(cwd, target, !nofollow, creds)?;
@@ -1745,7 +1747,7 @@ impl Vfs {
             let id = node.mount.id;
             drop(node);
             self.umount_by_id(id)
-        };
+        })();
         self.ns.core.drain_pending_autoclear();
         result
     }
@@ -1757,7 +1759,7 @@ impl Vfs {
 
     /// 按逆序卸载除 `keep` 列表及根挂载点之外的全部挂载点，供测试组间清理使用。
     pub fn umount_mounts_except(&self, keep: &[&str]) -> Result<(), FsError> {
-        let result = {
+        let result = (|| {
             let _op = self.ns.core.op_lock.lock();
             let mut kept_ids = BTreeSet::new();
             for path in keep {
@@ -1793,9 +1795,16 @@ impl Vfs {
                 result = result.and(Err(err));
             }
             result
-        };
+        })();
         self.ns.core.drain_pending_autoclear();
         result
+    }
+
+    /// 在持有 `SharedVfsCore::op_lock` 下执行回调，保证挂载/打开计数查询与设备状态变更原子同步。
+    /// 若回调需要释放可能重入 `op_lock` 的 `OpenFileDescription`，应将其作为返回值带出锁外 `drop`。
+    pub fn with_op_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _op = self.ns.core.op_lock.lock();
+        f()
     }
 
     /// 查询底层块设备（由 `dev_key` 标识）是否仍被任意挂载点使用。
@@ -1868,6 +1877,11 @@ impl Vfs {
         if !reaped_root {
             result?;
             mount.release_root(core);
+        } else if result.is_err() {
+            // 根 inode 已回收但后端卸载失败：保留底层设备占用并登记待重试卸载，避免 Drop 提前触发 AUTOCLEAR。
+            core.pending_unmounts
+                .lock()
+                .insert(mount.fs_key, mount.fs.clone());
         }
         // 若根 inode 已回收，即使最后的后端卸载报错也不能保留失效的挂载点。
         self.ns.mounts.write().remove(pos);
@@ -2759,10 +2773,17 @@ impl Vfs {
 
     /// 重试所有延迟回收失败的孤儿 inode，并同步所有已挂载文件系统（按实例去重）。
     pub fn sync_all(&self) -> Result<(), FsError> {
-        let result = {
+        let result = (|| {
             let _op = self.ns.core.op_lock.lock();
-            self.ns.core.reap_pending_locked(None)?;
-            self.ns.core.retry_pending_unmounts_locked()?;
+            let mut first_err = self.ns.core.reap_pending_locked(None).err();
+            if let Err(err) = self.ns.core.retry_pending_unmounts_locked()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
             let mut seen: Vec<FsKey> = Vec::new();
             let filesystems: Vec<Arc<dyn Filesystem>> = {
                 let mounts = self.ns.mounts.read();
@@ -2782,7 +2803,7 @@ impl Vfs {
                 fs.sync()?;
             }
             Ok(())
-        };
+        })();
         self.ns.core.drain_pending_autoclear();
         result
     }

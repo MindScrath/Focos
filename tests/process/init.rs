@@ -7648,6 +7648,8 @@ fn check_loop_device() {
     const LOOP_GET_STATUS: usize = 0x4C03;
     const LOOP_SET_STATUS64: usize = 0x4C04;
     const LOOP_GET_STATUS64: usize = 0x4C05;
+    const LOOP_CHANGE_FD: usize = 0x4C06;
+    const LOOP_SET_CAPACITY: usize = 0x4C07;
     const LOOP_SET_DIRECT_IO: usize = 0x4C08;
     const LOOP_SET_BLOCK_SIZE: usize = 0x4C09;
     const LOOP_CONFIGURE: usize = 0x4C0A;
@@ -7806,6 +7808,19 @@ fn check_loop_device() {
             (&bad_flag_cfg as *const LoopConfig) as usize
         ),
         -22
+    );
+    // lo_offset / lo_sizelimit 超过 i64::MAX 须返回 EOVERFLOW (-75)
+    let mut ovf_cfg = LoopConfig::default();
+    ovf_cfg.fd = img as u32;
+    ovf_cfg.info.lo_offset = (i64::MAX as u64) + 1;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&ovf_cfg as *const LoopConfig) as usize
+        ),
+        -75
     );
     // LOOP_SET_FD 高 32 位非零须返回 EBADF (-9)
     assert_eq!(
@@ -8130,7 +8145,19 @@ fn check_loop_device() {
         ),
         0
     );
-    // LOOP_SET_STATUS64 拒绝 LO_FLAGS_PARTSCAN (-22)
+    // LOOP_SET_STATUS64 拒绝 lo_sizelimit > i64::MAX (-75 EOVERFLOW) 与 LO_FLAGS_PARTSCAN (-22)
+    ro_info.lo_flags = LO_FLAGS_READ_ONLY;
+    ro_info.lo_sizelimit = (i64::MAX as u64) + 1;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            LOOP_SET_STATUS64,
+            (&ro_info as *const LoopInfo64) as usize
+        ),
+        -75
+    );
+    ro_info.lo_sizelimit = 0;
     ro_info.lo_flags = LO_FLAGS_PARTSCAN;
     assert_eq!(
         call(
@@ -8140,6 +8167,105 @@ fn check_loop_device() {
             (&ro_info as *const LoopInfo64) as usize
         ),
         -22
+    );
+    // LOOP_SET_CAPACITY 缓存语义：底层文件扩容后，调用 LOOP_SET_CAPACITY 前 BLKGETSIZE64 不提前变化
+    let mut sz_before = 0u64;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKGETSIZE64,
+            (&mut sz_before as *mut u64) as usize
+        ),
+        0
+    );
+    assert_eq!(sz_before, 16384);
+    assert_eq!(call(NR_FTRUNCATE, img as usize, 24576, 0), 0);
+    let mut sz_cached = 0u64;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKGETSIZE64,
+            (&mut sz_cached as *mut u64) as usize
+        ),
+        0
+    );
+    assert_eq!(sz_cached, 16384);
+    assert_eq!(call(NR_IOCTL, lfd3 as usize, LOOP_SET_CAPACITY, 0), 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKGETSIZE64,
+            (&mut sz_cached as *mut u64) as usize
+        ),
+        0
+    );
+    assert_eq!(sz_cached, 24576);
+    // LOOP_CHANGE_FD：仅在只读绑定状态下允许切换为同大小普通文件
+    let img_same = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/loop-same.img".as_ptr() as usize,
+            O_RDWR | O_CREAT | O_TRUNC,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(img_same >= 0);
+    assert_eq!(call(NR_FTRUNCATE, img_same as usize, 8192, 0), 0);
+    // 大小不同返回 EINVAL (-22)
+    assert_eq!(
+        call(NR_IOCTL, lfd3 as usize, LOOP_CHANGE_FD, img_same as usize),
+        -22
+    );
+    assert_eq!(call(NR_FTRUNCATE, img_same as usize, 24576, 0), 0);
+    assert_eq!(
+        syscall(
+            NR_PWRITE64,
+            [img_same as usize, b"NEW-BACK".as_ptr() as usize, 8, 0, 0, 0]
+        ),
+        8
+    );
+    assert_eq!(
+        call(NR_IOCTL, lfd3 as usize, LOOP_CHANGE_FD, img_same as usize),
+        0
+    );
+    let mut swapped = [0u8; 8];
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [lfd3 as usize, swapped.as_mut_ptr() as usize, 8, 0, 0, 0]
+        ),
+        8
+    );
+    assert_eq!(&swapped, b"NEW-BACK");
+    // 切回可写后 LOOP_CHANGE_FD 须返 EINVAL (-22)
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKROSET,
+            (&set_rw as *const i32) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(NR_IOCTL, lfd3 as usize, LOOP_CHANGE_FD, img as usize),
+        -22
+    );
+    assert_eq!(call(NR_CLOSE, img_same as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/loop-same.img".as_ptr() as usize,
+            0
+        ),
+        0
     );
     assert_eq!(call(NR_IOCTL, lfd3 as usize, LOOP_CLR_FD, 0), 0);
     assert_eq!(call(NR_CLOSE, lfd3 as usize, 0, 0), 0);
@@ -8298,7 +8424,6 @@ fn check_loop_device() {
     assert!(mnt_lfd >= 0);
     let mut auto_cfg = LoopConfig::default();
     auto_cfg.fd = fat_img as u32;
-    auto_cfg.info.lo_flags = LO_FLAGS_AUTOCLEAR;
     assert_eq!(
         call(
             NR_IOCTL,
@@ -8331,10 +8456,9 @@ fn check_loop_device() {
         ),
         0
     );
-    // 已挂载时改 offset / LOOP_CLR_FD / BLKRRPART 均须返回 EBUSY (-16)
+    // 已挂载时改 offset / BLKROSET(1) / BLKRRPART 均须返回 EBUSY (-16)
     let mut busy_info = LoopInfo64::default();
     busy_info.lo_offset = 512;
-    busy_info.lo_flags = LO_FLAGS_AUTOCLEAR;
     assert_eq!(
         call(
             NR_IOCTL,
@@ -8344,8 +8468,28 @@ fn check_loop_device() {
         ),
         -16
     );
-    assert_eq!(call(NR_IOCTL, mnt_lfd as usize, LOOP_CLR_FD, 0), -16);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            mnt_lfd as usize,
+            BLKROSET,
+            (&set_ro as *const i32) as usize
+        ),
+        -16
+    );
     assert_eq!(call(NR_IOCTL, mnt_lfd as usize, BLKRRPART, 0), -16);
+    // 对齐 Linux `loop_clr_fd`：已挂载时 LOOP_CLR_FD 置 LO_FLAGS_AUTOCLEAR 并返 0，待卸载后自动解绑
+    assert_eq!(call(NR_IOCTL, mnt_lfd as usize, LOOP_CLR_FD, 0), 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            mnt_lfd as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_ne!(info64.lo_flags & LO_FLAGS_AUTOCLEAR, 0);
     // 先关闭 loop fd（挂载期间不得解绑），再 umount2 触发自动解绑
     assert_eq!(call(NR_CLOSE, mnt_lfd as usize, 0, 0), 0);
     assert_eq!(

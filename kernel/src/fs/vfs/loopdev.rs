@@ -161,6 +161,9 @@ impl LoopConfig {
         if self.info.lo_flags & !LOOP_CONFIGURE_SETTABLE_FLAGS != 0 {
             return Err(FsError::InvalidInput);
         }
+        if self.info.lo_offset > i64::MAX as u64 || self.info.lo_sizelimit > i64::MAX as u64 {
+            return Err(FsError::Overflow);
+        }
         Ok(())
     }
 
@@ -292,6 +295,7 @@ struct LoopInner {
     backing: Option<Arc<OpenFileDescription>>,
     offset: u64,
     sizelimit: u64,
+    sectors: u64,
     flags: u32,
     block_size: u32,
     file_name: [u8; LO_NAME_SIZE],
@@ -313,6 +317,7 @@ impl LoopDevice {
                 backing: None,
                 offset: 0,
                 sizelimit: 0,
+                sectors: 0,
                 flags: 0,
                 block_size: BLOCK_SIZE as u32,
                 file_name: [0u8; LO_NAME_SIZE],
@@ -378,6 +383,7 @@ impl LoopDevice {
         read_only: bool,
         name: &str,
     ) -> Result<(), FsError> {
+        let file_size = backing.stat()?.size;
         let mut st = self.inner.lock();
         if st.backing.is_some() {
             return Err(FsError::Busy);
@@ -386,12 +392,31 @@ impl LoopDevice {
         st.backing = Some(backing);
         st.offset = 0;
         st.sizelimit = 0;
-        st.flags = if effective_ro { LO_FLAGS_READ_ONLY } else { 0 };
         st.block_size = BLOCK_SIZE as u32;
+        st.sectors = Self::calc_sectors(file_size, 0, 0, st.block_size);
+        st.flags = if effective_ro { LO_FLAGS_READ_ONLY } else { 0 };
         st.file_name = encode_name64(name);
         st.backing_ro = backing_ro;
         st.bind_gen = st.bind_gen.wrapping_add(1);
         Ok(())
+    }
+
+    /// 原子取出底层 `backing` 供调用方在释放 `op_lock` 与 `inner` 锁后再 `drop`，避免锁重入死锁。
+    pub fn take_backing(&self) -> Result<Option<Arc<OpenFileDescription>>, FsError> {
+        let mut st = self.inner.lock();
+        if st.backing.is_none() {
+            return Err(FsError::NoDevice);
+        }
+        let old = st.backing.take();
+        st.offset = 0;
+        st.sizelimit = 0;
+        st.sectors = 0;
+        st.flags = 0;
+        st.block_size = BLOCK_SIZE as u32;
+        st.file_name = [0u8; LO_NAME_SIZE];
+        st.backing_ro = false;
+        st.bind_gen = st.bind_gen.wrapping_add(1);
+        Ok(old)
     }
 
     /// 若当前仍处于 `expected_gen` 绑定且开启 `LO_FLAGS_AUTOCLEAR`，原子取出底层 `backing`
@@ -405,6 +430,7 @@ impl LoopDevice {
         let old = st.backing.take();
         st.offset = 0;
         st.sizelimit = 0;
+        st.sectors = 0;
         st.flags = 0;
         st.block_size = BLOCK_SIZE as u32;
         st.file_name = [0u8; LO_NAME_SIZE];
@@ -415,34 +441,86 @@ impl LoopDevice {
 
     pub fn clear_fd(&self) -> Result<(), FsError> {
         // 先在锁内取出 backing，释放 inner 锁后再 drop，避免 backing 关闭重入 VFS 锁。
-        let old = {
-            let mut st = self.inner.lock();
-            if st.backing.is_none() {
-                return Err(FsError::NoDevice);
-            }
-            let old = st.backing.take();
-            st.offset = 0;
-            st.sizelimit = 0;
-            st.flags = 0;
-            st.block_size = BLOCK_SIZE as u32;
-            st.file_name = [0u8; LO_NAME_SIZE];
-            st.backing_ro = false;
-            st.bind_gen = st.bind_gen.wrapping_add(1);
-            old
-        };
+        let old = self.take_backing()?;
         drop(old);
         Ok(())
     }
 
-    pub fn set_block_size(&self, block_size: u32) -> Result<(), FsError> {
+    /// `LOOP_CHANGE_FD`：在只读绑定状态下替换为同大小的普通文件，并在锁外释放旧 `backing`。
+    pub fn change_fd(
+        &self,
+        new_backing: Arc<OpenFileDescription>,
+        new_name: &str,
+    ) -> Result<(), FsError> {
+        let new_size = new_backing.stat()?.size;
+        let old_backing = {
+            let st = self.inner.lock();
+            let Some(ref b) = st.backing else {
+                return Err(FsError::NoDevice);
+            };
+            if st.flags & LO_FLAGS_READ_ONLY == 0 {
+                return Err(FsError::InvalidInput);
+            }
+            b.clone()
+        };
+        let old_size = old_backing.stat()?.size;
+        if new_size != old_size {
+            return Err(FsError::InvalidInput);
+        }
+        let replaced = {
+            let mut st = self.inner.lock();
+            if st.backing.is_none() {
+                return Err(FsError::NoDevice);
+            }
+            if st.flags & LO_FLAGS_READ_ONLY == 0 {
+                return Err(FsError::InvalidInput);
+            }
+            let prev = st.backing.replace(new_backing);
+            st.sectors = Self::calc_sectors(new_size, st.offset, st.sizelimit, st.block_size);
+            st.file_name = encode_name64(new_name);
+            prev
+        };
+        drop(old_backing);
+        drop(replaced);
+        Ok(())
+    }
+
+    /// `LOOP_SET_CAPACITY`：按底层文件当前大小重新计算并刷新缓存的有效扇区数。
+    pub fn set_capacity(&self) -> Result<(), FsError> {
+        let backing = {
+            let st = self.inner.lock();
+            let Some(ref b) = st.backing else {
+                return Err(FsError::NoDevice);
+            };
+            b.clone()
+        };
+        let file_size = backing.stat()?.size;
         let mut st = self.inner.lock();
         if st.backing.is_none() {
             return Err(FsError::NoDevice);
         }
-        if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
-            return Err(FsError::InvalidInput);
+        st.sectors = Self::calc_sectors(file_size, st.offset, st.sizelimit, st.block_size);
+        Ok(())
+    }
+
+    pub fn set_block_size(&self, block_size: u32) -> Result<(), FsError> {
+        let backing = {
+            let st = self.inner.lock();
+            let Some(ref b) = st.backing else {
+                return Err(FsError::NoDevice);
+            };
+            if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
+                return Err(FsError::InvalidInput);
+            }
+            b.clone()
+        };
+        let file_size = backing.stat()?.size;
+        let mut st = self.inner.lock();
+        if st.backing.is_none() {
+            return Err(FsError::NoDevice);
         }
         st.block_size = block_size;
+        st.sectors = Self::calc_sectors(file_size, st.offset, st.sizelimit, st.block_size);
         Ok(())
     }
 
@@ -483,21 +561,36 @@ impl LoopDevice {
     }
 
     pub fn set_status64(&self, info: &LoopInfo64, mounted: bool) -> Result<(), FsError> {
+        let backing = {
+            let st = self.inner.lock();
+            let Some(ref b) = st.backing else {
+                return Err(FsError::NoDevice);
+            };
+            if info.lo_encrypt_type != 0
+                || info.lo_encrypt_key_size != 0
+                || info.lo_flags & !LOOP_SET_STATUS_ALLOWED_FLAGS != 0
+            {
+                return Err(FsError::InvalidInput);
+            }
+            if info.lo_offset > i64::MAX as u64 || info.lo_sizelimit > i64::MAX as u64 {
+                return Err(FsError::Overflow);
+            }
+            if mounted && (info.lo_offset != st.offset || info.lo_sizelimit != st.sizelimit) {
+                return Err(FsError::Busy);
+            }
+            b.clone()
+        };
+        let file_size = backing.stat()?.size;
         let mut st = self.inner.lock();
         if st.backing.is_none() {
             return Err(FsError::NoDevice);
-        }
-        if info.lo_encrypt_type != 0
-            || info.lo_encrypt_key_size != 0
-            || info.lo_flags & !LOOP_SET_STATUS_ALLOWED_FLAGS != 0
-        {
-            return Err(FsError::InvalidInput);
         }
         if mounted && (info.lo_offset != st.offset || info.lo_sizelimit != st.sizelimit) {
             return Err(FsError::Busy);
         }
         st.offset = info.lo_offset;
         st.sizelimit = info.lo_sizelimit;
+        st.sectors = Self::calc_sectors(file_size, st.offset, st.sizelimit, st.block_size);
         // 对齐 Linux `LOOP_SET_STATUS_SETTABLE_FLAGS`：仅允许置/清 AUTOCLEAR，只读位由 BLKROSET 控制。
         st.flags = (st.flags & !LO_FLAGS_AUTOCLEAR) | (info.lo_flags & LO_FLAGS_AUTOCLEAR);
         if info.lo_file_name[0] != 0 {
@@ -529,25 +622,38 @@ impl LoopDevice {
     }
 
     pub fn set_status32(&self, info: &LoopInfo, mounted: bool) -> Result<(), FsError> {
+        let flags = info.lo_flags as u32;
+        let backing = {
+            let st = self.inner.lock();
+            let Some(ref b) = st.backing else {
+                return Err(FsError::NoDevice);
+            };
+            if info.lo_encrypt_type != 0
+                || info.lo_encrypt_key_size != 0
+                || info.lo_offset < 0
+                || flags & !LOOP_SET_STATUS_ALLOWED_FLAGS != 0
+            {
+                return Err(FsError::InvalidInput);
+            }
+            let new_offset = info.lo_offset as u64;
+            // 对齐 Linux `loop_info64_from_old`：旧版 32 位接口不含 sizelimit，调用时将其归零。
+            if mounted && (new_offset != st.offset || st.sizelimit != 0) {
+                return Err(FsError::Busy);
+            }
+            b.clone()
+        };
+        let file_size = backing.stat()?.size;
+        let new_offset = info.lo_offset as u64;
         let mut st = self.inner.lock();
         if st.backing.is_none() {
             return Err(FsError::NoDevice);
         }
-        let flags = info.lo_flags as u32;
-        if info.lo_encrypt_type != 0
-            || info.lo_encrypt_key_size != 0
-            || info.lo_offset < 0
-            || flags & !LOOP_SET_STATUS_ALLOWED_FLAGS != 0
-        {
-            return Err(FsError::InvalidInput);
-        }
-        let new_offset = info.lo_offset as u64;
-        // 对齐 Linux `loop_info64_from_old`：旧版 32 位接口不含 sizelimit，调用时将其归零。
         if mounted && (new_offset != st.offset || st.sizelimit != 0) {
             return Err(FsError::Busy);
         }
         st.offset = new_offset;
         st.sizelimit = 0;
+        st.sectors = Self::calc_sectors(file_size, st.offset, 0, st.block_size);
         st.flags = (st.flags & !LO_FLAGS_AUTOCLEAR) | (flags & LO_FLAGS_AUTOCLEAR);
         if info.lo_name[0] != 0 {
             st.file_name = info.lo_name;
@@ -566,20 +672,23 @@ impl LoopDevice {
         cfg: &LoopConfig,
     ) -> Result<(), FsError> {
         cfg.validate_params()?;
+        let file_size = backing.stat()?.size;
         let mut st = self.inner.lock();
         if st.backing.is_some() {
             return Err(FsError::Busy);
         }
         let effective_ro = backing_ro || read_only;
-        st.backing = Some(backing);
-        st.offset = cfg.info.lo_offset;
-        st.sizelimit = cfg.info.lo_sizelimit;
-        st.flags = cfg.info.lo_flags | if effective_ro { LO_FLAGS_READ_ONLY } else { 0 };
-        st.block_size = if cfg.block_size != 0 {
+        let block_size = if cfg.block_size != 0 {
             cfg.block_size
         } else {
             BLOCK_SIZE as u32
         };
+        st.backing = Some(backing);
+        st.offset = cfg.info.lo_offset;
+        st.sizelimit = cfg.info.lo_sizelimit;
+        st.block_size = block_size;
+        st.sectors = Self::calc_sectors(file_size, st.offset, st.sizelimit, block_size);
+        st.flags = cfg.info.lo_flags | if effective_ro { LO_FLAGS_READ_ONLY } else { 0 };
         st.file_name = if cfg.info.lo_file_name[0] != 0 {
             let mut n = cfg.info.lo_file_name;
             n[LO_NAME_SIZE - 1] = 0;
@@ -592,23 +701,15 @@ impl LoopDevice {
         Ok(())
     }
 
-    fn effective_bytes(
-        backing: &Arc<OpenFileDescription>,
-        offset: u64,
-        sizelimit: u64,
-        block_size: u32,
-    ) -> u64 {
-        let Ok(meta) = backing.stat() else {
-            return 0;
-        };
-        let avail = meta.size.saturating_sub(offset);
+    fn calc_sectors(file_size: u64, offset: u64, sizelimit: u64, block_size: u32) -> u64 {
+        let avail = file_size.saturating_sub(offset);
         let bytes = if sizelimit > 0 {
             avail.min(sizelimit)
         } else {
             avail
         };
         let bsz = u64::from(block_size.max(BLOCK_SIZE as u32));
-        (bytes / bsz) * bsz
+        ((bytes / bsz) * bsz) / BLOCK_SIZE as u64
     }
 }
 
@@ -618,29 +719,20 @@ impl SharedBlockDevice for LoopDevice {
     }
 
     fn block_count(&self) -> u64 {
-        let (backing, offset, sizelimit, block_size) = {
-            let st = self.inner.lock();
-            let Some(ref b) = st.backing else {
-                return 0;
-            };
-            (b.clone(), st.offset, st.sizelimit, st.block_size)
-        };
-        Self::effective_bytes(&backing, offset, sizelimit, block_size) / BLOCK_SIZE as u64
+        self.inner.lock().sectors
     }
 
     fn read_block(&self, block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
         if buffer.len() != BLOCK_SIZE {
             return Err(BlockError::InvalidBufferLength);
         }
-        let (backing, offset, sizelimit, block_size) = {
+        let (backing, offset, total_blocks) = {
             let st = self.inner.lock();
             let Some(ref b) = st.backing else {
                 return Err(BlockError::OutOfBounds);
             };
-            (b.clone(), st.offset, st.sizelimit, st.block_size)
+            (b.clone(), st.offset, st.sectors)
         };
-        let total_blocks =
-            Self::effective_bytes(&backing, offset, sizelimit, block_size) / BLOCK_SIZE as u64;
         if block >= total_blocks {
             return Err(BlockError::OutOfBounds);
         }
@@ -669,7 +761,7 @@ impl SharedBlockDevice for LoopDevice {
         if buffer.len() != BLOCK_SIZE {
             return Err(BlockError::InvalidBufferLength);
         }
-        let (backing, offset, sizelimit, block_size, read_only) = {
+        let (backing, offset, total_blocks, read_only) = {
             let st = self.inner.lock();
             let Some(ref b) = st.backing else {
                 return Err(BlockError::OutOfBounds);
@@ -677,16 +769,13 @@ impl SharedBlockDevice for LoopDevice {
             (
                 b.clone(),
                 st.offset,
-                st.sizelimit,
-                st.block_size,
+                st.sectors,
                 st.flags & LO_FLAGS_READ_ONLY != 0,
             )
         };
         if read_only {
             return Err(BlockError::Io);
         }
-        let total_blocks =
-            Self::effective_bytes(&backing, offset, sizelimit, block_size) / BLOCK_SIZE as u64;
         if block >= total_blocks {
             return Err(BlockError::OutOfBounds);
         }
