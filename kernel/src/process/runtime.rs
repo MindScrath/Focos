@@ -154,6 +154,20 @@ pub fn pid_fd_magic_target(
     .unwrap_or(Ok(None))
 }
 
+pub fn check_pid_ptrace_read(pid: Option<u64>) -> Result<(), FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        scheduler
+            .check_proc_ptrace_read(caller, target_tgid)
+            .map(|_| ())
+            .map_err(map_ptrace_err)
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
 pub fn pid_fd_owner(pid: Option<u64>) -> Option<(u32, u32)> {
     with_active_proc_view(|scheduler, caller| {
         let target_tgid = match pid {
@@ -163,12 +177,14 @@ pub fn pid_fd_owner(pid: Option<u64>) -> Option<(u32, u32)> {
         if target_tgid == caller.tgid {
             return Some((caller.creds.euid, caller.creds.egid));
         }
-        let target = scheduler.live_task_by_tgid(target_tgid)?;
-        if target.dumpable == 1 {
-            Some((target.creds.euid, target.creds.egid))
-        } else {
-            Some((0, 0))
+        if let Some(target) = scheduler.live_task_by_tgid(target_tgid) {
+            return if target.dumpable == 1 {
+                Some((target.creds.euid, target.creds.egid))
+            } else {
+                Some((0, 0))
+            };
         }
+        task_status(Some(target_tgid as u64)).map(|st| (st.uid[1], st.gid[1]))
     })
     .flatten()
 }

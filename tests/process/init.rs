@@ -8587,9 +8587,13 @@ fn check_procfs_unify() {
     const O_RDWR: usize = 2;
     const O_CREAT: usize = 0x40;
     const O_TRUNC: usize = 0x200;
+    const O_NONBLOCK: usize = 0x800;
     const O_DIRECTORY: usize = 0x10000;
     const O_NOFOLLOW: usize = 0x20000;
     const O_PATH: usize = 0x200000;
+    const NR_FCNTL: usize = 25;
+    const NR_FACCESSAT: usize = 48;
+    const NR_CHDIR: usize = 49;
     const NR_OPENAT: usize = 56;
     const NR_CLOSE: usize = 57;
     const NR_PIPE2: usize = 59;
@@ -8597,7 +8601,9 @@ fn check_procfs_unify() {
     const NR_LSEEK: usize = 62;
     const NR_PREAD64: usize = 67;
     const NR_READLINKAT: usize = 78;
+    const NR_NEWFSTATAT: usize = 79;
     const NR_UNLINKAT: usize = 35;
+    const NR_SYMLINKAT: usize = 36;
     const NR_EVENTFD2: usize = 19;
     const NR_SETRESUID: usize = 147;
     const NR_PRCTL: usize = 167;
@@ -8704,6 +8710,8 @@ fn check_procfs_unify() {
         16
     );
     assert_eq!(&head, &maps_buf[..16]);
+    // lseek(SEEK_END) 具备活跃 proc 视图，不返回 -ENOENT
+    assert_eq!(call(NR_LSEEK, maps_fd as usize, 0, 2), 0);
     assert_eq!(call(NR_LSEEK, maps_fd as usize, 0, 0), 0);
     assert_eq!(call(NR_MUNMAP, mapped as usize, 4096, 0), 0);
     // munmap 后再次读取应不再包含该地址
@@ -8858,8 +8866,12 @@ fn check_procfs_unify() {
     assert_eq!(&back, b"PROC-FD-OK");
     assert_eq!(call(NR_CLOSE, reopened as usize, 0, 0), 0);
     // 文件映射在 /proc/self/maps 中必须带出后端路径与非零 inode
-    let fmapped = syscall(NR_MMAP, [0, 4096, 1, 2, f as usize, 0]);
+    let fmapped = syscall(NR_MMAP, [0, 4096, 3, 1, f as usize, 0]);
     assert!(fmapped > 0);
+    // SAFETY: fmapped 为有效的 4096 字节可读写共享映射页，先写入脏字节验证 O_TRUNC 失效。
+    unsafe {
+        *(fmapped as *mut u8) = b'Z';
+    }
     let mfd_file = syscall(
         NR_OPENAT,
         [
@@ -8887,7 +8899,101 @@ fn check_procfs_unify() {
     let fmaps_text = core::str::from_utf8(&maps_buf[..fmaps_len]).unwrap();
     assert!(fmaps_text.contains(" /tmp/proc-fd-test"));
     assert_eq!(call(NR_CLOSE, mfd_file as usize, 0, 0), 0);
+    // openat(O_TRUNC) 截断已 mmap 的文件后，旧脏页与越界字节必须失效归零、不残留旧内容
+    let trunc_fd = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/proc-fd-test".as_ptr() as usize,
+            O_WRONLY | O_TRUNC,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(trunc_fd >= 0);
+    assert_eq!(write(trunc_fd as usize, b"AB"), 2);
+    assert_eq!(call(NR_CLOSE, trunc_fd as usize, 0, 0), 0);
+    // SAFETY: 文件已重新写入 2 字节，映射页首 3 字节应为 "AB\0"，不含旧脏字节 'Z' 或旧内容 'O'。
+    let tail_bytes = unsafe { core::slice::from_raw_parts(fmapped as *const u8, 3) };
+    assert_eq!(tail_bytes, b"AB\0");
     assert_eq!(call(NR_MUNMAP, fmapped as usize, 4096, 0), 0);
+    assert_eq!(call(NR_LSEEK, f as usize, 0, 0), 0);
+    assert_eq!(write(f as usize, b"PROC-FD-OK"), 10);
+    // 尾随斜杠访问指向普通文件的 /proc/self/fd/<f>/ 返回 -ENOTDIR (-20)
+    let mut slash_name = [0u8; 20];
+    let slen = format_fd_cstr(f as usize, &mut name_buf);
+    slash_name[..slen].copy_from_slice(&name_buf[..slen]);
+    slash_name[slen] = b'/';
+    slash_name[slen + 1] = 0;
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                fd_dir as usize,
+                slash_name.as_ptr() as usize,
+                O_RDONLY,
+                0,
+                0,
+                0
+            ]
+        ),
+        -20
+    );
+    // O_PATH | O_NOFOLLOW 打开普通符号链接，再通过 /proc/self/fd/<sfd> 普通打开返回 -ELOOP (-40)
+    let _ = call(
+        NR_UNLINKAT,
+        AT_FDCWD,
+        c"/tmp/proc-fd-sym".as_ptr() as usize,
+        0,
+    );
+    assert_eq!(
+        call(
+            NR_SYMLINKAT,
+            c"/tmp/proc-fd-test".as_ptr() as usize,
+            AT_FDCWD,
+            c"/tmp/proc-fd-sym".as_ptr() as usize,
+        ),
+        0
+    );
+    let real_sym_fd = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/proc-fd-sym".as_ptr() as usize,
+            O_PATH | O_NOFOLLOW,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(real_sym_fd >= 0);
+    let mut sym_name = [0u8; 16];
+    format_fd_cstr(real_sym_fd as usize, &mut sym_name);
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                fd_dir as usize,
+                sym_name.as_ptr() as usize,
+                O_RDONLY,
+                0,
+                0,
+                0
+            ]
+        ),
+        -40
+    );
+    assert_eq!(call(NR_CLOSE, real_sym_fd as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/proc-fd-sym".as_ptr() as usize,
+            0
+        ),
+        0
+    );
     // 删除原路径并在同路径创建替换文件后，通过 /proc/self/fd/<f> 仍打开原未链接 inode
     assert_eq!(
         call(
@@ -8994,18 +9100,44 @@ fn check_procfs_unify() {
         [
             fd_dir as usize,
             name_buf.as_ptr() as usize,
-            O_RDONLY,
+            O_RDONLY | O_NONBLOCK,
             0,
             0,
             0,
         ],
     );
     assert!(pipe_via_proc >= 0);
-    assert_eq!(write(p[1] as usize, b"PIPE"), 4);
+    // 独立 flags：空管 O_NONBLOCK 读返 -EAGAIN (-11)，且不污染原 p[0] 的 flags
     let mut pbuf = [0u8; 4];
+    assert_eq!(read(pipe_via_proc as usize, &mut pbuf), -11);
+    assert_eq!(call(NR_FCNTL, p[0] as usize, 3, 0) & O_NONBLOCK as isize, 0);
+    assert_eq!(call(NR_FCNTL, pipe_via_proc as usize, 4, 0), 0);
+    assert_eq!(write(p[1] as usize, b"PIPE"), 4);
     assert_eq!(read(pipe_via_proc as usize, &mut pbuf), 4);
     assert_eq!(&pbuf, b"PIPE");
     assert_eq!(call(NR_CLOSE, pipe_via_proc as usize, 0, 0), 0);
+    // 关闭重开的管道读端后，原 p[0] 仍保持读端存活
+    assert_eq!(write(p[1] as usize, b"OK"), 2);
+    assert_eq!(read(p[0] as usize, &mut pbuf[..2]), 2);
+    assert_eq!(&pbuf[..2], b"OK");
+    // O_PATH 打开非 VFS fd 仅得路径句柄，read/write/F_SETFL 均返 -EBADF (-9)
+    let pipe_opath = syscall(
+        NR_OPENAT,
+        [fd_dir as usize, name_buf.as_ptr() as usize, O_PATH, 0, 0, 0],
+    );
+    assert!(pipe_opath >= 0);
+    assert_eq!(read(pipe_opath as usize, &mut pbuf), -9);
+    assert_eq!(write(pipe_opath as usize, b"x"), -9);
+    assert_eq!(call(NR_FCNTL, pipe_opath as usize, 4, O_NONBLOCK), -9);
+    assert_eq!(call(NR_CLOSE, pipe_opath as usize, 0, 0), 0);
+    // chdir("/proc/self/fd/<pipe>") 返回 -ENOTDIR (-20)
+    let mut pipe_abs = [0u8; 32];
+    let prefix = b"/proc/self/fd/";
+    pipe_abs[..prefix.len()].copy_from_slice(prefix);
+    let plen = format_fd_cstr(p[0] as usize, &mut name_buf);
+    pipe_abs[prefix.len()..prefix.len() + plen].copy_from_slice(&name_buf[..plen]);
+    pipe_abs[prefix.len() + plen] = 0;
+    assert_eq!(call(NR_CHDIR, pipe_abs.as_ptr() as usize, 0, 0), -20);
 
     format_fd_cstr(efd as usize, &mut name_buf);
     let ln_e = syscall(
@@ -9021,6 +9153,26 @@ fn check_procfs_unify() {
     );
     assert!(ln_e > 0);
     assert_eq!(&link_buf[..ln_e as usize], b"anon_inode:[eventfd]");
+    // eventfd 以 O_RDONLY 重开后权限收窄：新 fd 写返 -EBADF (-9)，原 efd 仍可写
+    let efd_ro = syscall(
+        NR_OPENAT,
+        [
+            fd_dir as usize,
+            name_buf.as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(efd_ro >= 0);
+    let one = 1u64.to_le_bytes();
+    assert_eq!(write(efd_ro as usize, &one), -9);
+    assert_eq!(write(efd as usize, &one), 8);
+    let mut ebuf = [0u8; 8];
+    assert_eq!(read(efd_ro as usize, &mut ebuf), 8);
+    assert_eq!(u64::from_le_bytes(ebuf), 1);
+    assert_eq!(call(NR_CLOSE, efd_ro as usize, 0, 0), 0);
 
     // 非规范 fd 名称（前导零、+ 号）返回 ENOENT (-2)
     assert_eq!(
@@ -9084,6 +9236,35 @@ fn check_procfs_unify() {
         );
         assert!(self_fd >= 0);
         assert_eq!(call(NR_CLOSE, self_fd as usize, 0, 0), 0);
+        // 非 root 对 /proc/1/maps 的 stat、F_OK、O_PATH 均应成功（0444 / size=0），仅非 O_PATH open 返 EACCES (-13)
+        let mut st_maps = [0u8; 128];
+        assert_eq!(
+            syscall(
+                NR_NEWFSTATAT,
+                [
+                    AT_FDCWD,
+                    c"/proc/1/maps".as_ptr() as usize,
+                    st_maps.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            syscall(
+                NR_FACCESSAT,
+                [AT_FDCWD, c"/proc/1/maps".as_ptr() as usize, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let maps1_opath = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, c"/proc/1/maps".as_ptr() as usize, O_PATH, 0, 0, 0],
+        );
+        assert!(maps1_opath >= 0);
+        assert_eq!(call(NR_CLOSE, maps1_opath as usize, 0, 0), 0);
         // 不可读取 root(PID 1) 的 /proc/1/maps、/proc/1/fd 及 /proc/1/fd/0 -> EACCES (-13)
         assert_eq!(
             syscall(

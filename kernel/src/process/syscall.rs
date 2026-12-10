@@ -132,39 +132,45 @@ impl Scheduler {
                     _ => return Err(EINVAL),
                 };
                 let perm = (c & !task.fs_context.borrow().umask & 0o7777) as u16;
-                task.vfs()
-                    .mknod_as(path.base(), &path.name, kind, perm, &task.fs_creds())
-                    .map_err(|e| match e {
-                        FsError::Unsupported => EPERM,
-                        other => other.to_errno(),
-                    })?;
+                self.with_proc_view(task, || {
+                    task.vfs()
+                        .mknod_as(path.base(), &path.name, kind, perm, &task.fs_creds())
+                        .map_err(|e| match e {
+                            FsError::Unsupported => EPERM,
+                            other => other.to_errno(),
+                        })
+                })?;
                 0
             }
             nr::MKDIRAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                volume
-                    .vfs
-                    .mkdir_as(
-                        path.base(),
-                        &path.name,
-                        (c & !task.fs_context.borrow().umask & 0o7777) as u16,
-                        &task.fs_creds(),
-                    )
-                    .map_err(FsError::to_errno)?;
+                self.with_proc_view(task, || {
+                    volume
+                        .vfs
+                        .mkdir_as(
+                            path.base(),
+                            &path.name,
+                            (c & !task.fs_context.borrow().umask & 0o7777) as u16,
+                            &task.fs_creds(),
+                        )
+                        .map_err(FsError::to_errno)
+                })?;
                 0
             }
             nr::UNLINKAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                match c {
-                    0 => volume
-                        .vfs
-                        .unlink_as(path.base(), &path.name, &task.fs_creds()),
-                    0x200 => volume
-                        .vfs
-                        .rmdir_as(path.base(), &path.name, &task.fs_creds()),
-                    _ => return Err(EINVAL),
-                }
-                .map_err(FsError::to_errno)?;
+                self.with_proc_view(task, || {
+                    match c {
+                        0 => volume
+                            .vfs
+                            .unlink_as(path.base(), &path.name, &task.fs_creds()),
+                        0x200 => volume
+                            .vfs
+                            .rmdir_as(path.base(), &path.name, &task.fs_creds()),
+                        _ => return Err(EINVAL),
+                    }
+                    .map_err(FsError::to_errno)
+                })?;
                 0
             }
             nr::RENAMEAT | nr::RENAMEAT2 | nr::LINKAT => {
@@ -179,38 +185,43 @@ impl Scheduler {
                 let from = task.path(a, &mem.string(b, 4096)?)?;
                 let to = task.path(c, &mem.string(d, 4096)?)?;
                 let vfs = &volume.vfs;
-                if number == nr::LINKAT {
-                    vfs.link_at_bases_as(
-                        from.base(),
-                        &from.name,
-                        to.base(),
-                        &to.name,
-                        e & AT_SYMLINK_FOLLOW != 0,
-                        &task.fs_creds(),
-                    )
-                    .map_err(FsError::to_errno)?;
-                } else {
-                    let noreplace = number == nr::RENAMEAT2 && e & 1 != 0;
-                    vfs.rename_at_as(
-                        from.base(),
-                        &from.name,
-                        to.base(),
-                        &to.name,
-                        noreplace,
-                        &task.fs_creds(),
-                    )
-                    .map_err(FsError::to_errno)?;
-                }
+                self.with_proc_view(task, || {
+                    if number == nr::LINKAT {
+                        vfs.link_at_bases_as(
+                            from.base(),
+                            &from.name,
+                            to.base(),
+                            &to.name,
+                            e & AT_SYMLINK_FOLLOW != 0,
+                            &task.fs_creds(),
+                        )
+                        .map(|_| ())
+                        .map_err(FsError::to_errno)
+                    } else {
+                        let noreplace = number == nr::RENAMEAT2 && e & 1 != 0;
+                        vfs.rename_at_as(
+                            from.base(),
+                            &from.name,
+                            to.base(),
+                            &to.name,
+                            noreplace,
+                            &task.fs_creds(),
+                        )
+                        .map_err(FsError::to_errno)
+                    }
+                })?;
                 0
             }
             nr::SYMLINKAT => {
                 let mem = task.memory.borrow();
                 let target = mem.string(a, 4096)?;
                 let name = task.path(b, &mem.string(c, 4096)?)?;
-                volume
-                    .vfs
-                    .symlink_as(name.base(), &target, &name.name, &task.fs_creds())
-                    .map_err(FsError::to_errno)?;
+                self.with_proc_view(task, || {
+                    volume
+                        .vfs
+                        .symlink_as(name.base(), &target, &name.name, &task.fs_creds())
+                        .map_err(FsError::to_errno)
+                })?;
                 0
             }
             nr::READLINKAT => {
@@ -284,30 +295,34 @@ impl Scheduler {
                     return Err(EPERM);
                 }
                 let target = task.path(-100isize as usize, &target)?;
-                task.vfs()
-                    .umount_existing_as(
-                        target.base(),
-                        &target.name,
-                        b & UMOUNT_NOFOLLOW != 0,
-                        &task.fs_creds(),
-                    )
-                    .map_err(FsError::to_errno)?;
+                self.with_proc_view(task, || {
+                    task.vfs()
+                        .umount_existing_as(
+                            target.base(),
+                            &target.name,
+                            b & UMOUNT_NOFOLLOW != 0,
+                            &task.fs_creds(),
+                        )
+                        .map_err(FsError::to_errno)
+                })?;
                 0
             }
             nr::MOUNT => {
-                mount_fs(task, a, b, c, d, e)?;
+                self.with_proc_view(task, || mount_fs(task, a, b, c, d, e))?;
                 0
             }
             nr::STATFS | nr::FSTATFS => {
                 let stats = if number == nr::FSTATFS {
-                    task.fds.get(a)?.fs_stats()?
+                    self.with_proc_view(task, || task.fds.get(a)?.fs_stats())?
                 } else {
                     let path =
                         task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
-                    volume
-                        .vfs
-                        .stats_as(path.base(), &path.name, &task.fs_creds())
-                        .map_err(FsError::to_errno)?
+                    self.with_proc_view(task, || {
+                        volume
+                            .vfs
+                            .stats_as(path.base(), &path.name, &task.fs_creds())
+                            .map_err(FsError::to_errno)
+                    })?
                 };
                 let words = [
                     stats.magic,
@@ -331,7 +346,7 @@ impl Scheduler {
                 0
             }
             nr::UTIMENSAT => {
-                set_file_times(task, a, b, c, d)?;
+                self.with_proc_view(task, || set_file_times(task, a, b, c, d))?;
                 0
             }
             nr::TRUNCATE => {
@@ -339,13 +354,15 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 let path = task.path(-100isize as usize, &task.memory.borrow().string(a, 4096)?)?;
-                let node = volume.open_at_as(
-                    path.base(),
-                    &path.name,
-                    OpenFlags::WRONLY,
-                    0,
-                    &task.fs_creds(),
-                )?;
+                let node = self.with_proc_view(task, || {
+                    volume.open_at_as(
+                        path.base(),
+                        &path.name,
+                        OpenFlags::WRONLY,
+                        0,
+                        &task.fs_creds(),
+                    )
+                })?;
                 check_fsize_truncate(task, &node, b as u64)?;
                 node.truncate(b as u64).map_err(FsError::to_errno)?;
                 task.files.mappings.truncated(&node, b as u64);
@@ -458,27 +475,30 @@ impl Scheduler {
             nr::FCHMODAT => {
                 // Linux fchmodat(dirfd, pathname, mode) 仅取 3 个参数，不含 flags。
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                let meta = volume.info_at_as(path.base(), &path.name, true, &task.fs_creds())?;
-                if volume
-                    .vfs
-                    .read_only_with_follow_as(path.base(), &path.name, true, &task.fs_creds())
-                    .map_err(FsError::to_errno)?
-                {
-                    return Err(EROFS);
-                }
-                let mut mode = c as u16;
-                if task.creds.euid != 0 {
-                    if meta.uid != task.creds.euid {
-                        return Err(EPERM);
+                self.with_proc_view(task, || {
+                    let meta =
+                        volume.info_at_as(path.base(), &path.name, true, &task.fs_creds())?;
+                    if volume
+                        .vfs
+                        .read_only_with_follow_as(path.base(), &path.name, true, &task.fs_creds())
+                        .map_err(FsError::to_errno)?
+                    {
+                        return Err(EROFS);
                     }
-                    if !task.creds.in_group(meta.gid) {
-                        mode &= !0o2000;
+                    let mut mode = c as u16;
+                    if task.creds.euid != 0 {
+                        if meta.uid != task.creds.euid {
+                            return Err(EPERM);
+                        }
+                        if !task.creds.in_group(meta.gid) {
+                            mode &= !0o2000;
+                        }
                     }
-                }
-                volume
-                    .vfs
-                    .set_mode_as(path.base(), &path.name, true, mode, &task.fs_creds())
-                    .map_err(FsError::to_errno)?;
+                    volume
+                        .vfs
+                        .set_mode_as(path.base(), &path.name, true, mode, &task.fs_creds())
+                        .map_err(FsError::to_errno)
+                })?;
                 0
             }
             nr::FCHMODAT2 => {
@@ -487,27 +507,30 @@ impl Scheduler {
                 }
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 let follow = d & 0x100 == 0;
-                let meta = volume.info_at_as(path.base(), &path.name, follow, &task.fs_creds())?;
-                if volume
-                    .vfs
-                    .read_only_with_follow_as(path.base(), &path.name, follow, &task.fs_creds())
-                    .map_err(FsError::to_errno)?
-                {
-                    return Err(EROFS);
-                }
-                let mut mode = c as u16;
-                if task.creds.euid != 0 {
-                    if meta.uid != task.creds.euid {
-                        return Err(EPERM);
+                self.with_proc_view(task, || {
+                    let meta =
+                        volume.info_at_as(path.base(), &path.name, follow, &task.fs_creds())?;
+                    if volume
+                        .vfs
+                        .read_only_with_follow_as(path.base(), &path.name, follow, &task.fs_creds())
+                        .map_err(FsError::to_errno)?
+                    {
+                        return Err(EROFS);
                     }
-                    if !task.creds.in_group(meta.gid) {
-                        mode &= !0o2000;
+                    let mut mode = c as u16;
+                    if task.creds.euid != 0 {
+                        if meta.uid != task.creds.euid {
+                            return Err(EPERM);
+                        }
+                        if !task.creds.in_group(meta.gid) {
+                            mode &= !0o2000;
+                        }
                     }
-                }
-                volume
-                    .vfs
-                    .set_mode_as(path.base(), &path.name, follow, mode, &task.fs_creds())
-                    .map_err(FsError::to_errno)?;
+                    volume
+                        .vfs
+                        .set_mode_as(path.base(), &path.name, follow, mode, &task.fs_creds())
+                        .map_err(FsError::to_errno)
+                })?;
                 0
             }
             nr::FCHOWN => {
@@ -550,20 +573,34 @@ impl Scheduler {
                 } else {
                     let path = task.path(a, &raw)?;
                     let follow = e & 0x100 == 0;
-                    let meta =
-                        volume.info_at_as(path.base(), &path.name, follow, &task.fs_creds())?;
-                    if volume
-                        .vfs
-                        .read_only_with_follow_as(path.base(), &path.name, follow, &task.fs_creds())
-                        .map_err(FsError::to_errno)?
-                    {
-                        return Err(EROFS);
-                    }
-                    check_chown_perm(task, &meta, uid, gid)?;
-                    volume
-                        .vfs
-                        .set_owner_as(path.base(), &path.name, follow, uid, gid, &task.fs_creds())
-                        .map_err(FsError::to_errno)?;
+                    self.with_proc_view(task, || {
+                        let meta =
+                            volume.info_at_as(path.base(), &path.name, follow, &task.fs_creds())?;
+                        if volume
+                            .vfs
+                            .read_only_with_follow_as(
+                                path.base(),
+                                &path.name,
+                                follow,
+                                &task.fs_creds(),
+                            )
+                            .map_err(FsError::to_errno)?
+                        {
+                            return Err(EROFS);
+                        }
+                        check_chown_perm(task, &meta, uid, gid)?;
+                        volume
+                            .vfs
+                            .set_owner_as(
+                                path.base(),
+                                &path.name,
+                                follow,
+                                uid,
+                                gid,
+                                &task.fs_creds(),
+                            )
+                            .map_err(FsError::to_errno)
+                    })?;
                 }
                 0
             }
@@ -707,49 +744,73 @@ impl Scheduler {
                 } else {
                     task.real_fs_creds()
                 };
-                let info = match self.with_proc_view(task, || {
+                match self.with_proc_view(task, || {
                     volume.vfs.stat_as(path.base(), &path.name, follow, &creds)
                 }) {
-                    Ok(meta) => meta,
+                    Ok(info) => {
+                        if c & usize::from(MAY_WRITE) != 0
+                            && info.kind.writes_filesystem_data()
+                            && self.with_proc_view(task, || {
+                                volume
+                                    .vfs
+                                    .read_only_with_follow_as(
+                                        path.base(),
+                                        &path.name,
+                                        follow,
+                                        &creds,
+                                    )
+                                    .map_err(FsError::to_errno)
+                            })?
+                        {
+                            return Err(EROFS);
+                        }
+                        creds
+                            .check_access(&info, (c & 7) as u8)
+                            .map_err(FsError::to_errno)?;
+                    }
                     Err(FsError::ExternalFd(pid, target_fd)) => {
                         let target_tgid = match pid {
                             None => task.tgid,
                             Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
                         };
                         let target = self.check_proc_ptrace_read(task, target_tgid)?;
-                        target.fds.get(target_fd).map_err(|_| ENOENT)?.metadata()?
+                        let orig = target.fds.get(target_fd).map_err(|_| ENOENT)?;
+                        if c & usize::from(MAY_EXEC) != 0 {
+                            return Err(EACCES);
+                        }
+                        if c & usize::from(super::MAY_READ) != 0 && !orig.can_read() {
+                            return Err(EACCES);
+                        }
+                        if c & usize::from(MAY_WRITE) != 0 && !orig.can_write() {
+                            return Err(EACCES);
+                        }
                     }
                     Err(err) => return Err(err.to_errno()),
-                };
-                if c & usize::from(MAY_WRITE) != 0
-                    && info.kind.writes_filesystem_data()
-                    && self.with_proc_view(task, || {
-                        volume
-                            .vfs
-                            .read_only_with_follow_as(path.base(), &path.name, follow, &creds)
-                            .map_err(FsError::to_errno)
-                    })?
-                {
-                    return Err(EROFS);
                 }
-                creds
-                    .check_access(&info, (c & 7) as u8)
-                    .map_err(FsError::to_errno)?;
                 0
             }
             nr::CHDIR => {
                 let path =
                     task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
-                let dir = self.with_proc_view(task, || {
-                    volume.open_at_as(
-                        path.base(),
-                        &path.name,
-                        OpenFlags::PATH | OpenFlags::DIRECTORY,
-                        0,
-                        &task.fs_creds(),
-                    )
+                let dir = self
+                    .with_proc_view(task, || {
+                        volume.open_at_as_fs_err(
+                            path.base(),
+                            &path.name,
+                            OpenFlags::PATH | OpenFlags::DIRECTORY,
+                            0,
+                            &task.fs_creds(),
+                        )
+                    })
+                    .map_err(|e| match e {
+                        FsError::ExternalFd(_, _) => ENOTDIR,
+                        other => other.to_errno(),
+                    })?;
+                let meta = self.with_proc_view(task, || {
+                    dir.check_open(OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                        .map_err(FsError::to_errno)?;
+                    dir.stat().map_err(FsError::to_errno)
                 })?;
-                let meta = self.with_proc_view(task, || dir.stat().map_err(FsError::to_errno))?;
                 task.fs_creds()
                     .check_access(&meta, MAY_EXEC)
                     .map_err(FsError::to_errno)?;
@@ -762,7 +823,11 @@ impl Scheduler {
                 if dir.kind() != NodeKind::Directory {
                     return Err(ENOTDIR);
                 }
-                let meta = self.with_proc_view(task, || dir.stat().map_err(FsError::to_errno))?;
+                let meta = self.with_proc_view(task, || {
+                    dir.check_open(OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                        .map_err(FsError::to_errno)?;
+                    dir.stat().map_err(FsError::to_errno)
+                })?;
                 task.fs_creds()
                     .check_access(&meta, MAY_EXEC)
                     .map_err(FsError::to_errno)?;
@@ -786,28 +851,15 @@ impl Scheduler {
                 }) {
                     Ok(new_fd) => new_fd,
                     Err(Ok(FsError::ExternalFd(pid, target_fd))) => {
-                        if c & 0x10000 != 0 {
-                            return Err(ENOTDIR);
-                        }
                         let target_tgid = match pid {
                             None => task.tgid,
                             Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
                         };
                         let target = self.check_proc_ptrace_read(task, target_tgid)?;
                         let orig = target.fds.get(target_fd).map_err(|_| ENOENT)?;
-                        if c & super::fd::O_PATH == 0 {
-                            let ok = match c & 3 {
-                                0 => orig.can_read(),
-                                1 => orig.can_write(),
-                                2 => orig.can_read() && orig.can_write(),
-                                _ => return Err(EINVAL),
-                            };
-                            if !ok {
-                                return Err(EACCES);
-                            }
-                        }
+                        let reopened = orig.reopen_proc_fd(c)?;
                         task.fds
-                            .install_existing(orig, c & super::fd::CLOEXEC != 0)?
+                            .install_existing(reopened, c & super::fd::CLOEXEC != 0)?
                     }
                     Err(Ok(fs_err)) => return Err(fs_err.to_errno()),
                     Err(Err(errno)) => return Err(errno),
@@ -837,7 +889,7 @@ impl Scheduler {
                 0
             }
             nr::GETDENTS64 => self.with_proc_view(task, || getdents(task, a, b, c))?,
-            nr::LSEEK => task.fds.get(a)?.seek(b as i64, c)?,
+            nr::LSEEK => self.with_proc_view(task, || task.fds.get(a)?.seek(b as i64, c))?,
             nr::READ | nr::WRITE => {
                 return io(
                     self,
@@ -1812,18 +1864,20 @@ impl Scheduler {
                 if argv.is_empty() {
                     argv.push(Vec::new());
                 }
-                let mut program = load_program(
-                    &volume,
-                    (
-                        target_volume.as_ref().unwrap_or(&volume),
-                        path.base(),
-                        &path.name,
-                    ),
-                    argv,
-                    &env,
-                    task.stack_limit.get()[0],
-                    (&task.creds, task.no_new_privs),
-                )?;
+                let mut program = self.with_proc_view(task, || {
+                    load_program(
+                        &volume,
+                        (
+                            target_volume.as_ref().unwrap_or(&volume),
+                            path.base(),
+                            &path.name,
+                        ),
+                        argv,
+                        &env,
+                        task.stack_limit.get()[0],
+                        (&task.creds, task.no_new_privs),
+                    )
+                })?;
                 program.memory.set_stack_limit(task.stack_limit.clone());
                 program.memory.set_rlimits(task.rlimits.clone());
                 program.memory.set_privileged(program.creds.euid == 0);

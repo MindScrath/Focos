@@ -963,6 +963,14 @@ fn proc_exposes_sys_constants_maps_and_fd_symlinks() {
             }
         }
 
+        fn check_pid_ptrace_read(&self, pid: Option<u64>) -> Result<(), FsError> {
+            match pid {
+                None | Some(42) => Ok(()),
+                Some(43) => Err(FsError::PermissionDenied),
+                _ => Err(FsError::NotFound),
+            }
+        }
+
         fn pid_fd_owner(&self, pid: Option<u64>) -> Option<(u32, u32)> {
             match pid {
                 None | Some(42) => Some((1000, 1000)),
@@ -998,6 +1006,13 @@ fn proc_exposes_sys_constants_maps_and_fd_symlinks() {
 
     assert!(read("/proc/self/maps", &user).contains("r-xp"));
     assert!(read("/proc/42/maps", &user).contains("r-xp"));
+    let maps43 = vfs.stat_as("/", "/proc/43/maps", true, &user).unwrap();
+    assert_eq!(maps43.size, 0);
+    assert_eq!(maps43.mode, 0o100444);
+    assert!(
+        vfs.open_as("/", "/proc/43/maps", OpenFlags::PATH, 0, &user)
+            .is_ok()
+    );
     assert_eq!(
         vfs.open_as("/", "/proc/43/maps", OpenFlags::RDONLY, 0, &user)
             .err(),

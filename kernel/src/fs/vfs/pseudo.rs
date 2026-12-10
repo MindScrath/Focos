@@ -589,6 +589,10 @@ pub trait ProcStateProvider: Send + Sync {
     ) -> Result<Option<super::MagicLinkTarget>, FsError> {
         Ok(None)
     }
+    /// 校验调用方是否具备对目标进程的 ptrace-read 权限（用于 `/proc/<pid>/{maps,fd}` 打开与进入）。
+    fn check_pid_ptrace_read(&self, _pid: Option<u64>) -> Result<(), FsError> {
+        Ok(())
+    }
     /// 返回 `/proc/{self,<pid>}/fd` 目录及其条目的属主 `(uid, gid)`（用于 `0500`/`0700` DAC 校验）。
     fn pid_fd_owner(&self, _pid: Option<u64>) -> Option<(u32, u32)> {
         None
@@ -639,7 +643,7 @@ impl ProcFs {
     }
 
     fn decode_fd_link_ino(ino: u64) -> Option<(Option<u64>, usize)> {
-        if ino & PROC_FD_LINK_TAG == 0 {
+        if (ino >> 48) != 1 {
             return None;
         }
         let payload = ino & !PROC_FD_LINK_TAG;
@@ -805,6 +809,26 @@ impl Filesystem for ProcFs {
                 return Err(FsError::NotFound);
             }
             let mut meta = Self::proc_meta(ino, NodeKind::Directory, 0o040500, 0);
+            if let Some((uid, gid)) = self.provider.pid_fd_owner(Some(pid)) {
+                meta.uid = uid;
+                meta.gid = gid;
+            }
+            return Ok(meta);
+        }
+        if ino == PROC_SELF_MAPS_INO {
+            let mut meta = Self::proc_meta(ino, NodeKind::RegularFile, 0o100444, 0);
+            if let Some((uid, gid)) = self.provider.pid_fd_owner(None) {
+                meta.uid = uid;
+                meta.gid = gid;
+            }
+            return Ok(meta);
+        }
+        if (PROC_PID_MAPS_BASE + 1..=PROC_PID_MAPS_BASE + PROC_PID_LIMIT).contains(&ino) {
+            let pid = ino - PROC_PID_MAPS_BASE;
+            if !self.provider.pid_exists(pid) {
+                return Err(FsError::NotFound);
+            }
+            let mut meta = Self::proc_meta(ino, NodeKind::RegularFile, 0o100444, 0);
             if let Some((uid, gid)) = self.provider.pid_fd_owner(Some(pid)) {
                 meta.uid = uid;
                 meta.gid = gid;
@@ -1130,6 +1154,23 @@ impl Filesystem for ProcFs {
             return Ok(None);
         };
         self.provider.pid_fd_magic_target(pid, fd)
+    }
+
+    fn on_open(&self, ino: u64, _flags: super::OpenFlags) -> Result<(), FsError> {
+        match ino {
+            PROC_SELF_MAPS_INO | PROC_SELF_FD_INO => self.provider.check_pid_ptrace_read(None),
+            ino if (PROC_PID_MAPS_BASE + 1..=PROC_PID_MAPS_BASE + PROC_PID_LIMIT)
+                .contains(&ino) =>
+            {
+                self.provider
+                    .check_pid_ptrace_read(Some(ino - PROC_PID_MAPS_BASE))
+            }
+            ino if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&ino) => {
+                self.provider
+                    .check_pid_ptrace_read(Some(ino - PROC_PID_FD_BASE))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn hard_link(&self, _target: u64, _parent: u64, _name: &str) -> Result<Metadata, FsError> {

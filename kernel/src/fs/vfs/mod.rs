@@ -334,6 +334,10 @@ pub trait Filesystem: Send + Sync {
     fn magic_link_target(&self, _ino: u64) -> Result<Option<MagicLinkTarget>, FsError> {
         Ok(None)
     }
+    /// 非 `O_PATH` 打开节点时的附加权限/状态校验（如 `/proc/<pid>/{maps,fd}` 的 ptrace-read 校验）。
+    fn on_open(&self, _ino: u64, _flags: OpenFlags) -> Result<(), FsError> {
+        Ok(())
+    }
     fn hard_link(&self, target: u64, parent: u64, name: &str) -> Result<Metadata, FsError>;
     /// 返回 `(unlinked_ino, requires_reap)`。
     fn unlink(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError>;
@@ -1953,10 +1957,7 @@ impl Vfs {
                 if creat_excl {
                     return Err(FsError::AlreadyExists);
                 }
-                if !path_only
-                    && flags.contains(OpenFlags::NOFOLLOW)
-                    && node.meta.kind == NodeKind::Symlink
-                {
+                if !path_only && node.meta.kind == NodeKind::Symlink {
                     return Err(FsError::TooManySymlinks);
                 }
                 // fs.protected_regular=1 也适用于 root 和只读 O_CREAT。
@@ -2048,6 +2049,9 @@ impl Vfs {
                 mask |= MAY_WRITE;
             }
             creds.check_access(&resolved.meta, mask)?;
+        }
+        if !path_only {
+            resolved.mount.fs.on_open(resolved.meta.ino, flags)?;
         }
         if flags.contains(OpenFlags::TRUNC)
             && writable
@@ -2980,6 +2984,12 @@ impl Vfs {
                             match magic {
                                 MagicLinkTarget::VfsNode(desc) => {
                                     let target_meta = desc.stat()?;
+                                    if is_last
+                                        && trailing_slash
+                                        && target_meta.kind != NodeKind::Directory
+                                    {
+                                        return Err(FsError::NotADirectory);
+                                    }
                                     cur = ResolvedNode {
                                         mount: desc.mount.clone(),
                                         meta: target_meta,

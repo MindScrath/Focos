@@ -252,9 +252,15 @@ impl Memory {
     /// 按 Linux `/proc/<pid>/maps` 格式导出当前地址空间的已映射与懒分配匿名区间。
     pub fn format_maps(&self) -> alloc::string::String {
         use core::fmt::Write;
-        let heap_start = self.heap_base & !(PAGE_SIZE - 1);
-        let heap_end = self.brk.next_multiple_of(PAGE_SIZE);
-        let has_heap = self.heap_base != 0 && self.brk > self.heap_base;
+        let heap_start = self
+            .heap_base
+            .checked_next_multiple_of(PAGE_SIZE)
+            .unwrap_or(usize::MAX);
+        let heap_end = self
+            .brk
+            .checked_next_multiple_of(PAGE_SIZE)
+            .unwrap_or(usize::MAX);
+        let has_heap = self.heap_base != 0 && self.brk > self.heap_base && heap_start < heap_end;
         let classify_anon = |start: usize, end: usize| -> alloc::string::String {
             if start >= STACK_LIMIT_BASE && end <= STACK_TOP {
                 alloc::string::String::from(" [stack]")
@@ -275,6 +281,7 @@ impl Memory {
             label: alloc::string::String,
         }
         let mut segs: Vec<Seg> = Vec::new();
+        let mut file_meta_cache: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
         for (&vpn, page) in self.pages.borrow().range(..VirtAddr(SIGNAL_RETURN).floor()) {
             let start = vpn.start_addr().0;
             let end = start + PAGE_SIZE;
@@ -285,7 +292,10 @@ impl Memory {
             let (file_offset, dev, ino, label) = match &page.frame {
                 PageFrame::Shared { page: fp, .. } | PageFrame::FilePrivate { page: fp, .. } => {
                     let file = fp.file();
-                    let (dev, ino) = file.stat().map_or((0, file.ino()), |m| (m.dev, m.ino));
+                    let file_key = alloc::sync::Arc::as_ptr(&file) as usize;
+                    let (dev, ino) = *file_meta_cache
+                        .entry(file_key)
+                        .or_insert_with(|| file.stat().map_or((0, file.ino()), |m| (m.dev, m.ino)));
                     let path = file.path_hint();
                     let label = if path.is_empty() {
                         alloc::string::String::new()
@@ -310,36 +320,58 @@ impl Memory {
             });
         }
         for area in self.lazy_anon.borrow().iter() {
-            let start = area.range.start;
-            let end = area.range.end;
-            segs.push(Seg {
-                start,
-                end,
-                flags: area.flags,
-                shared: false,
-                file_offset: 0,
-                dev: 0,
-                ino: 0,
-                label: classify_anon(start, end),
-            });
+            let mut cuts = [
+                area.range.start,
+                area.range.end,
+                STACK_LIMIT_BASE,
+                STACK_TOP,
+                if has_heap {
+                    heap_start
+                } else {
+                    area.range.start
+                },
+                if has_heap { heap_end } else { area.range.start },
+            ];
+            cuts.sort_unstable();
+            for pair in cuts.windows(2) {
+                let s = pair[0].max(area.range.start);
+                let e = pair[1].min(area.range.end);
+                if s >= e {
+                    continue;
+                }
+                segs.push(Seg {
+                    start: s,
+                    end: e,
+                    flags: area.flags,
+                    shared: false,
+                    file_offset: 0,
+                    dev: 0,
+                    ino: 0,
+                    label: classify_anon(s, e),
+                });
+            }
         }
         segs.sort_unstable_by_key(|s| s.start);
         let mut merged: Vec<Seg> = Vec::new();
         for seg in segs {
-            if let Some(last) = merged.last_mut()
-                && last.end == seg.start
-                && last.flags == seg.flags
-                && last.shared == seg.shared
-                && last.dev == seg.dev
-                && last.ino == seg.ino
-                && last.label == seg.label
-                && (last.ino == 0
-                    || last
-                        .file_offset
-                        .saturating_add((last.end - last.start) as u64)
-                        == seg.file_offset)
-            {
-                last.end = seg.end;
+            let can_merge = if let Some(last) = merged.last() {
+                last.end == seg.start
+                    && last.flags == seg.flags
+                    && last.shared == seg.shared
+                    && last.dev == seg.dev
+                    && last.ino == seg.ino
+                    && last.label == seg.label
+                    && !(last.shared && last.ino == 0)
+                    && (last.ino == 0
+                        || last
+                            .file_offset
+                            .saturating_add((last.end - last.start) as u64)
+                            == seg.file_offset)
+            } else {
+                false
+            };
+            if can_merge {
+                merged.last_mut().unwrap().end = seg.end;
             } else {
                 merged.push(seg);
             }
@@ -362,8 +394,8 @@ impl Memory {
                 '-'
             };
             let s = if seg.shared { 's' } else { 'p' };
-            let major = (seg.dev >> 8) & 0xff;
-            let minor = seg.dev & 0xff;
+            let major = ((seg.dev >> 8) & 0xfff) | ((seg.dev >> 32) & !0xfff);
+            let minor = (seg.dev & 0xff) | ((seg.dev >> 12) & !0xff);
             let _ = writeln!(
                 out,
                 "{:012x}-{:012x} {r}{w}{x}{s} {:08x} {major:02x}:{minor:02x} {}{}",

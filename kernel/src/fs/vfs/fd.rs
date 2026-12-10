@@ -231,6 +231,10 @@ impl OpenFileDescription {
         self.mount.fs.read_symlink(self.ino)
     }
 
+    pub fn check_open(&self, flags: OpenFlags) -> Result<(), FsError> {
+        self.mount.fs.on_open(self.ino, flags)
+    }
+
     /// 定位读写供文件映射使用，保持文件描述符共享偏移不变。
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         if !self.readable() {

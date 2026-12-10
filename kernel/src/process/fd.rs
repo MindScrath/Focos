@@ -35,8 +35,8 @@ struct Pipe {
     ino: u64,
     bytes: VecDeque<u8>,
     capacity: usize,
-    reader: bool,
-    writer: bool,
+    readers: usize,
+    writers: usize,
     read_gen: u64,
     write_gen: u64,
     hup_err_gen: u64,
@@ -606,9 +606,20 @@ impl Epoll {
     }
 }
 
+#[derive(Clone)]
+enum NonVfsObj {
+    ReadPipe(Rc<RefCell<Pipe>>),
+    WritePipe(Rc<RefCell<Pipe>>),
+    SocketPair(Rc<RefCell<Pipe>>),
+    EventFd(Rc<RefCell<EventFd>>),
+    TimerFd(Rc<RefCell<TimerFd>>),
+    Epoll(Rc<RefCell<Epoll>>),
+}
+
 enum Kind {
     Node(Arc<OpenFileDescription>),
     PathOnly(Arc<OpenFileDescription>),
+    NonVfsPath(NonVfsObj),
     ReadPipe(Rc<RefCell<Pipe>>),
     WritePipe(Rc<RefCell<Pipe>>),
     SocketPair {
@@ -631,28 +642,36 @@ impl Drop for OpenFile {
         match &self.kind {
             Kind::ReadPipe(p) => {
                 let mut p = p.borrow_mut();
-                p.reader = false;
-                p.write_gen = p.write_gen.wrapping_add(1);
-                p.hup_err_gen = p.hup_err_gen.wrapping_add(1);
+                p.readers = p.readers.saturating_sub(1);
+                if p.readers == 0 {
+                    p.write_gen = p.write_gen.wrapping_add(1);
+                    p.hup_err_gen = p.hup_err_gen.wrapping_add(1);
+                }
             }
             Kind::WritePipe(p) => {
                 let mut p = p.borrow_mut();
-                p.writer = false;
-                p.read_gen = p.read_gen.wrapping_add(1);
-                p.hup_err_gen = p.hup_err_gen.wrapping_add(1);
+                p.writers = p.writers.saturating_sub(1);
+                if p.writers == 0 {
+                    p.read_gen = p.read_gen.wrapping_add(1);
+                    p.hup_err_gen = p.hup_err_gen.wrapping_add(1);
+                }
             }
             Kind::SocketPair { rx, tx } => {
                 {
                     let mut r = rx.borrow_mut();
-                    r.reader = false;
-                    r.write_gen = r.write_gen.wrapping_add(1);
-                    r.hup_err_gen = r.hup_err_gen.wrapping_add(1);
+                    r.readers = r.readers.saturating_sub(1);
+                    if r.readers == 0 {
+                        r.write_gen = r.write_gen.wrapping_add(1);
+                        r.hup_err_gen = r.hup_err_gen.wrapping_add(1);
+                    }
                 }
                 {
                     let mut t = tx.borrow_mut();
-                    t.writer = false;
-                    t.read_gen = t.read_gen.wrapping_add(1);
-                    t.hup_err_gen = t.hup_err_gen.wrapping_add(1);
+                    t.writers = t.writers.saturating_sub(1);
+                    if t.writers == 0 {
+                        t.read_gen = t.read_gen.wrapping_add(1);
+                        t.hup_err_gen = t.hup_err_gen.wrapping_add(1);
+                    }
                 }
             }
             _ => {}
@@ -664,21 +683,111 @@ impl OpenFile {
     pub fn can_read(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.readable(),
-            Kind::ReadPipe(_) | Kind::SocketPair { .. } | Kind::EventFd(_) | Kind::TimerFd(_) => {
-                true
-            }
-            Kind::WritePipe(_) | Kind::PathOnly(_) | Kind::Epoll(_) => false,
+            Kind::ReadPipe(_) | Kind::SocketPair { .. } | Kind::TimerFd(_) => true,
+            Kind::EventFd(_) => matches!(self.flags() & 3, 0 | 2),
+            Kind::WritePipe(_) | Kind::PathOnly(_) | Kind::NonVfsPath(_) | Kind::Epoll(_) => false,
         }
     }
     pub fn can_write(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.writable(),
-            Kind::WritePipe(_) | Kind::SocketPair { .. } | Kind::EventFd(_) => true,
-            Kind::ReadPipe(_) | Kind::PathOnly(_) | Kind::TimerFd(_) | Kind::Epoll(_) => false,
+            Kind::WritePipe(_) | Kind::SocketPair { .. } => true,
+            Kind::EventFd(_) => matches!(self.flags() & 3, 1 | 2),
+            Kind::ReadPipe(_)
+            | Kind::PathOnly(_)
+            | Kind::NonVfsPath(_)
+            | Kind::TimerFd(_)
+            | Kind::Epoll(_) => false,
         }
     }
     pub fn is_path_only(&self) -> bool {
-        matches!(self.kind, Kind::PathOnly(_))
+        matches!(self.kind, Kind::PathOnly(_) | Kind::NonVfsPath(_))
+    }
+    pub fn reopen_proc_fd(&self, flags: usize) -> Result<Rc<Self>> {
+        const CREAT: usize = 0x40;
+        const EXCL: usize = 0x80;
+        const TRUNC: usize = 0x200;
+        const DIRECTORY: usize = 0x10000;
+        const NOFOLLOW: usize = 0x20000;
+        const LARGEFILE: usize = 0x8000;
+        const NOCTTY: usize = 0x100;
+        if flags
+            & !(3
+                | CREAT
+                | EXCL
+                | TRUNC
+                | APPEND
+                | DIRECTORY
+                | NOFOLLOW
+                | CLOEXEC
+                | NONBLOCK
+                | LARGEFILE
+                | NOCTTY
+                | O_PATH)
+            != 0
+        {
+            return Err(EOPNOTSUPP);
+        }
+        if flags & DIRECTORY != 0 {
+            return Err(ENOTDIR);
+        }
+        let obj = match &self.kind {
+            Kind::ReadPipe(p) => NonVfsObj::ReadPipe(p.clone()),
+            Kind::WritePipe(p) => NonVfsObj::WritePipe(p.clone()),
+            Kind::SocketPair { rx, .. } => NonVfsObj::SocketPair(rx.clone()),
+            Kind::EventFd(e) => NonVfsObj::EventFd(e.clone()),
+            Kind::TimerFd(t) => NonVfsObj::TimerFd(t.clone()),
+            Kind::Epoll(e) => NonVfsObj::Epoll(e.clone()),
+            Kind::NonVfsPath(o) => o.clone(),
+            Kind::Node(_) | Kind::PathOnly(_) => return Err(ENOENT),
+        };
+        if flags & O_PATH != 0 {
+            let keep = flags & (O_PATH | DIRECTORY | NOFOLLOW);
+            return Ok(Self::new(Kind::NonVfsPath(obj), self.mode, keep));
+        }
+        let acc = flags & 3;
+        if acc == 3 {
+            return Err(EINVAL);
+        }
+        let keep = flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY);
+        match obj {
+            NonVfsObj::SocketPair(_) => Err(ENXIO),
+            NonVfsObj::ReadPipe(p) => {
+                if acc != 0 {
+                    return Err(EACCES);
+                }
+                p.borrow_mut().readers += 1;
+                Ok(Self::new(Kind::ReadPipe(p), self.mode, keep))
+            }
+            NonVfsObj::WritePipe(p) => {
+                if acc != 1 {
+                    return Err(EACCES);
+                }
+                p.borrow_mut().writers += 1;
+                Ok(Self::new(Kind::WritePipe(p), self.mode, keep))
+            }
+            NonVfsObj::EventFd(e) => {
+                if !self.is_path_only() {
+                    let ok = match acc {
+                        0 => self.can_read(),
+                        1 => self.can_write(),
+                        2 => self.can_read() && self.can_write(),
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(EACCES);
+                    }
+                }
+                Ok(Self::new(Kind::EventFd(e), self.mode, keep))
+            }
+            NonVfsObj::TimerFd(t) => {
+                if acc != 0 {
+                    return Err(EACCES);
+                }
+                Ok(Self::new(Kind::TimerFd(t), self.mode, keep))
+            }
+            NonVfsObj::Epoll(_) => Err(EACCES),
+        }
     }
     pub fn is_eventfd(&self) -> bool {
         matches!(self.kind, Kind::EventFd(_))
@@ -701,7 +810,7 @@ impl OpenFile {
                     | NodeKind::BlockDevice
                     | NodeKind::Symlink
             ),
-            Kind::PathOnly(_) => false,
+            Kind::PathOnly(_) | Kind::NonVfsPath(_) => false,
             Kind::ReadPipe(_)
             | Kind::WritePipe(_)
             | Kind::SocketPair { .. }
@@ -713,6 +822,9 @@ impl OpenFile {
     pub fn check_io_request(&self, write: bool, len: usize) -> Result<()> {
         match &self.kind {
             Kind::EventFd(_) => {
+                if (write && !self.can_write()) || (!write && !self.can_read()) {
+                    return Err(EBADF);
+                }
                 if len < 8 {
                     return Err(EINVAL);
                 }
@@ -723,7 +835,7 @@ impl OpenFile {
                 }
             }
             Kind::Epoll(_) => return Err(EINVAL),
-            Kind::PathOnly(_) => return Err(EBADF),
+            Kind::PathOnly(_) | Kind::NonVfsPath(_) => return Err(EBADF),
             Kind::ReadPipe(_) if write => return Err(EBADF),
             Kind::WritePipe(_) if !write => return Err(EBADF),
             _ => {}
@@ -775,11 +887,23 @@ impl OpenFile {
     pub fn proc_fd_target(&self) -> alloc::string::String {
         match &self.kind {
             Kind::Node(f) | Kind::PathOnly(f) => alloc::string::String::from(f.path_hint()),
-            Kind::ReadPipe(p) | Kind::WritePipe(p) => alloc::format!("pipe:[{}]", p.borrow().ino),
-            Kind::SocketPair { rx, .. } => alloc::format!("socket:[{}]", rx.borrow().ino),
-            Kind::EventFd(_) => alloc::string::String::from("anon_inode:[eventfd]"),
-            Kind::TimerFd(_) => alloc::string::String::from("anon_inode:[timerfd]"),
-            Kind::Epoll(_) => alloc::string::String::from("anon_inode:[eventpoll]"),
+            Kind::ReadPipe(p)
+            | Kind::WritePipe(p)
+            | Kind::NonVfsPath(NonVfsObj::ReadPipe(p) | NonVfsObj::WritePipe(p)) => {
+                alloc::format!("pipe:[{}]", p.borrow().ino)
+            }
+            Kind::SocketPair { rx, .. } | Kind::NonVfsPath(NonVfsObj::SocketPair(rx)) => {
+                alloc::format!("socket:[{}]", rx.borrow().ino)
+            }
+            Kind::EventFd(_) | Kind::NonVfsPath(NonVfsObj::EventFd(_)) => {
+                alloc::string::String::from("anon_inode:[eventfd]")
+            }
+            Kind::TimerFd(_) | Kind::NonVfsPath(NonVfsObj::TimerFd(_)) => {
+                alloc::string::String::from("anon_inode:[timerfd]")
+            }
+            Kind::Epoll(_) | Kind::NonVfsPath(NonVfsObj::Epoll(_)) => {
+                alloc::string::String::from("anon_inode:[eventpoll]")
+            }
         }
     }
     pub fn pipe_space(&self) -> Option<Result<usize>> {
@@ -788,7 +912,7 @@ impl OpenFile {
             _ => return None,
         };
         let p = pipe.borrow();
-        Some(if p.reader {
+        Some(if p.readers > 0 {
             Ok(p.capacity.saturating_sub(p.bytes.len()))
         } else {
             Err(EPIPE)
@@ -844,20 +968,20 @@ impl OpenFile {
             },
             Kind::ReadPipe(pipe) => {
                 let p = pipe.borrow();
-                (if p.bytes.is_empty() { 0 } else { read }) | (if p.writer { 0 } else { HUP })
+                (if p.bytes.is_empty() { 0 } else { read }) | (if p.writers > 0 { 0 } else { HUP })
             }
             Kind::WritePipe(pipe) => {
                 let p = pipe.borrow();
                 (if p.bytes.len() < p.capacity { write } else { 0 })
-                    | (if p.reader { 0 } else { ERR })
+                    | (if p.readers > 0 { 0 } else { ERR })
             }
             Kind::SocketPair { rx, tx } => {
                 let r = rx.borrow();
                 let t = tx.borrow();
                 (if r.bytes.is_empty() { 0 } else { read })
-                    | (if r.writer { 0 } else { HUP })
+                    | (if r.writers > 0 { 0 } else { HUP })
                     | (if t.bytes.len() < t.capacity { write } else { 0 })
-                    | (if t.reader { 0 } else { ERR })
+                    | (if t.readers > 0 { 0 } else { ERR })
             }
             Kind::EventFd(ev) => {
                 let e = ev.borrow();
@@ -876,7 +1000,7 @@ impl OpenFile {
                     0
                 }
             }
-            Kind::PathOnly(_) => 0,
+            Kind::PathOnly(_) | Kind::NonVfsPath(_) => 0,
         };
         available & (requested | HUP | ERR)
     }
@@ -929,11 +1053,11 @@ impl OpenFile {
         }
         let src = src_p.borrow();
         let mut out = dst_p.borrow_mut();
-        if !out.reader {
+        if out.readers == 0 {
             return Err(EPIPE);
         }
         if src.bytes.is_empty() {
-            return if src.writer { Err(EAGAIN) } else { Ok(0) };
+            return if src.writers > 0 { Err(EAGAIN) } else { Ok(0) };
         }
         let space = out.capacity.saturating_sub(out.bytes.len());
         if space == 0 {
@@ -955,7 +1079,7 @@ impl OpenFile {
             _ => return Err(EBADF),
         };
         let p = pipe.borrow();
-        if p.bytes.is_empty() && p.writer && !dst.is_empty() {
+        if p.bytes.is_empty() && p.writers > 0 && !dst.is_empty() {
             return Err(EAGAIN);
         }
         let n = dst.len().min(p.bytes.len());
@@ -985,7 +1109,7 @@ impl OpenFile {
             Kind::Node(f) => !f.readable() || f.console_io().is_none_or(|c| c.read_ready()),
             Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => {
                 let p = p.borrow();
-                !p.bytes.is_empty() || !p.writer
+                !p.bytes.is_empty() || p.writers == 0
             }
             Kind::EventFd(ev) => ev.borrow().count > 0,
             Kind::TimerFd(tf) => {
@@ -1001,7 +1125,7 @@ impl OpenFile {
             Kind::Node(f) => f.read(dst).map_err(FsError::to_errno),
             Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => {
                 let mut p = p.borrow_mut();
-                if p.bytes.is_empty() && p.writer && !dst.is_empty() {
+                if p.bytes.is_empty() && p.writers > 0 && !dst.is_empty() {
                     return Err(EAGAIN);
                 }
                 let n = dst.len().min(p.bytes.len());
@@ -1014,6 +1138,9 @@ impl OpenFile {
                 Ok(n)
             }
             Kind::EventFd(ev) => {
+                if !self.can_read() {
+                    return Err(EBADF);
+                }
                 if dst.len() < 8 {
                     return Err(EINVAL);
                 }
@@ -1055,7 +1182,7 @@ impl OpenFile {
                 .map_err(FsError::to_errno),
             Kind::WritePipe(p) | Kind::SocketPair { tx: p, .. } => {
                 let mut p = p.borrow_mut();
-                if !p.reader && !data.is_empty() {
+                if p.readers == 0 && !data.is_empty() {
                     return Err(EPIPE);
                 }
                 let n = p.capacity.saturating_sub(p.bytes.len()).min(data.len());
@@ -1069,6 +1196,9 @@ impl OpenFile {
                 Ok(n)
             }
             Kind::EventFd(ev) => {
+                if !self.can_write() {
+                    return Err(EBADF);
+                }
                 if data.len() != 8 {
                     return Err(EINVAL);
                 }
@@ -1125,7 +1255,7 @@ impl OpenFile {
     pub fn node(&self) -> Result<&Arc<OpenFileDescription>> {
         match &self.kind {
             Kind::Node(f) => Ok(f),
-            Kind::PathOnly(_) => Err(EBADF),
+            Kind::PathOnly(_) | Kind::NonVfsPath(_) => Err(EBADF),
             _ => Err(ENODEV),
         }
     }
@@ -1140,22 +1270,43 @@ impl OpenFile {
         use crate::fs::FsStats;
         match &self.kind {
             Kind::Node(f) | Kind::PathOnly(f) => f.stats().map_err(FsError::to_errno),
-            Kind::ReadPipe(_) | Kind::WritePipe(_) => Ok(FsStats::pseudo(0x50495045, 4, false)),
-            Kind::SocketPair { .. } => Ok(FsStats::pseudo(0x534f434b, 7, false)),
-            Kind::EventFd(_) | Kind::TimerFd(_) | Kind::Epoll(_) => {
-                Ok(FsStats::pseudo(0x0904_1934, 9, false))
+            Kind::ReadPipe(_)
+            | Kind::WritePipe(_)
+            | Kind::NonVfsPath(NonVfsObj::ReadPipe(_) | NonVfsObj::WritePipe(_)) => {
+                Ok(FsStats::pseudo(0x50495045, 4, false))
             }
+            Kind::SocketPair { .. } | Kind::NonVfsPath(NonVfsObj::SocketPair(_)) => {
+                Ok(FsStats::pseudo(0x534f434b, 7, false))
+            }
+            Kind::EventFd(_)
+            | Kind::TimerFd(_)
+            | Kind::Epoll(_)
+            | Kind::NonVfsPath(
+                NonVfsObj::EventFd(_) | NonVfsObj::TimerFd(_) | NonVfsObj::Epoll(_),
+            ) => Ok(FsStats::pseudo(0x0904_1934, 9, false)),
         }
     }
 
     pub fn metadata(&self) -> Result<Metadata> {
         let (dev, ino, kind) = match &self.kind {
             Kind::Node(f) | Kind::PathOnly(f) => return f.stat().map_err(FsError::to_errno),
-            Kind::ReadPipe(p) | Kind::WritePipe(p) => (4, p.borrow().ino, NodeKind::Fifo),
-            Kind::SocketPair { rx, .. } => (7, rx.borrow().ino, NodeKind::Socket),
-            Kind::EventFd(e) => (9, e.borrow().ino, NodeKind::CharDevice),
-            Kind::TimerFd(t) => (9, t.borrow().ino, NodeKind::CharDevice),
-            Kind::Epoll(e) => (9, e.borrow().ino, NodeKind::CharDevice),
+            Kind::ReadPipe(p)
+            | Kind::WritePipe(p)
+            | Kind::NonVfsPath(NonVfsObj::ReadPipe(p) | NonVfsObj::WritePipe(p)) => {
+                (4, p.borrow().ino, NodeKind::Fifo)
+            }
+            Kind::SocketPair { rx, .. } | Kind::NonVfsPath(NonVfsObj::SocketPair(rx)) => {
+                (7, rx.borrow().ino, NodeKind::Socket)
+            }
+            Kind::EventFd(e) | Kind::NonVfsPath(NonVfsObj::EventFd(e)) => {
+                (9, e.borrow().ino, NodeKind::CharDevice)
+            }
+            Kind::TimerFd(t) | Kind::NonVfsPath(NonVfsObj::TimerFd(t)) => {
+                (9, t.borrow().ino, NodeKind::CharDevice)
+            }
+            Kind::Epoll(e) | Kind::NonVfsPath(NonVfsObj::Epoll(e)) => {
+                (9, e.borrow().ino, NodeKind::CharDevice)
+            }
         };
         Ok(Metadata {
             dev,
@@ -1329,6 +1480,9 @@ impl Fds {
             }
             3 => Ok(file.flags()),
             4 => {
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
                 file.set_flags(arg);
                 Ok(0)
             }
@@ -1438,8 +1592,8 @@ impl Fds {
             ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
             bytes,
             capacity: PIPE_BUF,
-            reader: true,
-            writer: true,
+            readers: 1,
+            writers: 1,
             read_gen: 0,
             write_gen: 0,
             hup_err_gen: 0,
@@ -1472,8 +1626,8 @@ impl Fds {
                 ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
                 bytes,
                 capacity: PIPE_BUF,
-                reader: true,
-                writer: true,
+                readers: 1,
+                writers: 1,
                 read_gen: 0,
                 write_gen: 0,
                 hup_err_gen: 0,
@@ -1577,8 +1731,7 @@ impl Fds {
             }
         }
         let node = fs
-            .vfs
-            .open_as(base, path, options, mode as u16 & 0o7777, creds)
+            .open_at_as_fs_err(base, path, options, mode as u16 & 0o7777, creds)
             .map_err(Ok)?;
         let (kind, keep) = if path_only {
             (
