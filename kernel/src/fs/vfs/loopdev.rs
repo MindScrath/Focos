@@ -962,4 +962,162 @@ mod tests {
         vfs.umount("/mnt").unwrap();
         assert!(!loop0.is_bound()); // 卸载后自动解绑，且不触发 op_lock 死锁
     }
+
+    #[test]
+    fn loop_implicit_unmount_failure_keeps_backing_until_retry_succeeds() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailOnceUnmountFs {
+            inner: TmpFs,
+            fail: Arc<AtomicBool>,
+        }
+
+        impl crate::fs::Filesystem for FailOnceUnmountFs {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+            fn root_inode(&self) -> u64 {
+                self.inner.root_inode()
+            }
+            fn stat(&self, ino: u64) -> Result<crate::fs::Metadata, FsError> {
+                self.inner.stat(ino)
+            }
+            fn lookup(
+                &self,
+                parent: u64,
+                name: &str,
+            ) -> Result<Option<crate::fs::Metadata>, FsError> {
+                self.inner.lookup(parent, name)
+            }
+            fn read_dir(&self, dir_ino: u64) -> Result<Vec<crate::fs::DirEntry>, FsError> {
+                self.inner.read_dir(dir_ino)
+            }
+            fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+                self.inner.read_at(ino, offset, buf)
+            }
+            fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+                self.inner.write_at(ino, offset, data)
+            }
+            fn truncate(&self, ino: u64, size: u64) -> Result<(), FsError> {
+                self.inner.truncate(ino, size)
+            }
+            fn create_file(
+                &self,
+                parent: u64,
+                name: &str,
+                mode: u16,
+            ) -> Result<crate::fs::Metadata, FsError> {
+                self.inner.create_file(parent, name, mode)
+            }
+            fn create_dir(
+                &self,
+                parent: u64,
+                name: &str,
+                mode: u16,
+            ) -> Result<crate::fs::Metadata, FsError> {
+                self.inner.create_dir(parent, name, mode)
+            }
+            fn create_symlink(
+                &self,
+                parent: u64,
+                name: &str,
+                target: &str,
+            ) -> Result<crate::fs::Metadata, FsError> {
+                self.inner.create_symlink(parent, name, target)
+            }
+            fn read_symlink(&self, ino: u64) -> Result<alloc::string::String, FsError> {
+                self.inner.read_symlink(ino)
+            }
+            fn hard_link(
+                &self,
+                target: u64,
+                parent: u64,
+                name: &str,
+            ) -> Result<crate::fs::Metadata, FsError> {
+                self.inner.hard_link(target, parent, name)
+            }
+            fn unlink(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+                self.inner.unlink(parent, name)
+            }
+            fn rmdir(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+                self.inner.rmdir(parent, name)
+            }
+            fn reap_unlinked(&self, ino: u64) -> Result<(), FsError> {
+                self.inner.reap_unlinked(ino)
+            }
+            fn rename(
+                &self,
+                old_parent: u64,
+                old_name: &str,
+                new_parent: u64,
+                new_name: &str,
+            ) -> Result<Option<(u64, bool)>, FsError> {
+                self.inner
+                    .rename(old_parent, old_name, new_parent, new_name)
+            }
+            fn sync(&self) -> Result<(), FsError> {
+                self.inner.sync()
+            }
+            fn unmount(&self) -> Result<(), FsError> {
+                if self.fail.load(Ordering::Relaxed) {
+                    Err(FsError::Io)
+                } else {
+                    self.inner.unmount()
+                }
+            }
+        }
+
+        let clock = FsClock::new(|| (1_700_000_000, 0));
+        let vfs = Vfs::with_clock(Arc::new(TmpFs::with_clock(1, clock)), clock);
+        vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
+            .unwrap();
+        vfs.mkdir("/", "/mnt", 0o755).unwrap();
+        let img = vfs
+            .open("/", "/retry.img", OpenFlags::RDWR | OpenFlags::CREAT, 0o600)
+            .unwrap();
+        img.truncate(4096).unwrap();
+
+        let loop_fd = vfs.open("/", "/dev/loop0", OpenFlags::RDWR, 0).unwrap();
+        let loop0 = loop_fd.loop_device().unwrap();
+        let mut cfg = LoopConfig::default();
+        cfg.info.lo_flags = LO_FLAGS_AUTOCLEAR;
+        loop0
+            .configure(img.clone(), false, false, "/retry.img", &cfg)
+            .unwrap();
+        vfs.register_loop_autoclear(loop_fd.identity().0, loop_fd.identity().1, &loop0);
+
+        // 在独立子命名空间挂载，并在关闭 loop_fd 后直接销毁子命名空间触发隐式 Mount::drop。
+        let fail = Arc::new(AtomicBool::new(true));
+        let child_ns = vfs.clone_namespace();
+        let fs = Arc::new(FailOnceUnmountFs {
+            inner: TmpFs::with_clock(99, clock),
+            fail: fail.clone(),
+        });
+        child_ns
+            .mount_existing_with_flags_as(
+                "/",
+                "/mnt",
+                Some(loop0.dev_key()),
+                false,
+                false,
+                || Ok(fs),
+                &crate::fs::FsCreds::root(),
+            )
+            .unwrap();
+        drop(loop_fd);
+        drop(child_ns);
+
+        // 隐式卸载返回 I/O 错误时：不得提前解绑底层文件，且设备仍登记为占用直到重试成功。
+        assert!(loop0.is_bound());
+        assert!(vfs.is_backing_dev_mounted(loop0.dev_key()));
+        assert_eq!(vfs.sync_all(), Err(FsError::Io));
+        assert!(loop0.is_bound());
+        assert!(vfs.is_backing_dev_mounted(loop0.dev_key()));
+
+        // I/O 恢复后重试 sync_all()：完成延迟卸载、释放设备占用并自动解绑 AUTOCLEAR。
+        fail.store(false, Ordering::Relaxed);
+        vfs.sync_all().unwrap();
+        assert!(!vfs.is_backing_dev_mounted(loop0.dev_key()));
+        assert!(!loop0.is_bound());
+    }
 }

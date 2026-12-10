@@ -437,22 +437,6 @@ impl Mount {
         decrement_mount_count(&mut core.active_fs_mounts.lock(), self.fs_key)
     }
 
-    fn release_backing_devices(&self, core: &SharedVfsCore) {
-        // Bind 挂载不登记新设备，原设备仍由同一个文件系统实例占用。
-        let mut released_devs = Vec::new();
-        core.active_backing_devices.lock().retain(|&dev, fs_key| {
-            if *fs_key == self.fs_key {
-                released_devs.push(dev);
-                false
-            } else {
-                true
-            }
-        });
-        for dev in released_devs {
-            core.queue_autoclear_if_idle(dev);
-        }
-    }
-
     fn release_root(&self, core: &SharedVfsCore) {
         if self.pins_root {
             core.release_open_inode_locked(self.fs_key, self.root_ino, &self.fs);
@@ -548,22 +532,29 @@ impl Drop for Mount {
         if let Some(core) = self.core.upgrade() {
             if self.unmounted_explicitly.load(Ordering::Relaxed) {
                 if self.unregister_mount_count(&core) {
-                    self.release_backing_devices(&core);
+                    core.release_backing_devices_for_fs(self.fs_key);
                 }
                 return;
             }
             {
                 let _op = core.op_lock.lock();
                 self.release_root(&core);
-                if self.unregister_mount_count(&core)
-                    && core.reap_pending_locked(Some(self.fs_key)).is_ok()
-                {
-                    // 启动根盘由传入 Vfs::with_clock 的调用方负责显式卸载。
-                    if self.attachment != MountAttachment::Root {
-                        let _ = self.fs.unmount();
+                if self.unregister_mount_count(&core) {
+                    if self.attachment == MountAttachment::Root {
+                        // 启动根盘由传入 Vfs::with_clock 的调用方负责显式卸载。
+                        let _ = core.reap_pending_locked(Some(self.fs_key));
+                        core.release_backing_devices_for_fs(self.fs_key);
+                    } else if core.reap_pending_locked(Some(self.fs_key)).is_ok()
+                        && self.fs.unmount().is_ok()
+                    {
+                        // 仅在孤儿回收与后端卸载均成功后释放底层设备并入队 AUTOCLEAR。
+                        core.release_backing_devices_for_fs(self.fs_key);
+                    } else {
+                        // 回收或卸载失败：保留底层设备占用并登记待重试卸载，避免丢失未刷盘数据或泄露占用态。
+                        core.pending_unmounts
+                            .lock()
+                            .insert(self.fs_key, self.fs.clone());
                     }
-                    // 仅在文件系统卸载完成后再释放底层设备并入队 AUTOCLEAR。
-                    self.release_backing_devices(&core);
                 }
             }
             core.drain_pending_autoclear();
@@ -590,6 +581,7 @@ pub struct SharedVfsCore {
     active_fs_mounts: Mutex<BTreeMap<FsKey, usize>>,
     active_backing_devices: Mutex<BTreeMap<usize, FsKey>>,
     open_inodes: Mutex<BTreeMap<(FsKey, u64), OpenInodeState>>,
+    pending_unmounts: Mutex<BTreeMap<FsKey, Arc<dyn Filesystem>>>,
     loop_autoclear: Mutex<BTreeMap<usize, LoopAutoclearEntry>>,
     pending_autoclear: Mutex<Vec<PendingAutoclear>>,
 }
@@ -597,6 +589,56 @@ pub struct SharedVfsCore {
 impl SharedVfsCore {
     fn next_mount_id(&self) -> MountId {
         self.next_mount_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn release_backing_devices_for_fs(&self, target_fs_key: FsKey) {
+        let mut released_devs = Vec::new();
+        self.active_backing_devices.lock().retain(|&dev, fs_key| {
+            if *fs_key == target_fs_key {
+                released_devs.push(dev);
+                false
+            } else {
+                true
+            }
+        });
+        for dev in released_devs {
+            self.queue_autoclear_if_idle(dev);
+        }
+    }
+
+    /// 重试隐式 `Mount::drop` 时因临时 I/O 失败而延迟的孤儿回收与卸载，成功后释放底层设备并入队 AUTOCLEAR。
+    fn retry_pending_unmounts_locked(&self) -> Result<(), FsError> {
+        let pending: Vec<(FsKey, Arc<dyn Filesystem>)> = self
+            .pending_unmounts
+            .lock()
+            .iter()
+            .map(|(&k, fs)| (k, fs.clone()))
+            .collect();
+        let mut first_err: Option<FsError> = None;
+        for (fs_key, fs) in pending {
+            if let Err(err) = self.reap_pending_locked(Some(fs_key)) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+            match fs.unmount() {
+                Ok(()) => {
+                    self.pending_unmounts.lock().remove(&fs_key);
+                    self.release_backing_devices_for_fs(fs_key);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
     }
 
     fn register_loop_autoclear(&self, fs_key: FsKey, ino: u64, dev: &Arc<LoopDevice>) {
@@ -1101,6 +1143,7 @@ impl Vfs {
             active_fs_mounts: Mutex::new(BTreeMap::new()),
             active_backing_devices: Mutex::new(BTreeMap::new()),
             open_inodes: Mutex::new(BTreeMap::new()),
+            pending_unmounts: Mutex::new(BTreeMap::new()),
             loop_autoclear: Mutex::new(BTreeMap::new()),
             pending_autoclear: Mutex::new(Vec::new()),
         });
@@ -1745,6 +1788,9 @@ impl Vfs {
                 if let Err(err) = self.umount_by_id(id) {
                     result = result.and(Err(err));
                 }
+            }
+            if let Err(err) = self.ns.core.retry_pending_unmounts_locked() {
+                result = result.and(Err(err));
             }
             result
         };
@@ -2713,27 +2759,32 @@ impl Vfs {
 
     /// 重试所有延迟回收失败的孤儿 inode，并同步所有已挂载文件系统（按实例去重）。
     pub fn sync_all(&self) -> Result<(), FsError> {
-        let _op = self.ns.core.op_lock.lock();
-        self.ns.core.reap_pending_locked(None)?;
-        let mut seen: Vec<FsKey> = Vec::new();
-        let filesystems: Vec<Arc<dyn Filesystem>> = {
-            let mounts = self.ns.mounts.read();
-            mounts
-                .iter()
-                .filter_map(|m| {
-                    if seen.contains(&m.fs_key) {
-                        None
-                    } else {
-                        seen.push(m.fs_key);
-                        Some(m.fs.clone())
-                    }
-                })
-                .collect()
+        let result = {
+            let _op = self.ns.core.op_lock.lock();
+            self.ns.core.reap_pending_locked(None)?;
+            self.ns.core.retry_pending_unmounts_locked()?;
+            let mut seen: Vec<FsKey> = Vec::new();
+            let filesystems: Vec<Arc<dyn Filesystem>> = {
+                let mounts = self.ns.mounts.read();
+                mounts
+                    .iter()
+                    .filter_map(|m| {
+                        if seen.contains(&m.fs_key) {
+                            None
+                        } else {
+                            seen.push(m.fs_key);
+                            Some(m.fs.clone())
+                        }
+                    })
+                    .collect()
+            };
+            for fs in filesystems {
+                fs.sync()?;
+            }
+            Ok(())
         };
-        for fs in filesystems {
-            fs.sync()?;
-        }
-        Ok(())
+        self.ns.core.drain_pending_autoclear();
+        result
     }
 
     fn root_node(&self) -> Result<ResolvedNode, FsError> {
