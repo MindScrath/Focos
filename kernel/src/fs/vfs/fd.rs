@@ -516,6 +516,10 @@ impl<F: Clone> FdTable<F> {
         self.get_ref(fd).cloned()
     }
 
+    pub fn open_fds(&self) -> alloc::vec::Vec<usize> {
+        self.slots.keys().copied().collect()
+    }
+
     pub fn is_cloexec(&self, fd: usize) -> Result<bool, FsError> {
         self.slots
             .get(&fd)

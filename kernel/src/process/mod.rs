@@ -342,14 +342,6 @@ impl TaskPath {
             .ok()
     }
 
-    fn proc_fd(&self) -> Option<(usize, usize)> {
-        let (pid, fd) = self
-            .proc_name()
-            .strip_prefix("/proc/")?
-            .split_once("/fd/")?;
-        Some((pid.parse().ok()?, fd.parse().ok()?))
-    }
-
     fn absolute(name: String) -> Self {
         Self {
             dir: None,
@@ -503,7 +495,15 @@ impl Scheduler {
         self.ready.iter().chain(self.blocked.iter().map(|(t, _)| t))
     }
 
-    fn check_proc_ptrace_read<'a>(
+    pub(super) fn live_task_by_tgid(&self, tgid: usize) -> Option<&Task> {
+        self.live().find(|t| t.tgid == tgid)
+    }
+
+    pub(super) fn with_proc_view<R>(&self, caller: &Task, f: impl FnOnce() -> R) -> R {
+        runtime::with_proc_view(self, caller, f)
+    }
+
+    pub(super) fn check_proc_ptrace_read<'a>(
         &'a self,
         caller: &'a Task,
         target_tgid: usize,

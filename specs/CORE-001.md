@@ -73,6 +73,11 @@ UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单�
 - 支持 `LOOP_CTL_{ADD,REMOVE,GET_FREE}`、`LOOP_{SET,CLR,CHANGE}_FD`、`LOOP_{GET,SET}_STATUS{,64}`、`LOOP_SET_{CAPACITY,DIRECT_IO,BLOCK_SIZE}`、`LOOP_CONFIGURE` 以及通用块设备 `BLK{ROGET,ROSET,RRPART,GETSIZE,GETSIZE64,SSZGET,BSZGET,FLSBUF}` ioctl；所有 ABI 结构体均按 RV64 Linux UAPI 具名 `#[repr(C)]` 定义（`LoopInfo64` 232B 且 `lo_rdevice = 0`、`LoopConfig` 304B 含 64B 全零 `__reserved` 与已知标志位校验、`LoopInfo` 160B、`BLKBSZGET` 4B `i32`）；有效扇区数在绑定/改配置/`LOOP_SET_CAPACITY` 时缓存并按逻辑块大小向下对齐，`lo_offset`/`lo_sizelimit` 超过 `i64::MAX` 返回 `-EOVERFLOW`；未实现的 `LO_FLAGS_PARTSCAN`、Direct I/O、`BLKRRPART` 分区重扫及非 loop 块设备动态切只读均显式返回错误（`-EINVAL` / `-EOPNOTSUPP`）而不静默假成功。
 - `LO_FLAGS_AUTOCLEAR`（及多打开描述符或已挂载状态下的 `LOOP_CLR_FD`）由 `SharedVfsCore` 在 `op_lock` 下以弱引用与单调 `bind_gen` 原子登记，仅在最后一个打开描述符关闭且全部挂载点完成 `unmount()` 后于 `op_lock` 内取出 `backing`、释放锁后再 `drop`；隐式或显式卸载失败时保留底层设备并登记 `pending_unmounts` 供 `sync_all`/`umount_mounts_except` 重试。
 
+## `/proc` 统一视图与只读 `/proc/sys/*` 常量
+
+- `ProcFs` 统一提供 `/proc/sys/kernel/{pid_max,ngroups_max,tainted,shmmax,shmall,shmmni}` 与 `/proc/sys/fs/pipe-max-size` 只读常量（与内核实际 `SHM*` / `PIPE_MAX_SZ` 上限一致，写入返回 `-EROFS`）。
+- `/proc/{self,<pid>}/maps` 与 `/proc/{self,<pid>}/fd`（含 `/proc/{self,<pid>}/fd/<n>` 符号链接，支持普通文件/目录路径、`pipe:[ino]`、`socket:[ino]` 与 `anon_inode:[eventfd|timerfd|eventpoll]`）全部归入 `ProcFs` + `ProcStateProvider` 原生 VFS 节点，移除 `syscall.rs` 对 `/proc/<pid>/fd/<n>` 的字符串路径劫持；权限统一复用 `check_proc_ptrace_read`（含 `dumpable` 检查与 `/proc/<pid>/fd` `0500` 属主 DAC），严格拒绝前导零/`+` 号等非规范数字路径名。
+
 ## 怎样验收
 
 | 入口 | 可观察结果 |

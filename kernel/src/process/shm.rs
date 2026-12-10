@@ -23,9 +23,9 @@ const SHM_DEST: u16 = 0o1000;
 const SHM_LOCKED: u16 = 0o2000;
 const SHM_RDONLY: usize = 0o10000;
 const SHM_RND: usize = 0o20000;
-const MAX_SHM_BYTES: usize = 64 * 1024 * 1024;
-const SHMALL: usize = MAX_SHM_BYTES / PAGE_SIZE;
-const SHMMNI: u64 = 4096;
+pub const MAX_SHM_BYTES: usize = 64 * 1024 * 1024;
+pub const SHMALL: usize = MAX_SHM_BYTES / PAGE_SIZE;
+pub const SHMMNI: u64 = 4096;
 
 struct ShmSegment {
     id: i32,

@@ -478,13 +478,25 @@ const PROC_PID_MAX_INO: u64 = 8;
 const PROC_SELF_INO: u64 = 9;
 const PROC_SELF_STAT_INO: u64 = 10;
 const PROC_SELF_STATUS_INO: u64 = 11;
+const PROC_SELF_MAPS_INO: u64 = 12;
+const PROC_SELF_FD_INO: u64 = 13;
 const PROC_CMDLINE_INO: u64 = 14;
 const PROC_SELF_MOUNTS_INO: u64 = 15;
 const PROC_NGROUPS_MAX_INO: u64 = 16;
+const PROC_TAINTED_INO: u64 = 17;
+const PROC_SYS_FS_INO: u64 = 18;
+const PROC_PIPE_MAX_SIZE_INO: u64 = 19;
+const PROC_SHMMAX_INO: u64 = 20;
+const PROC_SHMALL_INO: u64 = 21;
+const PROC_SHMMNI_INO: u64 = 22;
 const PROC_PID_DIR_BASE: u64 = 0x10000;
 const PROC_PID_STAT_BASE: u64 = 0x20000;
 const PROC_PID_STATUS_BASE: u64 = 0x30000;
 const PROC_PID_MOUNTS_BASE: u64 = 0x40000;
+const PROC_PID_MAPS_BASE: u64 = 0x50000;
+const PROC_PID_FD_BASE: u64 = 0x60000;
+const PROC_FD_LINK_TAG: u64 = 1u64 << 48;
+const PROC_FD_LINK_MAX_FD: usize = 0x00ff_ffff;
 const PROC_PID_LIMIT: u64 = 32768;
 const PROC_NGROUPS_LIMIT: usize = 65536;
 
@@ -557,9 +569,33 @@ pub trait ProcStateProvider: Send + Sync {
     fn pid_exists(&self, _pid: u64) -> bool {
         false
     }
+    /// 返回 `/proc/{self,<pid>}/maps` 内容（由调用方按 ptrace-read 规则校验权限）。
+    fn pid_maps(&self, _pid: Option<u64>) -> Result<String, FsError> {
+        Err(FsError::NotFound)
+    }
+    /// 返回 `/proc/{self,<pid>}/fd` 目录中的打开 fd 编号列表（按 ptrace-read 规则校验权限）。
+    fn pid_fds(&self, _pid: Option<u64>) -> Result<Vec<usize>, FsError> {
+        Err(FsError::NotFound)
+    }
+    /// 返回 `/proc/{self,<pid>}/fd/<fd>` 符号链接目标（按 ptrace-read 规则校验权限）。
+    fn pid_fd_target(&self, _pid: Option<u64>, _fd: usize) -> Result<String, FsError> {
+        Err(FsError::NotFound)
+    }
+    /// 返回 `/proc/{self,<pid>}/fd` 目录及其条目的属主 `(uid, gid)`（用于 `0500`/`0700` DAC 校验）。
+    fn pid_fd_owner(&self, _pid: Option<u64>) -> Option<(u32, u32)> {
+        None
+    }
+    /// 返回 `(shmmax, shmall, shmmni)` 只读内核常量。
+    fn shm_limits(&self) -> (usize, usize, u64) {
+        (64 * 1024 * 1024, 16384, 4096)
+    }
+    /// 返回 `/proc/sys/fs/pipe-max-size` 只读内核常量。
+    fn pipe_max_size(&self) -> usize {
+        1024 * 1024
+    }
 }
 
-/// `/proc` 伪文件系统：提供 `mounts`、`meminfo`、`version`、`cpuinfo`、`sys/kernel/pid_max` 及 `self`/`<pid>` 基础视图。
+/// `/proc` 伪文件系统：提供 `mounts`、`meminfo`、`version`、`cpuinfo`、`sys/*` 及 `self`/`<pid>` 统一视图。
 pub struct ProcFs {
     provider: Arc<dyn ProcStateProvider>,
 }
@@ -572,8 +608,62 @@ impl ProcFs {
     fn is_dir_ino(ino: u64) -> bool {
         matches!(
             ino,
-            PROC_ROOT_INO | PROC_SYS_INO | PROC_SYS_KERNEL_INO | PROC_SELF_INO
+            PROC_ROOT_INO
+                | PROC_SYS_INO
+                | PROC_SYS_KERNEL_INO
+                | PROC_SYS_FS_INO
+                | PROC_SELF_INO
+                | PROC_SELF_FD_INO
         ) || (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&ino)
+            || (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&ino)
+    }
+
+    fn encode_fd_link_ino(pid: Option<u64>, fd: usize) -> Option<u64> {
+        if fd > PROC_FD_LINK_MAX_FD {
+            return None;
+        }
+        let pid_bits = match pid {
+            None => 0,
+            Some(p) if (1..=PROC_PID_LIMIT).contains(&p) => p,
+            Some(_) => return None,
+        };
+        Some(PROC_FD_LINK_TAG | (pid_bits << 24) | (fd as u64))
+    }
+
+    fn decode_fd_link_ino(ino: u64) -> Option<(Option<u64>, usize)> {
+        if ino & PROC_FD_LINK_TAG == 0 {
+            return None;
+        }
+        let payload = ino & !PROC_FD_LINK_TAG;
+        let pid_bits = payload >> 24;
+        let fd = (payload & 0x00ff_ffff) as usize;
+        let pid = if pid_bits == 0 {
+            None
+        } else if pid_bits <= PROC_PID_LIMIT {
+            Some(pid_bits)
+        } else {
+            return None;
+        };
+        Some((pid, fd))
+    }
+
+    fn parse_strict_pid(s: &str) -> Option<u64> {
+        if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let pid = s.parse::<u64>().ok()?;
+        (1..=PROC_PID_LIMIT).contains(&pid).then_some(pid)
+    }
+
+    fn parse_strict_fd(s: &str) -> Option<usize> {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return None;
+        }
+        let fd = s.parse::<usize>().ok()?;
+        (fd <= PROC_FD_LINK_MAX_FD).then_some(fd)
     }
 
     fn render_file(&self, ino: u64) -> Result<String, FsError> {
@@ -583,7 +673,9 @@ impl ProcFs {
             ino if (PROC_PID_MOUNTS_BASE + 1..=PROC_PID_MOUNTS_BASE + PROC_PID_LIMIT)
                 .contains(&ino) =>
             {
-                self.provider.pid_mounts_text(ino - PROC_PID_MOUNTS_BASE).ok_or(FsError::NotFound)
+                self.provider
+                    .pid_mounts_text(ino - PROC_PID_MOUNTS_BASE)
+                    .ok_or(FsError::NotFound)
             }
             PROC_MEMINFO_INO => {
                 let (free_kib, total_kib) = self.provider.memory_kib();
@@ -597,6 +689,17 @@ impl ProcFs {
             }
             PROC_PID_MAX_INO => Ok(format!("{PROC_PID_LIMIT}\n")),
             PROC_NGROUPS_MAX_INO => Ok(format!("{PROC_NGROUPS_LIMIT}\n")),
+            PROC_TAINTED_INO => Ok("0\n".to_string()),
+            PROC_SHMMAX_INO => Ok(format!("{}\n", self.provider.shm_limits().0)),
+            PROC_SHMALL_INO => Ok(format!("{}\n", self.provider.shm_limits().1)),
+            PROC_SHMMNI_INO => Ok(format!("{}\n", self.provider.shm_limits().2)),
+            PROC_PIPE_MAX_SIZE_INO => Ok(format!("{}\n", self.provider.pipe_max_size())),
+            PROC_SELF_MAPS_INO => self.provider.pid_maps(None),
+            ino if (PROC_PID_MAPS_BASE + 1..=PROC_PID_MAPS_BASE + PROC_PID_LIMIT)
+                .contains(&ino) =>
+            {
+                self.provider.pid_maps(Some(ino - PROC_PID_MAPS_BASE))
+            }
             PROC_SELF_STAT_INO => Ok(self.provider.self_status().map_or_else(
                 || "1 (focos) R 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n".into(),
                 |status| status.render_stat(),
@@ -671,6 +774,35 @@ impl Filesystem for ProcFs {
     }
 
     fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
+        if let Some((pid, fd)) = Self::decode_fd_link_ino(ino) {
+            let target = self.provider.pid_fd_target(pid, fd)?;
+            let mut meta = Self::proc_meta(ino, NodeKind::Symlink, 0o120700, target.len() as u64);
+            if let Some((uid, gid)) = self.provider.pid_fd_owner(pid) {
+                meta.uid = uid;
+                meta.gid = gid;
+            }
+            return Ok(meta);
+        }
+        if ino == PROC_SELF_FD_INO {
+            let mut meta = Self::proc_meta(ino, NodeKind::Directory, 0o040500, 0);
+            if let Some((uid, gid)) = self.provider.pid_fd_owner(None) {
+                meta.uid = uid;
+                meta.gid = gid;
+            }
+            return Ok(meta);
+        }
+        if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&ino) {
+            let pid = ino - PROC_PID_FD_BASE;
+            if !self.provider.pid_exists(pid) {
+                return Err(FsError::NotFound);
+            }
+            let mut meta = Self::proc_meta(ino, NodeKind::Directory, 0o040500, 0);
+            if let Some((uid, gid)) = self.provider.pid_fd_owner(Some(pid)) {
+                meta.uid = uid;
+                meta.gid = gid;
+            }
+            return Ok(meta);
+        }
         if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&ino)
             && !self.provider.pid_exists(ino - PROC_PID_DIR_BASE)
         {
@@ -697,14 +829,25 @@ impl Filesystem for ProcFs {
         {
             return Err(FsError::NotFound);
         }
+        if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&parent)
+            && !self.provider.pid_exists(parent - PROC_PID_FD_BASE)
+        {
+            return Err(FsError::NotFound);
+        }
         let ino = match (parent, name) {
             (p, ".") => p,
             (PROC_ROOT_INO | PROC_SYS_INO | PROC_SELF_INO, "..") => PROC_ROOT_INO,
-            (PROC_SYS_KERNEL_INO, "..") => PROC_SYS_INO,
+            (PROC_SYS_KERNEL_INO | PROC_SYS_FS_INO, "..") => PROC_SYS_INO,
+            (PROC_SELF_FD_INO, "..") => PROC_SELF_INO,
             (p, "..")
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
             {
                 PROC_ROOT_INO
+            }
+            (p, "..")
+                if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                PROC_PID_DIR_BASE + (p - PROC_PID_FD_BASE)
             }
             (PROC_ROOT_INO, "mounts") => PROC_MOUNTS_INO,
             (PROC_ROOT_INO, "cmdline") => PROC_CMDLINE_INO,
@@ -714,19 +857,61 @@ impl Filesystem for ProcFs {
             (PROC_ROOT_INO, "sys") => PROC_SYS_INO,
             (PROC_ROOT_INO, "self") => PROC_SELF_INO,
             (PROC_ROOT_INO, s) => {
-                let Ok(pid) = s.parse::<u64>() else {
+                let Some(pid) = Self::parse_strict_pid(s) else {
                     return Ok(None);
                 };
-                if pid == 0 || pid > PROC_PID_LIMIT || !self.provider.pid_exists(pid) {
+                if !self.provider.pid_exists(pid) {
                     return Ok(None);
                 }
                 PROC_PID_DIR_BASE + pid
             }
             (PROC_SYS_INO, "kernel") => PROC_SYS_KERNEL_INO,
+            (PROC_SYS_INO, "fs") => PROC_SYS_FS_INO,
             (PROC_SYS_KERNEL_INO, "pid_max") => PROC_PID_MAX_INO,
             (PROC_SYS_KERNEL_INO, "ngroups_max") => PROC_NGROUPS_MAX_INO,
+            (PROC_SYS_KERNEL_INO, "tainted") => PROC_TAINTED_INO,
+            (PROC_SYS_KERNEL_INO, "shmmax") => PROC_SHMMAX_INO,
+            (PROC_SYS_KERNEL_INO, "shmall") => PROC_SHMALL_INO,
+            (PROC_SYS_KERNEL_INO, "shmmni") => PROC_SHMMNI_INO,
+            (PROC_SYS_FS_INO, "pipe-max-size") => PROC_PIPE_MAX_SIZE_INO,
             (PROC_SELF_INO, "stat") => PROC_SELF_STAT_INO,
             (PROC_SELF_INO, "mounts") => PROC_SELF_MOUNTS_INO,
+            (PROC_SELF_INO, "status") => PROC_SELF_STATUS_INO,
+            (PROC_SELF_INO, "maps") => {
+                return match self.stat(PROC_SELF_MAPS_INO) {
+                    Ok(meta) => Ok(Some(meta)),
+                    Err(FsError::NotFound) => Ok(None),
+                    Err(err) => Err(err),
+                };
+            }
+            (PROC_SELF_INO, "fd") => PROC_SELF_FD_INO,
+            (PROC_SELF_FD_INO, s) => {
+                let Some(fd) = Self::parse_strict_fd(s) else {
+                    return Ok(None);
+                };
+                let Some(ino) = Self::encode_fd_link_ino(None, fd) else {
+                    return Ok(None);
+                };
+                return match self.stat(ino) {
+                    Ok(meta) => Ok(Some(meta)),
+                    Err(FsError::NotFound) => Ok(None),
+                    Err(err) => Err(err),
+                };
+            }
+            (p, s) if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&p) => {
+                let pid = p - PROC_PID_FD_BASE;
+                let Some(fd) = Self::parse_strict_fd(s) else {
+                    return Ok(None);
+                };
+                let Some(ino) = Self::encode_fd_link_ino(Some(pid), fd) else {
+                    return Ok(None);
+                };
+                return match self.stat(ino) {
+                    Ok(meta) => Ok(Some(meta)),
+                    Err(FsError::NotFound) => Ok(None),
+                    Err(err) => Err(err),
+                };
+            }
             (p, "mounts")
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
             {
@@ -737,7 +922,6 @@ impl Filesystem for ProcFs {
                     Err(err) => Err(err),
                 };
             }
-            (PROC_SELF_INO, "status") => PROC_SELF_STATUS_INO,
             (p, "stat")
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
             {
@@ -747,6 +931,21 @@ impl Filesystem for ProcFs {
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
             {
                 PROC_PID_STATUS_BASE + (p - PROC_PID_DIR_BASE)
+            }
+            (p, "maps")
+                if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                let ino = PROC_PID_MAPS_BASE + (p - PROC_PID_DIR_BASE);
+                return match self.stat(ino) {
+                    Ok(meta) => Ok(Some(meta)),
+                    Err(FsError::NotFound) => Ok(None),
+                    Err(err) => Err(err),
+                };
+            }
+            (p, "fd")
+                if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                PROC_PID_FD_BASE + (p - PROC_PID_DIR_BASE)
             }
             _ => return Ok(None),
         };
@@ -775,12 +974,26 @@ impl Filesystem for ProcFs {
                 entry(PROC_SYS_INO, NodeKind::Directory, "."),
                 entry(PROC_ROOT_INO, NodeKind::Directory, ".."),
                 entry(PROC_SYS_KERNEL_INO, NodeKind::Directory, "kernel"),
+                entry(PROC_SYS_FS_INO, NodeKind::Directory, "fs"),
             ]),
             PROC_SYS_KERNEL_INO => Ok(vec![
                 entry(PROC_SYS_KERNEL_INO, NodeKind::Directory, "."),
                 entry(PROC_SYS_INO, NodeKind::Directory, ".."),
                 entry(PROC_PID_MAX_INO, NodeKind::RegularFile, "pid_max"),
                 entry(PROC_NGROUPS_MAX_INO, NodeKind::RegularFile, "ngroups_max"),
+                entry(PROC_TAINTED_INO, NodeKind::RegularFile, "tainted"),
+                entry(PROC_SHMMAX_INO, NodeKind::RegularFile, "shmmax"),
+                entry(PROC_SHMALL_INO, NodeKind::RegularFile, "shmall"),
+                entry(PROC_SHMMNI_INO, NodeKind::RegularFile, "shmmni"),
+            ]),
+            PROC_SYS_FS_INO => Ok(vec![
+                entry(PROC_SYS_FS_INO, NodeKind::Directory, "."),
+                entry(PROC_SYS_INO, NodeKind::Directory, ".."),
+                entry(
+                    PROC_PIPE_MAX_SIZE_INO,
+                    NodeKind::RegularFile,
+                    "pipe-max-size",
+                ),
             ]),
             PROC_SELF_INO => Ok(vec![
                 entry(PROC_SELF_INO, NodeKind::Directory, "."),
@@ -788,7 +1001,47 @@ impl Filesystem for ProcFs {
                 entry(PROC_SELF_STAT_INO, NodeKind::RegularFile, "stat"),
                 entry(PROC_SELF_MOUNTS_INO, NodeKind::RegularFile, "mounts"),
                 entry(PROC_SELF_STATUS_INO, NodeKind::RegularFile, "status"),
+                entry(PROC_SELF_MAPS_INO, NodeKind::RegularFile, "maps"),
+                entry(PROC_SELF_FD_INO, NodeKind::Directory, "fd"),
             ]),
+            PROC_SELF_FD_INO => {
+                let fds = self.provider.pid_fds(None)?;
+                let mut entries = vec![
+                    entry(PROC_SELF_FD_INO, NodeKind::Directory, "."),
+                    entry(PROC_SELF_INO, NodeKind::Directory, ".."),
+                ];
+                for fd in fds {
+                    if let Some(ino) = Self::encode_fd_link_ino(None, fd) {
+                        entries.push(DirEntry {
+                            ino,
+                            kind: NodeKind::Symlink,
+                            name: format!("{fd}"),
+                        });
+                    }
+                }
+                Ok(entries)
+            }
+            p if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&p) => {
+                let pid = p - PROC_PID_FD_BASE;
+                if !self.provider.pid_exists(pid) {
+                    return Err(FsError::NotFound);
+                }
+                let fds = self.provider.pid_fds(Some(pid))?;
+                let mut entries = vec![
+                    entry(p, NodeKind::Directory, "."),
+                    entry(PROC_PID_DIR_BASE + pid, NodeKind::Directory, ".."),
+                ];
+                for fd in fds {
+                    if let Some(ino) = Self::encode_fd_link_ino(Some(pid), fd) {
+                        entries.push(DirEntry {
+                            ino,
+                            kind: NodeKind::Symlink,
+                            name: format!("{fd}"),
+                        });
+                    }
+                }
+                Ok(entries)
+            }
             p if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) => {
                 let pid = p - PROC_PID_DIR_BASE;
                 if !self.provider.pid_exists(pid) {
@@ -799,6 +1052,8 @@ impl Filesystem for ProcFs {
                     entry(PROC_ROOT_INO, NodeKind::Directory, ".."),
                     entry(PROC_PID_STAT_BASE + pid, NodeKind::RegularFile, "stat"),
                     entry(PROC_PID_STATUS_BASE + pid, NodeKind::RegularFile, "status"),
+                    entry(PROC_PID_MAPS_BASE + pid, NodeKind::RegularFile, "maps"),
+                    entry(PROC_PID_FD_BASE + pid, NodeKind::Directory, "fd"),
                 ];
                 if self.provider.pid_mounts_text(pid).is_some() {
                     entries.push(entry(
@@ -855,8 +1110,11 @@ impl Filesystem for ProcFs {
         Err(FsError::ReadOnly)
     }
 
-    fn read_symlink(&self, _ino: u64) -> Result<String, FsError> {
-        Err(FsError::InvalidInput)
+    fn read_symlink(&self, ino: u64) -> Result<String, FsError> {
+        let Some((pid, fd)) = Self::decode_fd_link_ino(ino) else {
+            return Err(FsError::InvalidInput);
+        };
+        self.provider.pid_fd_target(pid, fd)
     }
 
     fn hard_link(&self, _target: u64, _parent: u64, _name: &str) -> Result<Metadata, FsError> {

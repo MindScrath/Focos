@@ -120,6 +120,37 @@ impl ProcStateProvider for KernelProcProvider {
     fn pid_exists(&self, pid: u64) -> bool {
         usize::try_from(pid).is_ok_and(process::runtime::tgid_exists)
     }
+
+    fn pid_maps(&self, pid: Option<u64>) -> Result<String, focos_kernel::fs::FsError> {
+        process::runtime::pid_maps(pid)
+    }
+
+    fn pid_fds(
+        &self,
+        pid: Option<u64>,
+    ) -> Result<alloc::vec::Vec<usize>, focos_kernel::fs::FsError> {
+        process::runtime::pid_fds(pid)
+    }
+
+    fn pid_fd_target(
+        &self,
+        pid: Option<u64>,
+        fd: usize,
+    ) -> Result<String, focos_kernel::fs::FsError> {
+        process::runtime::pid_fd_target(pid, fd)
+    }
+
+    fn pid_fd_owner(&self, pid: Option<u64>) -> Option<(u32, u32)> {
+        process::runtime::pid_fd_owner(pid)
+    }
+
+    fn shm_limits(&self) -> (usize, usize, u64) {
+        process::runtime::shm_limits()
+    }
+
+    fn pipe_max_size(&self) -> usize {
+        process::runtime::pipe_max_size()
+    }
 }
 
 #[cfg(not(target_arch = "riscv64"))]

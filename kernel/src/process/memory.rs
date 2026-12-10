@@ -249,6 +249,61 @@ impl Memory {
         self.locked_bytes.clone()
     }
 
+    /// 按 Linux `/proc/<pid>/maps` 格式导出当前地址空间的已映射与懒分配匿名区间。
+    pub fn format_maps(&self) -> alloc::string::String {
+        use core::fmt::Write;
+        let classify = |start: usize, end: usize| -> &'static str {
+            if start >= STACK_LIMIT_BASE && end <= STACK_TOP {
+                " [stack]"
+            } else if self.heap_base != 0 && start >= self.heap_base && end <= self.brk {
+                " [heap]"
+            } else {
+                ""
+            }
+        };
+        let mut segs: Vec<(usize, usize, Flags, bool, &'static str)> = Vec::new();
+        for (&vpn, page) in self.pages.borrow().range(..VirtAddr(SIGNAL_RETURN).floor()) {
+            let start = vpn.start_addr().0;
+            let end = start + PAGE_SIZE;
+            let shared = matches!(
+                page.frame,
+                PageFrame::SharedAnon(_) | PageFrame::Shared { .. }
+            );
+            segs.push((start, end, page.flags, shared, classify(start, end)));
+        }
+        for area in self.lazy_anon.borrow().iter() {
+            let start = area.range.start;
+            let end = area.range.end;
+            segs.push((start, end, area.flags, false, classify(start, end)));
+        }
+        segs.sort_unstable_by_key(|s| s.0);
+        let mut merged: Vec<(usize, usize, Flags, bool, &'static str)> = Vec::new();
+        for seg in segs {
+            if let Some(last) = merged.last_mut()
+                && last.1 == seg.0
+                && last.2 == seg.2
+                && last.3 == seg.3
+                && last.4 == seg.4
+            {
+                last.1 = seg.1;
+            } else {
+                merged.push(seg);
+            }
+        }
+        let mut out = alloc::string::String::new();
+        for (start, end, flags, shared, label) in merged {
+            let r = if flags.contains(Flags::R) { 'r' } else { '-' };
+            let w = if flags.contains(Flags::W) { 'w' } else { '-' };
+            let x = if flags.contains(Flags::X) { 'x' } else { '-' };
+            let s = if shared { 's' } else { 'p' };
+            let _ = writeln!(
+                out,
+                "{start:012x}-{end:012x} {r}{w}{x}{s} 00000000 00:00 0{label}"
+            );
+        }
+        out
+    }
+
     fn locked_bytes_usize(&self) -> usize {
         self.locked_bytes.load(Ordering::Relaxed) as usize
     }

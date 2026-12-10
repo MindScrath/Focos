@@ -29,7 +29,7 @@ pub const NONBLOCK: usize = 0x800;
 pub(super) const O_PATH: usize = 0x200000;
 pub(super) const FD_LIMIT: usize = 1024;
 pub const PIPE_BUF: usize = 4096;
-const PIPE_MAX_SZ: usize = 1024 * 1024;
+pub const PIPE_MAX_SZ: usize = 1024 * 1024;
 
 struct Pipe {
     ino: u64,
@@ -770,6 +770,18 @@ impl OpenFile {
     pub fn path(&self) -> Option<&str> {
         self.any_node().ok().map(|node| node.path_hint())
     }
+
+    /// 返回 `/proc/<pid>/fd/<n>` 符号链接目标字符串（真实路径、`pipe:[ino]`、`socket:[ino]` 或 `anon_inode:[...]`）。
+    pub fn proc_fd_target(&self) -> alloc::string::String {
+        match &self.kind {
+            Kind::Node(f) | Kind::PathOnly(f) => alloc::string::String::from(f.path_hint()),
+            Kind::ReadPipe(p) | Kind::WritePipe(p) => alloc::format!("pipe:[{}]", p.borrow().ino),
+            Kind::SocketPair { rx, .. } => alloc::format!("socket:[{}]", rx.borrow().ino),
+            Kind::EventFd(_) => alloc::string::String::from("anon_inode:[eventfd]"),
+            Kind::TimerFd(_) => alloc::string::String::from("anon_inode:[timerfd]"),
+            Kind::Epoll(_) => alloc::string::String::from("anon_inode:[eventpoll]"),
+        }
+    }
     pub fn pipe_space(&self) -> Option<Result<usize>> {
         let pipe = match &self.kind {
             Kind::WritePipe(p) | Kind::SocketPair { tx: p, .. } => p,
@@ -1201,6 +1213,18 @@ impl Fds {
     pub fn get(&self, n: usize) -> Result<Rc<OpenFile>> {
         self.table.borrow().get(n).map_err(FsError::to_errno)
     }
+
+    pub fn open_fd_numbers(&self) -> Vec<usize> {
+        self.table.borrow().open_fds()
+    }
+
+    pub fn proc_fd_target(&self, fd: usize) -> Option<alloc::string::String> {
+        self.table
+            .borrow()
+            .get_ref(fd)
+            .ok()
+            .map(|f| f.proc_fd_target())
+    }
     pub fn close(&mut self, n: usize) -> Result<()> {
         self.table.borrow_mut().close(n).map_err(FsError::to_errno)
     }
@@ -1470,7 +1494,7 @@ impl Fds {
         }
     }
     pub fn open_as(
-        &mut self,
+        &self,
         fs: &BootVolume,
         base: PathBase<'_>,
         path: &str,

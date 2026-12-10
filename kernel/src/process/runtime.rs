@@ -1,7 +1,7 @@
 //! ELF 启动随机数、时钟与活跃进程表。平台未提供种子或 RTC 时向调用者报告缺失。
-use super::Task;
-use crate::fs::{MountNamespace, ProcTaskStatus};
-use alloc::{collections::BTreeMap, string::String, sync::Arc};
+use super::{Scheduler, Task};
+use crate::fs::{FsError, MountNamespace, ProcTaskStatus};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use rand_chacha::{
     ChaCha20Rng,
@@ -47,6 +47,122 @@ impl ProcSnapshot {
 
 static PROC_TASKS: Mutex<BTreeMap<u64, ProcSnapshot>> = Mutex::new(BTreeMap::new());
 static CURRENT_PROC: Mutex<Option<(u64, Option<ProcSnapshot>)>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct ProcView {
+    scheduler: *const Scheduler,
+    caller: *const Task,
+}
+
+// SAFETY: 单核内核同步系统调用路径下，仅在 `with_proc_view` 作用域内持有只读共享引用指针，
+// 期间 `Scheduler` 与 `Task` 均以 `&` 不可变借用，无跨核并发访问与可变别名。
+unsafe impl Send for ProcView {}
+
+static ACTIVE_PROC_VIEW: Mutex<Option<ProcView>> = Mutex::new(None);
+
+/// 在系统调用执行 VFS 操作期间暴露只读进程表视图，供 `ProcFs` 实时读取 `maps`/`fd` 并复用 `check_proc_ptrace_read`。
+pub(super) fn with_proc_view<R>(scheduler: &Scheduler, caller: &Task, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<ProcView>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            *ACTIVE_PROC_VIEW.lock() = self.0;
+        }
+    }
+    let prev = ACTIVE_PROC_VIEW.lock().replace(ProcView {
+        scheduler: core::ptr::from_ref(scheduler),
+        caller: core::ptr::from_ref(caller),
+    });
+    let _guard = Guard(prev);
+    f()
+}
+
+fn with_active_proc_view<R>(f: impl FnOnce(&Scheduler, &Task) -> R) -> Option<R> {
+    let view = *ACTIVE_PROC_VIEW.lock();
+    let view = view?;
+    // SAFETY: 指针由外层 `with_proc_view(&Scheduler, &Task, ...)` 保证在整个闭包生命周期内有效且无可变借用。
+    let (scheduler, caller) = unsafe { (&*view.scheduler, &*view.caller) };
+    Some(f(scheduler, caller))
+}
+
+fn map_ptrace_err(errno: isize) -> FsError {
+    match errno {
+        super::error::EACCES | super::error::EPERM => FsError::PermissionDenied,
+        _ => FsError::NotFound,
+    }
+}
+
+pub fn pid_maps(pid: Option<u64>) -> Result<String, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = scheduler
+            .check_proc_ptrace_read(caller, target_tgid)
+            .map_err(map_ptrace_err)?;
+        Ok(target.memory.borrow().format_maps())
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
+pub fn pid_fds(pid: Option<u64>) -> Result<Vec<usize>, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = scheduler
+            .check_proc_ptrace_read(caller, target_tgid)
+            .map_err(map_ptrace_err)?;
+        Ok(target.fds.open_fd_numbers())
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
+pub fn pid_fd_target(pid: Option<u64>, fd: usize) -> Result<String, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = scheduler
+            .check_proc_ptrace_read(caller, target_tgid)
+            .map_err(map_ptrace_err)?;
+        target.fds.proc_fd_target(fd).ok_or(FsError::NotFound)
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
+pub fn pid_fd_owner(pid: Option<u64>) -> Option<(u32, u32)> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).ok()?,
+        };
+        if target_tgid == caller.tgid {
+            return Some((caller.creds.euid, caller.creds.egid));
+        }
+        let target = scheduler.live_task_by_tgid(target_tgid)?;
+        if target.dumpable == 1 {
+            Some((target.creds.euid, target.creds.egid))
+        } else {
+            Some((0, 0))
+        }
+    })
+    .flatten()
+}
+
+pub fn shm_limits() -> (usize, usize, u64) {
+    (
+        super::shm::MAX_SHM_BYTES,
+        super::shm::SHMALL,
+        super::shm::SHMMNI,
+    )
+}
+
+pub fn pipe_max_size() -> usize {
+    super::fd::PIPE_MAX_SZ
+}
 
 /// 调度器在系统调用期间提供当前线程的视图。进程表平时保留组长（或仍存活的组员）。
 pub(super) fn with_current_task<T>(task: &mut Task, run: impl FnOnce(&mut Task) -> T) -> T {

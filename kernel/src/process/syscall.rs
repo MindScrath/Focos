@@ -222,28 +222,23 @@ impl Scheduler {
                 let raw = mem.string(b, 4096)?;
                 let target = if raw.is_empty() && a as i32 != -100 {
                     let file = task.fds.get(a as u32 as usize)?;
-                    file.any_node()
-                        .map_err(|_| EINVAL)?
-                        .readlink()
-                        .map_err(FsError::to_errno)?
+                    self.with_proc_view(task, || {
+                        file.any_node()
+                            .map_err(|_| EINVAL)?
+                            .readlink()
+                            .map_err(FsError::to_errno)
+                    })?
                 } else {
                     let path = task.path(a, &raw)?;
                     if let Some(tgid) = path.proc_exe_tgid() {
                         self.check_proc_ptrace_read(task, tgid)?.exe_path.clone()
-                    } else if let Some((tgid, fd)) = path.proc_fd() {
-                        let target = self.check_proc_ptrace_read(task, tgid)?;
-                        target
-                            .fds
-                            .get(fd)
-                            .map_err(|_| ENOENT)?
-                            .path()
-                            .ok_or(ENOENT)?
-                            .into()
                     } else {
-                        volume
-                            .vfs
-                            .readlink_as(path.base(), &path.name, &task.fs_creds())
-                            .map_err(FsError::to_errno)?
+                        self.with_proc_view(task, || {
+                            volume
+                                .vfs
+                                .readlink_as(path.base(), &path.name, &task.fs_creds())
+                                .map_err(FsError::to_errno)
+                        })?
                     }
                 };
                 let n = target.len().min(size as usize);
@@ -712,13 +707,17 @@ impl Scheduler {
                 } else {
                     task.real_fs_creds()
                 };
-                let info = volume.info_at_as(path.base(), &path.name, follow, &creds)?;
+                let info = self.with_proc_view(task, || {
+                    volume.info_at_as(path.base(), &path.name, follow, &creds)
+                })?;
                 if c & usize::from(MAY_WRITE) != 0
                     && info.kind.writes_filesystem_data()
-                    && volume
-                        .vfs
-                        .read_only_with_follow_as(path.base(), &path.name, follow, &creds)
-                        .map_err(FsError::to_errno)?
+                    && self.with_proc_view(task, || {
+                        volume
+                            .vfs
+                            .read_only_with_follow_as(path.base(), &path.name, follow, &creds)
+                            .map_err(FsError::to_errno)
+                    })?
                 {
                     return Err(EROFS);
                 }
@@ -730,14 +729,16 @@ impl Scheduler {
             nr::CHDIR => {
                 let path =
                     task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
-                let dir = volume.open_at_as(
-                    path.base(),
-                    &path.name,
-                    OpenFlags::PATH | OpenFlags::DIRECTORY,
-                    0,
-                    &task.fs_creds(),
-                )?;
-                let meta = dir.stat().map_err(FsError::to_errno)?;
+                let dir = self.with_proc_view(task, || {
+                    volume.open_at_as(
+                        path.base(),
+                        &path.name,
+                        OpenFlags::PATH | OpenFlags::DIRECTORY,
+                        0,
+                        &task.fs_creds(),
+                    )
+                })?;
+                let meta = self.with_proc_view(task, || dir.stat().map_err(FsError::to_errno))?;
                 task.fs_creds()
                     .check_access(&meta, MAY_EXEC)
                     .map_err(FsError::to_errno)?;
@@ -750,7 +751,7 @@ impl Scheduler {
                 if dir.kind() != NodeKind::Directory {
                     return Err(ENOTDIR);
                 }
-                let meta = dir.stat().map_err(FsError::to_errno)?;
+                let meta = self.with_proc_view(task, || dir.stat().map_err(FsError::to_errno))?;
                 task.fs_creds()
                     .check_access(&meta, MAY_EXEC)
                     .map_err(FsError::to_errno)?;
@@ -767,14 +768,11 @@ impl Scheduler {
                     volume
                 };
                 let creds = task.fs_creds();
-                task.fds.open_as(
-                    &volume,
-                    path.base(),
-                    &path.name,
-                    c,
-                    d & !task.fs_context.borrow().umask,
-                    &creds,
-                )?
+                let mode = d & !task.fs_context.borrow().umask;
+                self.with_proc_view(task, || {
+                    task.fds
+                        .open_as(&volume, path.base(), &path.name, c, mode, &creds)
+                })?
             }
             nr::CLOSE => {
                 if let Ok(file) = task.fds.get(a)
@@ -799,10 +797,11 @@ impl Scheduler {
                 mem.write(a + 4, &write.to_le_bytes())?;
                 0
             }
-            nr::GETDENTS64 => getdents(task, a, b, c)?,
+            nr::GETDENTS64 => self.with_proc_view(task, || getdents(task, a, b, c))?,
             nr::LSEEK => task.fds.get(a)?.seek(b as i64, c)?,
             nr::READ | nr::WRITE => {
                 return io(
+                    self,
                     task,
                     a,
                     Cow::Borrowed(&[(b, c)]),
@@ -815,6 +814,7 @@ impl Scheduler {
                 task.fds.get(a)?;
                 let vectors = read_iovecs(&task.memory.borrow(), b, c)?;
                 return io(
+                    self,
                     task,
                     a,
                     Cow::Owned(vectors),
@@ -826,13 +826,13 @@ impl Scheduler {
             nr::PREAD64 | nr::PWRITE64 => {
                 let file = task.fds.get(a)?;
                 let offset = u64::try_from(d as i64).map_err(|_| EINVAL)?;
-                return pio(task, &file, &[(b, c)], offset, number == nr::PWRITE64);
+                return pio(self, task, &file, &[(b, c)], offset, number == nr::PWRITE64);
             }
             nr::PREADV | nr::PWRITEV => {
                 let file = task.fds.get(a)?;
                 let offset = u64::try_from(d as i64).map_err(|_| EINVAL)?;
                 let vectors = read_iovecs(&task.memory.borrow(), b, c)?;
-                return pio(task, &file, &vectors, offset, number == nr::PWRITEV);
+                return pio(self, task, &file, &vectors, offset, number == nr::PWRITEV);
             }
             nr::PSELECT6 | nr::PPOLL => {
                 return super::poll::start(task, number, args, self.timer.frequency);
@@ -843,7 +843,8 @@ impl Scheduler {
                 0
             }
             nr::FSTAT => {
-                stat(task, b, &task.fds.get(a)?.metadata()?)?;
+                let meta = self.with_proc_view(task, || task.fds.get(a)?.metadata())?;
+                stat(task, b, &meta)?;
                 0
             }
             nr::EXIT => return Ok(Action::ExitThread(((a as i32) & 255) << 8)),
@@ -1913,15 +1914,15 @@ impl Scheduler {
                 }
                 fd
             }
-            nr::SENDFILE => copy_between_fds(task, b, a, c, 0, d, FileCopy::Sendfile)?,
-            nr::SPLICE => return handle_splice(task, a, b, c, d, e, args[5]),
+            nr::SENDFILE => copy_between_fds(self, task, b, a, c, 0, d, FileCopy::Sendfile)?,
+            nr::SPLICE => return handle_splice(self, task, a, b, c, d, e, args[5]),
             nr::TEE => return handle_tee(task, a, b, c, d),
             nr::VMSPLICE => return handle_vmsplice(task, a, b, c, d),
             nr::COPY_FILE_RANGE => {
                 if args[5] != 0 {
                     return Err(EINVAL);
                 }
-                copy_between_fds(task, a, c, b, d, e, FileCopy::CopyFileRange)?
+                copy_between_fds(self, task, a, c, b, d, e, FileCopy::CopyFileRange)?
             }
             nr::MPROTECT => {
                 task.memory.borrow_mut().protect(a, b, c)?;
@@ -2024,15 +2025,17 @@ impl Scheduler {
         }
         let name = task.memory.borrow().string(address, 4096)?;
         if name.is_empty() && flags & EMPTY_PATH != 0 {
-            return if dirfd as i32 == -100 {
-                task.fs_context
-                    .borrow()
-                    .cwd
-                    .stat()
-                    .map_err(FsError::to_errno)
-            } else {
-                task.fds.get(dirfd)?.metadata()
-            };
+            return self.with_proc_view(task, || {
+                if dirfd as i32 == -100 {
+                    task.fs_context
+                        .borrow()
+                        .cwd
+                        .stat()
+                        .map_err(FsError::to_errno)
+                } else {
+                    task.fds.get(dirfd)?.metadata()
+                }
+            });
         }
         let path = task.path(dirfd, &name)?;
         let volume = task.volume();
@@ -2059,12 +2062,14 @@ impl Scheduler {
                     .info_at_as(PathBase::Root, &target.exe_path, true, &task.fs_creds())
             };
         }
-        volume.info_at_as(
-            path.base(),
-            &path.name,
-            flags & NOFOLLOW == 0,
-            &task.fs_creds(),
-        )
+        self.with_proc_view(task, || {
+            volume.info_at_as(
+                path.base(),
+                &path.name,
+                flags & NOFOLLOW == 0,
+                &task.fs_creds(),
+            )
+        })
     }
 
     fn set_group(&mut self, task: &mut Task, pid: usize, pgid: usize) -> Result<()> {
@@ -2271,6 +2276,7 @@ fn write_offset(file: &OpenFile, node: &crate::fs::OpenFileDescription) -> Resul
 }
 
 fn pio(
+    scheduler: &Scheduler,
     task: &mut Task,
     file: &Rc<OpenFile>,
     vectors: &[(usize, usize)],
@@ -2328,9 +2334,10 @@ fn pio(
                     Ok(got)
                 } else {
                     mem.check(at, n, true)?;
-                    let got = node
-                        .read_at(offset, &mut buf[..n])
-                        .map_err(FsError::to_errno)?;
+                    let got = scheduler.with_proc_view(task, || {
+                        node.read_at(offset, &mut buf[..n])
+                            .map_err(FsError::to_errno)
+                    })?;
                     if mapped_file {
                         task.files
                             .mappings
@@ -2361,6 +2368,7 @@ fn pio(
 }
 
 fn io(
+    scheduler: &Scheduler,
     task: &mut Task,
     fd: usize,
     vectors: Cow<'_, [(usize, usize)]>,
@@ -2411,7 +2419,7 @@ fn io(
                     } else {
                         mem.check(at, n, true)?;
                         let offset = node.offset();
-                        let got = file.read(&mut buf[..n])?;
+                        let got = scheduler.with_proc_view(task, || file.read(&mut buf[..n]))?;
                         if mapped_file {
                             task.files
                                 .mappings
@@ -3649,7 +3657,9 @@ enum FileCopy {
     CopyFileRange,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_between_fds(
+    scheduler: &Scheduler,
     task: &mut Task,
     in_fd: usize,
     out_fd: usize,
@@ -3699,9 +3709,11 @@ fn copy_between_fds(
     while total < count {
         let take = (count - total).min(buf.len());
         let read_off = off_in.unwrap_or_else(|| src_node.offset());
-        let got = src_node
-            .read_at(read_off, &mut buf[..take])
-            .map_err(FsError::to_errno)?;
+        let got = scheduler.with_proc_view(task, || {
+            src_node
+                .read_at(read_off, &mut buf[..take])
+                .map_err(FsError::to_errno)
+        })?;
         task.files
             .mappings
             .overlay_read(src_node, read_off, &mut buf[..got]);
@@ -3962,7 +3974,9 @@ impl Scheduler {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_splice(
+    scheduler: &Scheduler,
     task: &mut Task,
     fd_in: usize,
     off_in_ptr: usize,
@@ -4067,14 +4081,16 @@ fn handle_splice(
             }
         }
         let read_res = if let Some(off) = off_in {
-            src.node()
-                .map_err(|_| EINVAL)?
-                .read_at(off, &mut buf[..want])
-                .map_err(FsError::to_errno)
+            scheduler.with_proc_view(task, || {
+                src.node()
+                    .map_err(|_| EINVAL)?
+                    .read_at(off, &mut buf[..want])
+                    .map_err(FsError::to_errno)
+            })
         } else if peek_src_pipe {
             src.pipe_peek(&mut buf[..want])
         } else {
-            src.read(&mut buf[..want])
+            scheduler.with_proc_view(task, || src.read(&mut buf[..want]))
         };
         let got = match read_res {
             Ok(0) => break,
