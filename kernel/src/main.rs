@@ -121,6 +121,10 @@ impl ProcStateProvider for KernelProcProvider {
         usize::try_from(pid).is_ok_and(process::runtime::tgid_exists)
     }
 
+    fn current_pid(&self) -> Option<u64> {
+        process::runtime::current_tgid()
+    }
+
     fn pid_maps(&self, pid: Option<u64>) -> Result<String, focos_kernel::fs::FsError> {
         process::runtime::pid_maps(pid)
     }
@@ -130,6 +134,10 @@ impl ProcStateProvider for KernelProcProvider {
         pid: Option<u64>,
     ) -> Result<alloc::vec::Vec<usize>, focos_kernel::fs::FsError> {
         process::runtime::pid_fds(pid)
+    }
+
+    fn pid_fd_mode(&self, pid: Option<u64>, fd: usize) -> Option<u16> {
+        process::runtime::pid_fd_mode(pid, fd)
     }
 
     fn pid_fd_target(

@@ -954,6 +954,13 @@ fn proc_exposes_sys_constants_maps_and_fd_symlinks() {
             }
         }
 
+        fn pid_fd_mode(&self, pid: Option<u64>, fd: usize) -> Option<u16> {
+            match (pid, fd) {
+                (None | Some(42) | Some(43), 0 | 3) => Some(0o120700),
+                _ => None,
+            }
+        }
+
         fn pid_fd_target(&self, pid: Option<u64>, fd: usize) -> Result<String, FsError> {
             match (pid, fd) {
                 (None | Some(42), 0) => Ok("/dev/console".into()),

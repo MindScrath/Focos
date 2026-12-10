@@ -2995,7 +2995,7 @@ impl Vfs {
                                         meta: target_meta,
                                         parent_ino: None,
                                         parent_meta: None,
-                                        abs_path: desc.path_hint().to_string(),
+                                        abs_path: desc.path_hint_in(&self.ns),
                                     };
                                     continue;
                                 }

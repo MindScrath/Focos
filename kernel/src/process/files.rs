@@ -214,7 +214,10 @@ impl BootVolume {
         let node = self
             .vfs
             .open_exec_as(base, path, &creds.fs_creds())
-            .map_err(FsError::to_errno)?;
+            .map_err(|e| match e {
+                FsError::ExternalFd(_, _) => EACCES,
+                other => other.to_errno(),
+            })?;
         let info = node.stat().map_err(FsError::to_errno)?;
         Ok(Executable {
             node,

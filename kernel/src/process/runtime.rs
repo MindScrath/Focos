@@ -18,6 +18,7 @@ static CLOCK_FREQ: AtomicU64 = AtomicU64::new(10_000_000);
 
 struct ProcSnapshot {
     status: ProcTaskStatus,
+    dumpable: u8,
     locked_bytes: Option<Arc<AtomicU64>>,
     mount_ns: Option<Arc<MountNamespace>>,
 }
@@ -39,6 +40,7 @@ impl ProcSnapshot {
                 vm_lck_kib: 0,
                 threads,
             },
+            dumpable: task.dumpable,
             locked_bytes: Some(task.memory.borrow().locked_bytes_counter()),
             mount_ns: Some(task.mount_ns.clone()),
         }
@@ -91,16 +93,53 @@ fn map_ptrace_err(errno: isize) -> FsError {
     }
 }
 
+fn zombie_ptrace_check(caller: &Task, target_tgid: usize) -> Option<Result<(), FsError>> {
+    let tasks = PROC_TASKS.lock();
+    let snap = tasks.get(&(target_tgid as u64))?;
+    let st = &snap.status;
+    let allowed = caller.creds.euid == 0
+        || caller.tgid as u64 == st.tgid
+        || (snap.dumpable == 1
+            && [st.uid[0], st.uid[1], st.uid[2]] == [caller.creds.euid; 3]
+            && [st.gid[0], st.gid[1], st.gid[2]] == [caller.creds.egid; 3]);
+    Some(if allowed {
+        Ok(())
+    } else {
+        Err(FsError::PermissionDenied)
+    })
+}
+
+fn find_live_target<'a>(
+    scheduler: &'a Scheduler,
+    caller: &'a Task,
+    target_tgid: usize,
+) -> Option<&'a Task> {
+    if target_tgid == caller.tgid {
+        if caller.pid == target_tgid {
+            return Some(caller);
+        }
+        return Some(scheduler.live_task_by_tgid(target_tgid).unwrap_or(caller));
+    }
+    scheduler.live_task_by_tgid(target_tgid)
+}
+
 pub fn pid_maps(pid: Option<u64>) -> Result<String, FsError> {
     with_active_proc_view(|scheduler, caller| {
         let target_tgid = match pid {
             None => caller.tgid,
             Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
         };
-        let target = scheduler
-            .check_proc_ptrace_read(caller, target_tgid)
-            .map_err(map_ptrace_err)?;
-        Ok(target.memory.borrow().format_maps())
+        if find_live_target(scheduler, caller, target_tgid).is_some() {
+            let target = scheduler
+                .check_proc_ptrace_read(caller, target_tgid)
+                .map_err(map_ptrace_err)?;
+            return Ok(target.memory.borrow().format_maps());
+        }
+        if let Some(res) = zombie_ptrace_check(caller, target_tgid) {
+            res?;
+            return Ok(String::new());
+        }
+        Err(FsError::NotFound)
     })
     .unwrap_or(Err(FsError::NotFound))
 }
@@ -111,12 +150,33 @@ pub fn pid_fds(pid: Option<u64>) -> Result<Vec<usize>, FsError> {
             None => caller.tgid,
             Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
         };
-        let target = scheduler
-            .check_proc_ptrace_read(caller, target_tgid)
-            .map_err(map_ptrace_err)?;
-        Ok(target.fds.open_fd_numbers())
+        if find_live_target(scheduler, caller, target_tgid).is_some() {
+            let target = scheduler
+                .check_proc_ptrace_read(caller, target_tgid)
+                .map_err(map_ptrace_err)?;
+            return Ok(target.fds.open_fd_numbers());
+        }
+        if let Some(res) = zombie_ptrace_check(caller, target_tgid) {
+            res?;
+            return Ok(Vec::new());
+        }
+        Err(FsError::NotFound)
     })
     .unwrap_or(Err(FsError::NotFound))
+}
+
+pub fn pid_fd_mode(pid: Option<u64>, fd: usize) -> Option<u16> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).ok()?,
+        };
+        let target = find_live_target(scheduler, caller, target_tgid)?;
+        let file = target.fds.get(fd).ok()?;
+        let (r, w) = file.proc_access_caps();
+        Some(0o120100 | if r { 0o400 } else { 0 } | if w { 0o200 } else { 0 })
+    })
+    .flatten()
 }
 
 pub fn pid_fd_target(pid: Option<u64>, fd: usize) -> Result<String, FsError> {
@@ -154,16 +214,24 @@ pub fn pid_fd_magic_target(
     .unwrap_or(Ok(None))
 }
 
+pub fn current_tgid() -> Option<u64> {
+    with_active_proc_view(|_, caller| caller.tgid as u64)
+        .or_else(|| task_status(None).map(|st| st.tgid))
+}
+
 pub fn check_pid_ptrace_read(pid: Option<u64>) -> Result<(), FsError> {
     with_active_proc_view(|scheduler, caller| {
         let target_tgid = match pid {
             None => caller.tgid,
             Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
         };
-        scheduler
-            .check_proc_ptrace_read(caller, target_tgid)
-            .map(|_| ())
-            .map_err(map_ptrace_err)
+        if find_live_target(scheduler, caller, target_tgid).is_some() {
+            return scheduler
+                .check_proc_ptrace_read(caller, target_tgid)
+                .map(|_| ())
+                .map_err(map_ptrace_err);
+        }
+        zombie_ptrace_check(caller, target_tgid).unwrap_or(Err(FsError::NotFound))
     })
     .unwrap_or(Err(FsError::NotFound))
 }
@@ -184,7 +252,13 @@ pub fn pid_fd_owner(pid: Option<u64>) -> Option<(u32, u32)> {
                 Some((0, 0))
             };
         }
-        task_status(Some(target_tgid as u64)).map(|st| (st.uid[1], st.gid[1]))
+        let tasks = PROC_TASKS.lock();
+        let snap = tasks.get(&(target_tgid as u64))?;
+        if snap.dumpable == 1 {
+            Some((snap.status.uid[1], snap.status.gid[1]))
+        } else {
+            Some((0, 0))
+        }
     })
     .flatten()
 }

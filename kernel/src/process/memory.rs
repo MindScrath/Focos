@@ -267,15 +267,16 @@ impl Memory {
             .checked_next_multiple_of(PAGE_SIZE)
             .unwrap_or(usize::MAX);
         let has_heap = self.heap_base != 0 && self.brk > self.heap_base && heap_start < heap_end;
-        let classify_anon = |start: usize, end: usize| -> alloc::string::String {
-            if start >= STACK_LIMIT_BASE && end <= STACK_TOP {
-                alloc::string::String::from(" [stack]")
-            } else if has_heap && start >= heap_start && end <= heap_end {
-                alloc::string::String::from(" [heap]")
-            } else {
-                alloc::string::String::new()
-            }
-        };
+        let classify_private_anon =
+            |start: usize, end: usize, is_stack: bool| -> alloc::string::String {
+                if is_stack {
+                    alloc::string::String::from(" [stack]")
+                } else if has_heap && start >= heap_start && end <= heap_end {
+                    alloc::string::String::from(" [heap]")
+                } else {
+                    alloc::string::String::new()
+                }
+            };
         struct Seg {
             start: usize,
             end: usize,
@@ -288,7 +289,7 @@ impl Memory {
             label: alloc::string::String,
         }
         let mut segs: Vec<Seg> = Vec::new();
-        let mut file_meta_cache: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+        let mut file_meta_cache: BTreeMap<usize, (u64, u64, bool)> = BTreeMap::new();
         for (&vpn, page) in self.pages.borrow().range(..VirtAddr(SIGNAL_RETURN).floor()) {
             let start = vpn.start_addr().0;
             let end = start + PAGE_SIZE;
@@ -300,19 +301,25 @@ impl Memory {
                 PageFrame::Shared { page: fp, .. } | PageFrame::FilePrivate { page: fp, .. } => {
                     let file = fp.file();
                     let file_key = alloc::sync::Arc::as_ptr(&file) as usize;
-                    let (dev, ino) = *file_meta_cache
-                        .entry(file_key)
-                        .or_insert_with(|| file.stat().map_or((0, file.ino()), |m| (m.dev, m.ino)));
+                    let (dev, ino, deleted) =
+                        *file_meta_cache.entry(file_key).or_insert_with(|| {
+                            file.stat()
+                                .map_or((0, file.ino(), false), |m| (m.dev, m.ino, m.nlink == 0))
+                        });
                     let path = file.path_hint();
                     let label = if path.is_empty() {
                         alloc::string::String::new()
+                    } else if deleted {
+                        alloc::format!(" {path} (deleted)")
                     } else {
                         alloc::format!(" {path}")
                     };
                     (0, fp.offset(), dev, ino, label)
                 }
-                PageFrame::Private(_) => (0, 0, 0, 0, classify_anon(start, end)),
-                PageFrame::SharedAnon(_, rid) => (*rid, 0, 0, 0, classify_anon(start, end)),
+                PageFrame::Private(_) => {
+                    (0, 0, 0, 0, classify_private_anon(start, end, page.is_stack))
+                }
+                PageFrame::SharedAnon(_, rid) => (*rid, 0, 0, 0, alloc::string::String::new()),
             };
             segs.push(Seg {
                 start,
@@ -327,18 +334,21 @@ impl Memory {
             });
         }
         for area in self.lazy_anon.borrow().iter() {
-            let mut cuts = [
-                area.range.start,
-                area.range.end,
-                STACK_LIMIT_BASE,
-                STACK_TOP,
-                if has_heap {
-                    heap_start
-                } else {
-                    area.range.start
-                },
-                if has_heap { heap_end } else { area.range.start },
-            ];
+            if area.is_stack || !has_heap {
+                segs.push(Seg {
+                    start: area.range.start,
+                    end: area.range.end,
+                    flags: area.flags,
+                    shared: false,
+                    shared_anon_id: 0,
+                    file_offset: 0,
+                    dev: 0,
+                    ino: 0,
+                    label: classify_private_anon(area.range.start, area.range.end, area.is_stack),
+                });
+                continue;
+            }
+            let mut cuts = [area.range.start, area.range.end, heap_start, heap_end];
             cuts.sort_unstable();
             for pair in cuts.windows(2) {
                 let s = pair[0].max(area.range.start);
@@ -355,7 +365,7 @@ impl Memory {
                     file_offset: 0,
                     dev: 0,
                     ino: 0,
-                    label: classify_anon(s, e),
+                    label: classify_private_anon(s, e, false),
                 });
             }
         }

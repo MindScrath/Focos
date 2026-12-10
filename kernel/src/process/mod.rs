@@ -271,46 +271,22 @@ impl Task {
             Some(node.clone())
         };
 
-        let mut name = raw.to_string();
+        let name = raw.to_string();
         let mut proc_path = None;
-        if let Some(dir) = &dir {
-            if dir.belongs_to(&self.mount_ns)
-                && let Ok(path) = dir.directory_path(&self.mount_ns)
-            {
-                if path == "/proc" {
-                    name = self.rewrite_proc_self(raw);
-                } else if path == "/"
-                    && let Some(rest) = raw.strip_prefix("proc/")
-                {
-                    name = format!("proc/{}", self.rewrite_proc_self(rest));
-                }
-                if path == "/proc"
-                    || path.starts_with("/proc/")
-                    || (path == "/" && raw.starts_with("proc/"))
-                {
-                    proc_path = Some(format!("{}/{name}", path.trim_end_matches('/')));
-                }
-            }
-        } else if let Some(rest) = raw.strip_prefix("/proc/") {
-            name = format!("/proc/{}", self.rewrite_proc_self(rest));
+        if let Some(dir) = &dir
+            && dir.belongs_to(&self.mount_ns)
+            && let Ok(path) = dir.directory_path(&self.mount_ns)
+            && (path == "/proc"
+                || path.starts_with("/proc/")
+                || (path == "/" && raw.starts_with("proc/")))
+        {
+            proc_path = Some(format!("{}/{name}", path.trim_end_matches('/')));
         }
         Ok(TaskPath {
             dir,
             name,
             proc_path,
         })
-    }
-
-    fn rewrite_proc_self(&self, name: &str) -> String {
-        if name == "self" {
-            return self.tgid.to_string();
-        }
-        if let Some(rest) = name.strip_prefix("self/")
-            && rest != "mounts"
-        {
-            return format!("{}/{rest}", self.tgid);
-        }
-        name.to_string()
     }
 
     fn finish(&mut self, value: isize) {
@@ -334,12 +310,16 @@ impl TaskPath {
         self.proc_path.as_deref().unwrap_or(&self.name)
     }
 
-    fn proc_exe_tgid(&self) -> Option<usize> {
-        self.proc_name()
+    fn proc_exe_tgid(&self, self_tgid: usize) -> Option<usize> {
+        let mid = self
+            .proc_name()
             .strip_prefix("/proc/")?
-            .strip_suffix("/exe")?
-            .parse()
-            .ok()
+            .strip_suffix("/exe")?;
+        if mid == "self" {
+            Some(self_tgid)
+        } else {
+            mid.parse().ok()
+        }
     }
 
     fn absolute(name: String) -> Self {
@@ -496,11 +476,36 @@ impl Scheduler {
     }
 
     pub(super) fn live_task_by_tgid(&self, tgid: usize) -> Option<&Task> {
-        self.live().find(|t| t.tgid == tgid)
+        let mut fallback = None;
+        for task in self.live() {
+            if task.tgid == tgid {
+                if task.pid == tgid {
+                    return Some(task);
+                }
+                if fallback.is_none() {
+                    fallback = Some(task);
+                }
+            }
+        }
+        fallback
     }
 
     pub(super) fn with_proc_view<R>(&self, caller: &Task, f: impl FnOnce() -> R) -> R {
         runtime::with_proc_view(self, caller, f)
+    }
+
+    pub(super) fn resolve_external_fd(
+        &self,
+        caller: &Task,
+        pid: Option<u64>,
+        target_fd: usize,
+    ) -> Result<Rc<fd::OpenFile>> {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
+        };
+        let target = self.check_proc_ptrace_read(caller, target_tgid)?;
+        target.fds.get(target_fd).map_err(|_| ENOENT)
     }
 
     pub(super) fn check_proc_ptrace_read<'a>(
@@ -509,9 +514,13 @@ impl Scheduler {
         target_tgid: usize,
     ) -> Result<&'a Task> {
         if target_tgid == caller.tgid {
-            return Ok(caller);
+            return Ok(if caller.pid == target_tgid {
+                caller
+            } else {
+                self.live_task_by_tgid(target_tgid).unwrap_or(caller)
+            });
         }
-        let target = self.live().find(|t| t.tgid == target_tgid).ok_or(ENOENT)?;
+        let target = self.live_task_by_tgid(target_tgid).ok_or(ENOENT)?;
         let Creds {
             uid,
             euid,

@@ -241,7 +241,7 @@ impl Scheduler {
                     })?
                 } else {
                     let path = task.path(a, &raw)?;
-                    if let Some(tgid) = path.proc_exe_tgid() {
+                    if let Some(tgid) = path.proc_exe_tgid(task.tgid) {
                         self.check_proc_ptrace_read(task, tgid)?.exe_path.clone()
                     } else {
                         self.with_proc_view(task, || {
@@ -324,12 +324,7 @@ impl Scheduler {
                     }) {
                         Ok(stats) => stats,
                         Err(FsError::ExternalFd(pid, target_fd)) => {
-                            let target_tgid = match pid {
-                                None => task.tgid,
-                                Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
-                            };
-                            let target = self.check_proc_ptrace_read(task, target_tgid)?;
-                            target.fds.get(target_fd).map_err(|_| ENOENT)?.fs_stats()?
+                            self.resolve_external_fd(task, pid, target_fd)?.fs_stats()?
                         }
                         Err(err) => return Err(err.to_errno()),
                     }
@@ -356,7 +351,7 @@ impl Scheduler {
                 0
             }
             nr::UTIMENSAT => {
-                self.with_proc_view(task, || set_file_times(task, a, b, c, d))?;
+                set_file_times(self, task, a, b, c, d)?;
                 0
             }
             nr::TRUNCATE => {
@@ -375,12 +370,7 @@ impl Scheduler {
                 }) {
                     Ok(node) => node,
                     Err(FsError::ExternalFd(pid, target_fd)) => {
-                        let target_tgid = match pid {
-                            None => task.tgid,
-                            Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
-                        };
-                        let target = self.check_proc_ptrace_read(task, target_tgid)?;
-                        target.fds.get(target_fd).map_err(|_| ENOENT)?;
+                        self.resolve_external_fd(task, pid, target_fd)?;
                         return Err(EINVAL);
                     }
                     Err(err) => return Err(err.to_errno()),
@@ -497,9 +487,19 @@ impl Scheduler {
             nr::FCHMODAT => {
                 // Linux fchmodat(dirfd, pathname, mode) 仅取 3 个参数，不含 flags。
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                let meta = match self.with_proc_view(task, || {
+                    volume
+                        .vfs
+                        .stat_as(path.base(), &path.name, true, &task.fs_creds())
+                }) {
+                    Ok(meta) => meta,
+                    Err(FsError::ExternalFd(pid, target_fd)) => {
+                        self.resolve_external_fd(task, pid, target_fd)?;
+                        return Err(EINVAL);
+                    }
+                    Err(err) => return Err(err.to_errno()),
+                };
                 self.with_proc_view(task, || {
-                    let meta =
-                        volume.info_at_as(path.base(), &path.name, true, &task.fs_creds())?;
                     if volume
                         .vfs
                         .read_only_with_follow_as(path.base(), &path.name, true, &task.fs_creds())
@@ -529,9 +529,19 @@ impl Scheduler {
                 }
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 let follow = d & 0x100 == 0;
+                let meta = match self.with_proc_view(task, || {
+                    volume
+                        .vfs
+                        .stat_as(path.base(), &path.name, follow, &task.fs_creds())
+                }) {
+                    Ok(meta) => meta,
+                    Err(FsError::ExternalFd(pid, target_fd)) => {
+                        self.resolve_external_fd(task, pid, target_fd)?;
+                        return Err(EINVAL);
+                    }
+                    Err(err) => return Err(err.to_errno()),
+                };
                 self.with_proc_view(task, || {
-                    let meta =
-                        volume.info_at_as(path.base(), &path.name, follow, &task.fs_creds())?;
                     if volume
                         .vfs
                         .read_only_with_follow_as(path.base(), &path.name, follow, &task.fs_creds())
@@ -595,9 +605,19 @@ impl Scheduler {
                 } else {
                     let path = task.path(a, &raw)?;
                     let follow = e & 0x100 == 0;
+                    let meta = match self.with_proc_view(task, || {
+                        volume
+                            .vfs
+                            .stat_as(path.base(), &path.name, follow, &task.fs_creds())
+                    }) {
+                        Ok(meta) => meta,
+                        Err(FsError::ExternalFd(pid, target_fd)) => {
+                            self.resolve_external_fd(task, pid, target_fd)?;
+                            return Err(EINVAL);
+                        }
+                        Err(err) => return Err(err.to_errno()),
+                    };
                     self.with_proc_view(task, || {
-                        let meta =
-                            volume.info_at_as(path.base(), &path.name, follow, &task.fs_creds())?;
                         if volume
                             .vfs
                             .read_only_with_follow_as(
@@ -791,12 +811,7 @@ impl Scheduler {
                             .map_err(FsError::to_errno)?;
                     }
                     Err(FsError::ExternalFd(pid, target_fd)) => {
-                        let target_tgid = match pid {
-                            None => task.tgid,
-                            Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
-                        };
-                        let target = self.check_proc_ptrace_read(task, target_tgid)?;
-                        let orig = target.fds.get(target_fd).map_err(|_| ENOENT)?;
+                        let orig = self.resolve_external_fd(task, pid, target_fd)?;
                         let (can_read, can_write) = orig.proc_access_caps();
                         if c & usize::from(MAY_EXEC) != 0 {
                             return Err(EACCES);
@@ -859,7 +874,7 @@ impl Scheduler {
             }
             nr::OPENAT => {
                 let mut path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                let volume = if let Some(tgid) = path.proc_exe_tgid() {
+                let volume = if let Some(tgid) = path.proc_exe_tgid(task.tgid) {
                     let target = self.check_proc_ptrace_read(task, tgid)?;
                     path = TaskPath::absolute(target.exe_path.clone());
                     target.volume()
@@ -874,12 +889,7 @@ impl Scheduler {
                 }) {
                     Ok(new_fd) => new_fd,
                     Err(Ok(FsError::ExternalFd(pid, target_fd))) => {
-                        let target_tgid = match pid {
-                            None => task.tgid,
-                            Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
-                        };
-                        let target = self.check_proc_ptrace_read(task, target_tgid)?;
-                        let orig = target.fds.get(target_fd).map_err(|_| ENOENT)?;
+                        let orig = self.resolve_external_fd(task, pid, target_fd)?;
                         let reopened = orig.reopen_proc_fd(c)?;
                         task.fds
                             .install_existing(reopened, c & super::fd::CLOEXEC != 0)?
@@ -1872,7 +1882,7 @@ impl Scheduler {
             nr::EXECVE => {
                 let mem = task.memory.borrow();
                 let mut path = task.path((-100isize) as usize, &mem.string(a, 4096)?)?;
-                let target_volume = if let Some(tgid) = path.proc_exe_tgid() {
+                let target_volume = if let Some(tgid) = path.proc_exe_tgid(task.tgid) {
                     let target = self.check_proc_ptrace_read(task, tgid)?;
                     path = TaskPath::absolute(target.exe_path.clone());
                     Some(target.volume())
@@ -2155,7 +2165,7 @@ impl Scheduler {
         }
         let path = task.path(dirfd, &name)?;
         let volume = task.volume();
-        if let Some(tgid) = path.proc_exe_tgid() {
+        if let Some(tgid) = path.proc_exe_tgid(task.tgid) {
             let target = self.check_proc_ptrace_read(task, tgid)?;
             return if flags & NOFOLLOW != 0 {
                 Ok(Metadata {
@@ -2894,6 +2904,7 @@ impl PipeWrite {
 }
 
 fn set_file_times(
+    scheduler: &Scheduler,
     task: &Task,
     dirfd: usize,
     path_ptr: usize,
@@ -2951,16 +2962,22 @@ fn set_file_times(
             .map_err(FsError::to_errno);
     }
     let path = task.path(dirfd, &path)?;
-    volume
-        .vfs
-        .set_times_as(
+    match scheduler.with_proc_view(task, || {
+        volume.vfs.set_times_as(
             path.base(),
             &path.name,
             flags & NOFOLLOW == 0,
             times,
             &task.fs_creds(),
         )
-        .map_err(FsError::to_errno)
+    }) {
+        Ok(()) => Ok(()),
+        Err(FsError::ExternalFd(pid, target_fd)) => {
+            scheduler.resolve_external_fd(task, pid, target_fd)?;
+            Err(ENODEV)
+        }
+        Err(err) => Err(err.to_errno()),
+    }
 }
 
 fn syslog(task: &Task, action: i32, buf: usize, len: i32) -> Result<Action> {

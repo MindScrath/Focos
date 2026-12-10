@@ -801,25 +801,7 @@ impl OpenFile {
                 }
                 Ok(Self::new(Kind::WritePipe(p), self.mode, keep))
             }
-            NonVfsObj::EventFd { inner, read, write } => {
-                let ok = match acc {
-                    0 => read,
-                    1 => write,
-                    2 => read && write,
-                    _ => false,
-                };
-                if !ok {
-                    return Err(EACCES);
-                }
-                Ok(Self::new(Kind::EventFd(inner), self.mode, keep))
-            }
-            NonVfsObj::TimerFd(t) => {
-                if acc != 0 {
-                    return Err(EACCES);
-                }
-                Ok(Self::new(Kind::TimerFd(t), self.mode, keep))
-            }
-            NonVfsObj::Epoll(_) => Err(EACCES),
+            NonVfsObj::EventFd { .. } | NonVfsObj::TimerFd(_) | NonVfsObj::Epoll(_) => Err(EACCES),
         }
     }
     pub fn is_eventfd(&self) -> bool {

@@ -569,6 +569,10 @@ pub trait ProcStateProvider: Send + Sync {
     fn pid_exists(&self, _pid: u64) -> bool {
         false
     }
+    /// 返回当前调用方进程的 TGID（用于将 `/proc/self/{maps,fd}` 绑定到打开时的具体 PID）。
+    fn current_pid(&self) -> Option<u64> {
+        None
+    }
     /// 返回 `/proc/{self,<pid>}/maps` 内容（由调用方按 ptrace-read 规则校验权限）。
     fn pid_maps(&self, _pid: Option<u64>) -> Result<String, FsError> {
         Err(FsError::NotFound)
@@ -576,6 +580,10 @@ pub trait ProcStateProvider: Send + Sync {
     /// 返回 `/proc/{self,<pid>}/fd` 目录中的打开 fd 编号列表（按 ptrace-read 规则校验权限）。
     fn pid_fds(&self, _pid: Option<u64>) -> Result<Vec<usize>, FsError> {
         Err(FsError::NotFound)
+    }
+    /// 返回 `/proc/{self,<pid>}/fd/<fd>` 符号链接元数据权限位（仅检查 fd 存在性，不触发 ptrace-read）。
+    fn pid_fd_mode(&self, _pid: Option<u64>, _fd: usize) -> Option<u16> {
+        None
     }
     /// 返回 `/proc/{self,<pid>}/fd/<fd>` 符号链接目标（按 ptrace-read 规则校验权限）。
     fn pid_fd_target(&self, _pid: Option<u64>, _fd: usize) -> Result<String, FsError> {
@@ -617,15 +625,13 @@ impl ProcFs {
         Self { provider }
     }
 
-    fn is_dir_ino(ino: u64) -> bool {
+    fn is_dir_ino(&self, ino: u64) -> bool {
+        if ino == PROC_SELF_INO {
+            return self.provider.current_pid().is_none();
+        }
         matches!(
             ino,
-            PROC_ROOT_INO
-                | PROC_SYS_INO
-                | PROC_SYS_KERNEL_INO
-                | PROC_SYS_FS_INO
-                | PROC_SELF_INO
-                | PROC_SELF_FD_INO
+            PROC_ROOT_INO | PROC_SYS_INO | PROC_SYS_KERNEL_INO | PROC_SYS_FS_INO | PROC_SELF_FD_INO
         ) || (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&ino)
             || (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&ino)
     }
@@ -786,9 +792,20 @@ impl Filesystem for ProcFs {
     }
 
     fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
+        if ino == PROC_SELF_INO
+            && let Some(pid) = self.provider.current_pid()
+        {
+            let target = format!("{pid}");
+            return Ok(Self::proc_meta(
+                ino,
+                NodeKind::Symlink,
+                0o120777,
+                target.len() as u64,
+            ));
+        }
         if let Some((pid, fd)) = Self::decode_fd_link_ino(ino) {
-            let target = self.provider.pid_fd_target(pid, fd)?;
-            let mut meta = Self::proc_meta(ino, NodeKind::Symlink, 0o120700, target.len() as u64);
+            let mode = self.provider.pid_fd_mode(pid, fd).unwrap_or(0o120700);
+            let mut meta = Self::proc_meta(ino, NodeKind::Symlink, mode, 64);
             if let Some((uid, gid)) = self.provider.pid_fd_owner(pid) {
                 meta.uid = uid;
                 meta.gid = gid;
@@ -805,9 +822,6 @@ impl Filesystem for ProcFs {
         }
         if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&ino) {
             let pid = ino - PROC_PID_FD_BASE;
-            if !self.provider.pid_exists(pid) {
-                return Err(FsError::NotFound);
-            }
             let mut meta = Self::proc_meta(ino, NodeKind::Directory, 0o040500, 0);
             if let Some((uid, gid)) = self.provider.pid_fd_owner(Some(pid)) {
                 meta.uid = uid;
@@ -825,9 +839,6 @@ impl Filesystem for ProcFs {
         }
         if (PROC_PID_MAPS_BASE + 1..=PROC_PID_MAPS_BASE + PROC_PID_LIMIT).contains(&ino) {
             let pid = ino - PROC_PID_MAPS_BASE;
-            if !self.provider.pid_exists(pid) {
-                return Err(FsError::NotFound);
-            }
             let mut meta = Self::proc_meta(ino, NodeKind::RegularFile, 0o100444, 0);
             if let Some((uid, gid)) = self.provider.pid_fd_owner(Some(pid)) {
                 meta.uid = uid;
@@ -840,7 +851,7 @@ impl Filesystem for ProcFs {
         {
             return Err(FsError::NotFound);
         }
-        if Self::is_dir_ino(ino) {
+        if self.is_dir_ino(ino) {
             return Ok(Self::proc_meta(ino, NodeKind::Directory, 0o040555, 0));
         }
         let content = self.render_file(ino)?;
@@ -853,7 +864,7 @@ impl Filesystem for ProcFs {
     }
 
     fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError> {
-        if !Self::is_dir_ino(parent) {
+        if !self.is_dir_ino(parent) {
             return Err(FsError::NotADirectory);
         }
         if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&parent)
@@ -910,39 +921,50 @@ impl Filesystem for ProcFs {
             (PROC_SELF_INO, "mounts") => PROC_SELF_MOUNTS_INO,
             (PROC_SELF_INO, "status") => PROC_SELF_STATUS_INO,
             (PROC_SELF_INO, "maps") => {
-                return match self.stat(PROC_SELF_MAPS_INO) {
-                    Ok(meta) => Ok(Some(meta)),
-                    Err(FsError::NotFound) => Ok(None),
-                    Err(err) => Err(err),
-                };
-            }
-            (PROC_SELF_INO, "fd") => PROC_SELF_FD_INO,
-            (PROC_SELF_FD_INO, s) => {
-                let Some(fd) = Self::parse_strict_fd(s) else {
-                    return Ok(None);
-                };
-                let Some(ino) = Self::encode_fd_link_ino(None, fd) else {
-                    return Ok(None);
-                };
+                let ino = self
+                    .provider
+                    .current_pid()
+                    .filter(|&p| (1..=PROC_PID_LIMIT).contains(&p))
+                    .map_or(PROC_SELF_MAPS_INO, |p| PROC_PID_MAPS_BASE + p);
                 return match self.stat(ino) {
                     Ok(meta) => Ok(Some(meta)),
                     Err(FsError::NotFound) => Ok(None),
                     Err(err) => Err(err),
                 };
+            }
+            (PROC_SELF_INO, "fd") => self
+                .provider
+                .current_pid()
+                .filter(|&p| (1..=PROC_PID_LIMIT).contains(&p))
+                .map_or(PROC_SELF_FD_INO, |p| PROC_PID_FD_BASE + p),
+            (PROC_SELF_FD_INO, s) => {
+                let Some(fd) = Self::parse_strict_fd(s) else {
+                    return Ok(None);
+                };
+                let bound_pid = self
+                    .provider
+                    .current_pid()
+                    .filter(|&p| (1..=PROC_PID_LIMIT).contains(&p));
+                if self.provider.pid_fd_mode(bound_pid, fd).is_none() {
+                    return Ok(None);
+                }
+                let Some(ino) = Self::encode_fd_link_ino(bound_pid, fd) else {
+                    return Ok(None);
+                };
+                return self.stat(ino).map(Some);
             }
             (p, s) if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&p) => {
                 let pid = p - PROC_PID_FD_BASE;
                 let Some(fd) = Self::parse_strict_fd(s) else {
                     return Ok(None);
                 };
+                if self.provider.pid_fd_mode(Some(pid), fd).is_none() {
+                    return Ok(None);
+                }
                 let Some(ino) = Self::encode_fd_link_ino(Some(pid), fd) else {
                     return Ok(None);
                 };
-                return match self.stat(ino) {
-                    Ok(meta) => Ok(Some(meta)),
-                    Err(FsError::NotFound) => Ok(None),
-                    Err(err) => Err(err),
-                };
+                return self.stat(ino).map(Some);
             }
             (p, "mounts")
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
@@ -1000,7 +1022,15 @@ impl Filesystem for ProcFs {
                 entry(PROC_VERSION_INO, NodeKind::RegularFile, "version"),
                 entry(PROC_CPUINFO_INO, NodeKind::RegularFile, "cpuinfo"),
                 entry(PROC_SYS_INO, NodeKind::Directory, "sys"),
-                entry(PROC_SELF_INO, NodeKind::Directory, "self"),
+                entry(
+                    PROC_SELF_INO,
+                    if self.provider.current_pid().is_some() {
+                        NodeKind::Symlink
+                    } else {
+                        NodeKind::Directory
+                    },
+                    "self",
+                ),
             ]),
             PROC_SYS_INO => Ok(vec![
                 entry(PROC_SYS_INO, NodeKind::Directory, "."),
@@ -1101,10 +1131,19 @@ impl Filesystem for ProcFs {
     }
 
     fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        if Self::is_dir_ino(ino) {
+        if self.is_dir_ino(ino) {
             return Err(FsError::IsADirectory);
         }
-        let content = self.render_file(ino)?;
+        let content = match self.render_file(ino) {
+            Ok(text) => text,
+            Err(FsError::NotFound)
+                if (PROC_PID_MAPS_BASE + 1..=PROC_PID_MAPS_BASE + PROC_PID_LIMIT)
+                    .contains(&ino) =>
+            {
+                return Ok(0);
+            }
+            Err(err) => return Err(err),
+        };
         let bytes = content.as_bytes();
         let Ok(start) = usize::try_from(offset) else {
             return Ok(0);
@@ -1143,6 +1182,11 @@ impl Filesystem for ProcFs {
     }
 
     fn read_symlink(&self, ino: u64) -> Result<String, FsError> {
+        if ino == PROC_SELF_INO
+            && let Some(pid) = self.provider.current_pid()
+        {
+            return Ok(format!("{pid}"));
+        }
         let Some((pid, fd)) = Self::decode_fd_link_ino(ino) else {
             return Err(FsError::InvalidInput);
         };
