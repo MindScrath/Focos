@@ -2410,6 +2410,9 @@ fn pio(
     mut offset: u64,
     write: bool,
 ) -> Result<Action> {
+    if file.is_eventfd() && ((write && !file.can_write()) || (!write && !file.can_read())) {
+        return Err(EBADF);
+    }
     if file.is_anon_fd() {
         return Err(ESPIPE);
     }
