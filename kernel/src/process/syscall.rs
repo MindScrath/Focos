@@ -3061,42 +3061,16 @@ fn time_pair(task: &Task, address: usize, seconds: u64, fraction: u64) -> Result
     task.memory.borrow().write(address, &data)
 }
 
-/// RV64 asm-generic struct stat (128 bytes), including the ABI padding.
 fn stat(task: &Task, address: usize, m: &Metadata) -> Result<()> {
-    let mut data = [0u8; 128];
-    data[0..8].copy_from_slice(&m.dev.to_le_bytes());
-    data[8..16].copy_from_slice(&m.ino.to_le_bytes());
-    data[16..20].copy_from_slice(&u32::from(m.mode).to_le_bytes());
-    data[20..24].copy_from_slice(&u32::from(m.nlink).to_le_bytes());
-    data[24..28].copy_from_slice(&m.uid.to_le_bytes());
-    data[28..32].copy_from_slice(&m.gid.to_le_bytes());
-    data[32..40].copy_from_slice(&m.rdev.to_le_bytes());
-    data[48..56].copy_from_slice(&m.size.to_le_bytes());
-    data[56..60].copy_from_slice(&4096u32.to_le_bytes());
-    data[64..72].copy_from_slice(&m.blocks.to_le_bytes());
-    for (i, t) in [(72, m.atime), (88, m.mtime), (104, m.ctime)] {
-        data[i..i + 8].copy_from_slice(&t.to_le_bytes());
-    }
-    task.memory.borrow().write(address, &data)
+    task.memory
+        .borrow()
+        .write(address, &crate::fs::stat_bytes(m))
 }
 
 fn statx(task: &Task, address: usize, m: Metadata) -> Result<()> {
-    let mut data = [0u8; 256];
-    data[..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // STATX_BASIC_STATS
-    data[4..8].copy_from_slice(&4096u32.to_le_bytes());
-    data[16..20].copy_from_slice(&u32::from(m.nlink).to_le_bytes());
-    data[20..24].copy_from_slice(&m.uid.to_le_bytes());
-    data[24..28].copy_from_slice(&m.gid.to_le_bytes());
-    data[28..30].copy_from_slice(&m.mode.to_le_bytes());
-    data[32..40].copy_from_slice(&m.ino.to_le_bytes());
-    data[40..48].copy_from_slice(&m.size.to_le_bytes());
-    data[48..56].copy_from_slice(&m.blocks.to_le_bytes());
-    for (i, t) in [(64, m.atime), (96, m.ctime), (112, m.mtime)] {
-        data[i..i + 8].copy_from_slice(&t.to_le_bytes());
-    }
-    data[136..140].copy_from_slice(&((m.dev >> 8) as u32).to_le_bytes());
-    data[140..144].copy_from_slice(&((m.dev & 0xff) as u32).to_le_bytes());
-    task.memory.borrow().write(address, &data)
+    task.memory
+        .borrow()
+        .write(address, &crate::fs::statx_bytes(&m))
 }
 
 fn getdents(task: &Task, fd: usize, address: usize, count: usize) -> Result<usize> {

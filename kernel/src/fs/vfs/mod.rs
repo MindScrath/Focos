@@ -124,6 +124,59 @@ impl NodeKind {
     }
 }
 
+/// 与 `gnu_dev_makedev` 的编码对称的解码：主设备号取 8 位以上部分，
+/// 次设备号低 8 位在 `dev & 0xff`，其余在 `dev >> 12`。
+pub fn dev_major(dev: u64) -> u32 {
+    (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32
+}
+
+pub fn dev_minor(dev: u64) -> u32 {
+    ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32
+}
+
+/// RV64 asm-generic `struct stat`（128 字节），`st_rdev` 在 32..40。
+pub fn stat_bytes(m: &Metadata) -> [u8; 128] {
+    let mut data = [0u8; 128];
+    data[0..8].copy_from_slice(&m.dev.to_le_bytes());
+    data[8..16].copy_from_slice(&m.ino.to_le_bytes());
+    data[16..20].copy_from_slice(&u32::from(m.mode).to_le_bytes());
+    data[20..24].copy_from_slice(&u32::from(m.nlink).to_le_bytes());
+    data[24..28].copy_from_slice(&m.uid.to_le_bytes());
+    data[28..32].copy_from_slice(&m.gid.to_le_bytes());
+    data[32..40].copy_from_slice(&m.rdev.to_le_bytes());
+    data[48..56].copy_from_slice(&m.size.to_le_bytes());
+    data[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    data[64..72].copy_from_slice(&m.blocks.to_le_bytes());
+    for (i, t) in [(72, m.atime), (88, m.mtime), (104, m.ctime)] {
+        data[i..i + 8].copy_from_slice(&t.to_le_bytes());
+    }
+    data
+}
+
+/// RV64 asm-generic `struct statx`（256 字节）。`stx_rdev_major/minor` 在
+/// 128..132 / 132..136，`stx_dev_major/minor` 在 136..140 / 140..144。
+pub fn statx_bytes(m: &Metadata) -> [u8; 256] {
+    let mut data = [0u8; 256];
+    data[..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // STATX_BASIC_STATS
+    data[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    data[16..20].copy_from_slice(&u32::from(m.nlink).to_le_bytes());
+    data[20..24].copy_from_slice(&m.uid.to_le_bytes());
+    data[24..28].copy_from_slice(&m.gid.to_le_bytes());
+    data[28..30].copy_from_slice(&m.mode.to_le_bytes());
+    data[32..40].copy_from_slice(&m.ino.to_le_bytes());
+    data[40..48].copy_from_slice(&m.size.to_le_bytes());
+    data[48..56].copy_from_slice(&m.blocks.to_le_bytes());
+    for (i, t) in [(64, m.atime), (96, m.ctime), (112, m.mtime)] {
+        data[i..i + 8].copy_from_slice(&t.to_le_bytes());
+    }
+    // 走 stat 和走 statx 的调用方必须拿到同样的设备号。
+    data[128..132].copy_from_slice(&dev_major(m.rdev).to_le_bytes());
+    data[132..136].copy_from_slice(&dev_minor(m.rdev).to_le_bytes());
+    data[136..140].copy_from_slice(&dev_major(m.dev).to_le_bytes());
+    data[140..144].copy_from_slice(&dev_minor(m.dev).to_le_bytes());
+    data
+}
+
 /// 统一 VFS 元数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metadata {

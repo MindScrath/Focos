@@ -21,6 +21,8 @@ const DEV_URANDOM_INO: u64 = 6;
 const DEV_RANDOM_INO: u64 = 7;
 const DEV_MISC_INO: u64 = 8;
 const DEV_LOOP_CTL_INO: u64 = 9;
+/// `/dev/tty` 单独一个 inode：设备号是 5:0，但 I/O 仍走同一个控制台。
+const DEV_TTY_INO: u64 = 10;
 const DEV_BLOCK_INO_BASE: u64 = 16;
 const DEV_LOOP_INO_BASE: u64 = 0x1000;
 
@@ -62,7 +64,14 @@ fn dev_rdev(ino: u64) -> u64 {
         DEV_RANDOM_INO => make(1, 8),
         DEV_URANDOM_INO => make(1, 9),
         DEV_CONSOLE_INO => make(5, 1),
+        DEV_TTY_INO => make(5, 0),
         DEV_RTC_INO => make(10, 135),
+        // 块设备按槽位区分：主设备号 2（virtio-blk），次设备号是槽位偏移。
+        ino if (DEV_BLOCK_INO_BASE..DEV_LOOP_INO_BASE).contains(&ino) => {
+            make(2, ino - DEV_BLOCK_INO_BASE)
+        }
+        // loop 设备主设备号 7，次设备号从 0 起。
+        ino if ino >= DEV_LOOP_INO_BASE => make(7, ino - DEV_LOOP_INO_BASE),
         _ => 0,
     }
 }
@@ -146,7 +155,7 @@ impl DevFs {
 
 impl Filesystem for DevFs {
     fn console_io(&self, ino: u64) -> Option<&dyn ConsoleIo> {
-        (ino == DEV_CONSOLE_INO).then_some(self.console.as_ref())
+        matches!(ino, DEV_CONSOLE_INO | DEV_TTY_INO).then_some(self.console.as_ref())
     }
 
     fn block_device(&self, ino: u64) -> Option<Arc<dyn SharedBlockDevice>> {
@@ -183,6 +192,7 @@ impl Filesystem for DevFs {
                 Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666))
             }
             DEV_CONSOLE_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020620)),
+            DEV_TTY_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666)),
             DEV_RTC_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020644)),
             DEV_LOOP_CTL_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020660)),
             _ => {
@@ -213,7 +223,8 @@ impl Filesystem for DevFs {
             "." | ".." => DEV_ROOT_INO,
             "null" => DEV_NULL_INO,
             "zero" => DEV_ZERO_INO,
-            "console" | "tty" => DEV_CONSOLE_INO,
+            "console" => DEV_CONSOLE_INO,
+            "tty" => DEV_TTY_INO,
             "rtc0" | "rtc" => DEV_RTC_INO,
             "urandom" => DEV_URANDOM_INO,
             "random" => DEV_RANDOM_INO,
@@ -288,7 +299,7 @@ impl Filesystem for DevFs {
                 name: "console".to_string(),
             },
             DirEntry {
-                ino: DEV_CONSOLE_INO,
+                ino: DEV_TTY_INO,
                 kind: NodeKind::CharDevice,
                 name: "tty".to_string(),
             },
@@ -342,7 +353,7 @@ impl Filesystem for DevFs {
                 buf.fill(0);
                 Ok(buf.len())
             }
-            DEV_CONSOLE_INO => self.console.read(buf),
+            DEV_CONSOLE_INO | DEV_TTY_INO => self.console.read(buf),
             DEV_RTC_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_URANDOM_INO | DEV_RANDOM_INO => {
                 if let Some(fill) = self.rng {
@@ -389,7 +400,7 @@ impl Filesystem for DevFs {
     fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         match ino {
             DEV_NULL_INO | DEV_ZERO_INO | DEV_URANDOM_INO | DEV_RANDOM_INO => Ok(data.len()),
-            DEV_CONSOLE_INO => self.console.write(data),
+            DEV_CONSOLE_INO | DEV_TTY_INO => self.console.write(data),
             DEV_RTC_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
             _ => {
@@ -426,8 +437,8 @@ impl Filesystem for DevFs {
 
     fn truncate(&self, ino: u64, _size: u64) -> Result<(), FsError> {
         match ino {
-            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO | DEV_RTC_INO | DEV_URANDOM_INO
-            | DEV_RANDOM_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
+            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO | DEV_TTY_INO | DEV_RTC_INO
+            | DEV_URANDOM_INO | DEV_RANDOM_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
             _ if self.block_device(ino).is_some() => Err(FsError::InvalidInput),
             _ => Err(FsError::NotFound),

@@ -1702,7 +1702,55 @@ fn devfs_char_devices_report_real_rdev() {
     // 普通文件没有设备号。
     let root = vfs.stat("/", "/", false).unwrap();
     assert_eq!(root.rdev, 0);
+    // tty 和 console 共用控制台 I/O，但设备号必须区分开：5:0 与 5:1。
+    let tty = vfs.stat("/", "/dev/tty", false).unwrap();
+    assert_eq!(tty.rdev, 5 << 8, "/dev/tty 应该是 5:0");
+    assert_eq!(null.rdev, (1 << 8) | 3);
+    let console = vfs.stat("/", "/dev/console", false).unwrap();
+    assert_eq!(console.rdev, (5 << 8) | 1, "/dev/console 应该是 5:1");
     vfs.umount("/dev").unwrap();
     vfs.sync_all().unwrap();
     root_fs.unmount().unwrap();
+}
+
+/// 同一设备走 stat 和走 statx 必须拿到一致的主次设备号。
+#[test]
+fn stat_and_statx_agree_on_rdev() {
+    use crate::fs::{stat_bytes, statx_bytes};
+    let meta = |rdev: u64| crate::fs::Metadata {
+        dev: 2,
+        ino: 2,
+        kind: crate::fs::NodeKind::CharDevice,
+        mode: 0o020666,
+        rdev,
+        uid: 0,
+        gid: 0,
+        nlink: 1,
+        size: 0,
+        blocks: 0,
+        atime: 0,
+        mtime: 0,
+        ctime: 0,
+    };
+    let at = |data: &[u8], offset: usize| {
+        u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+    };
+    for (name, rdev, major, minor) in [
+        ("/dev/null", (1u64 << 8) | 3, 1u32, 3u32),
+        ("/dev/tty", 5u64 << 8, 5, 0),
+        ("/dev/console", (5u64 << 8) | 1, 5, 1),
+        ("块设备槽 0", 2u64 << 8, 2, 0),
+        ("块设备槽 3", (2u64 << 8) | 3, 2, 3),
+    ] {
+        let m = meta(rdev);
+        let legacy = stat_bytes(&m);
+        assert_eq!(
+            u64::from_le_bytes(legacy[32..40].try_into().unwrap()),
+            rdev,
+            "{name}: st_rdev"
+        );
+        let extended = statx_bytes(&m);
+        assert_eq!(at(&extended, 128), major, "{name}: stx_rdev_major");
+        assert_eq!(at(&extended, 132), minor, "{name}: stx_rdev_minor");
+    }
 }
