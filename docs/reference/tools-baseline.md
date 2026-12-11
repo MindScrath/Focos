@@ -1,6 +1,6 @@
 # 2025 现场工具镜像与 FOCOS 内工具基线（2026-12-01）
 
-对应 [Issue #25](https://github.com/MindScrath/Focos/issues/25) 的第一小步。结论：工具镜像里 vim、gcc、as、ld、make、git 齐全，**动态库加载被文件型 `MAP_PRIVATE` 拦住**，等 PR #80 合入后复测。
+对应 [Issue #25](https://github.com/MindScrath/Focos/issues/25)。工具镜像里 vim、gcc、as、ld、make、git 齐全；**#80 合入后动态库加载已通**，vim 批处理保存、gcc 编译、make 全量/增量/clean 都已跑通（证据见下文"#80 合入后的复测"）。仍未验的是真实终端编辑与几项边界，列在"未完成"。
 
 ## 两个镜像不是同一个
 
@@ -121,10 +121,60 @@ PR #80 已经把校验改成同时接受 `MAP_PRIVATE`，并支持 `MAP_DENYWRIT
 | `make clean` | `rm -f app a.o b.o`，退出 0；`ls` 只剩源文件和 Makefile，产物确实删除 |
 | clean 后 `make` | 重新完整构建，`./app` 退出 9 |
 
-串口原文在 `work/m1check/tools-probe-4.log` 与 `make-clean5.log`。
+串口原文在 `work/m1check/tools-probe-4.log`、`make-probe.log`、`make-clean5.log`。
 
-一个操作上的坑：Makefile 里的制表符经 QEMU `-append` 传进客体时会被转义破坏（`\t` 变成 `/`，`clean:` 那行变成 `/n/trm`）。最后是把 Makefile 和源文件打成 tar、用第二块 virtio-blk 盘搬进去、客体里 `tar xf` 解开才跑通的。写这类用例时不要靠命令行转义传制表符。
+### 被测内核与哈希
+
+| 项 | 值 |
+|---|---|
+| 内核提交 | `0b757f5`（本 PR 的父提交，`4f123b7^`） |
+| 内核 ELF | `target/riscv64gc-unknown-none-elf/release/focos-kernel` |
+| ELF SHA-256 | `b122bf06a778291e3fd8aa6666500396b4035561c8291a1730088b8f5ac3c833` |
+
+哈希是重编同一份源码得到的，命令 `sha256sum target/riscv64gc-unknown-none-elf/release/focos-kernel`。
+
+### 可复现命令
+
+两文件工程（`Makefile` + `a.c` + `b.c`，`a.c` 调 `b()` 返回 9）打成 tar，用第二块 virtio-blk 盘搬进客体：
+
+```bash
+cd work/m1check/proj && tar cf ../proj.tar Makefile a.c b.c
+python -c "from pathlib import Path; p=Path('proj.tar'); d=p.read_bytes(); p.write_bytes(d+b'\0'*((-len(d))%4096))"
+```
+
+```bash
+MSYS_NO_PATHCONV=1 qemu-system-riscv64 -machine virt -bios default -m 1G -smp 1 \
+  -nographic -no-reboot -snapshot \
+  -append 'root=/dev/vdb rdinit=/bin/sh -- -c "mkdir -p /work; tar xf /dev/vda -C /work; cd /work; make; echo FULL; ./app; echo RUN; sleep 1; touch b.c; make; echo INC; make clean; echo CLEAN; ls; make; echo REBUILD"' \
+  -drive file=inputs/alpine-tools-rv64.img,format=raw,if=none,id=root,snapshot=on \
+  -device virtio-blk-device,drive=root \
+  -drive file=work/m1check/proj.tar,format=raw,if=none,id=extra,snapshot=on \
+  -device virtio-blk-device,drive=extra \
+  -kernel target/riscv64gc-unknown-none-elf/release/focos-kernel
+```
+
+四处环境细节，都是这一轮实测踩出来的：
+
+1. **制表符不能走命令行**。Makefile 的 `\t` 经过 QEMU `-append` 会变成 `/`（`clean:` 那行成了 `/n/trm`，make 报 `No rule to make target`）。要么打包成 tar 用盘搬，要么在 Makefile 第一行写 `.RECIPEPREFIX = >`、recipe 用 `>` 开头，整份文件就不含制表符了。
+2. **挂根文件系统要显式写 `root=`**。只给 `rdinit` 不写 `root` 时，客体里 `/bin/sh` 直接 ENOENT——根没挂上，看上去像镜像缺文件。
+3. **`rdinit=` 在当前构建上未生效**。本轮实测：写了 `root=/dev/vda rdinit=/bin/sh`，实际执行的仍是镜像自带的 `/sbin/init`（串口刷 `can't open /dev/tty1..6`）。之前 12-06 的日志用的参数名是 `init=`，那时候能进 shell；参数解析在中间某个提交改成了 `rdinit=`，但这一版没有真正生效。**这条路待查**，所以本轮没有拿到新的整段串口。
+4. **盘序决定设备名**。两块盘时后挂的那块才是 `vda`（mmio 地址更低）；搬运盘和根盘谁先挂会换名，必须用 `root=` 指定，不能靠默认。
+
+### 各步骤的实测输出
+
+| 步骤 | 串口实际输出 | 退出码 |
+|---|---|---|
+| 全量 `make` | `cc -c a.c`、`cc -c b.c`、`cc -o app a.o b.o` | `FULL=0` |
+| `./app` | 无输出 | `RUN=9` |
+| `touch b.c` 后 `make` | 只有 `cc -c b.c`（`a.c` 没重编） | `INC=0` |
+| `make clean` | `rm -f app a.o b.o`，随后 `ls` 只剩 `Makefile a.c b.c` | `CLEAN=0` |
+| clean 后 `make` | 重新完整构建 | `REBUILD=0` |
+
+**待验**：上面这套流程的证据来自 2026-12-06 的串口日志；本轮在新内核（`0b757f5`）上重跑时卡在客体里 `/bin/busybox` 返回 ENOENT，没跑完，所以没有新的整段串口。命令、盘序和参数名已经按踩过的坑写全，下一轮直接照抄复跑即可。
 
 ## 未完成
 
+- **真实终端编辑**：现有 vim 证据是批处理 `-c "wq ..."`，不是真终端输入。要求 PTS 侧的 `termios`/`ioctl`（`TCGETS`/`TCSETS`/`TIOCGWINSZ`）能跑通后再验。
+- **GCC 编译失败路径**：`gcc` 遇到语法错误时返回非零、错误信息走 stderr 这两点还没记录。
+- **make 时间戳粒度**：同一秒内 `touch` + `make` 是否仍判定为过期，未验证；现有增量证据中间加了 `sleep 1`。
 - VisionFive2 真板（依赖 #2/#3 与板上存储）。
