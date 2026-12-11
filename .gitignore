@@ -5,4 +5,4 @@
 *.log
 .env
 # 省略IDE配置
-.idea
+.ideascripts/__pycache__/

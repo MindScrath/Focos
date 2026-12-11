@@ -78,7 +78,10 @@ def elf_identity(data):
     needed = []
     if dynamic is not None:
         entries = []
-        for i in range(0, len(dynamic) - 15, 16):
+        # ELF64 的 Elf64_Dyn 是 16 字节，ELF32 的 Elf32_Dyn 只有 8 字节，
+        # 步长必须跟着位宽走，否则会把半个条目当成一个读。
+        step = 16 if is64 else 8
+        for i in range(0, len(dynamic) - (step - 1), step):
             tag, value = struct.unpack_from("<qQ" if is64 else "<iI", dynamic, i)
             if tag == 0:
                 break
