@@ -3,8 +3,8 @@
 #[cfg(target_os = "none")]
 use buddy_system_allocator::LockedHeap;
 
-/// 早期内核静态堆大小：24 MiB（位于 .bss，不增加镜像体积）。
-pub const KERNEL_HEAP_SIZE: usize = 24 * 1024 * 1024;
+/// 早期内核静态堆大小：32 MiB（2 的幂次对齐 buddy 分配器，位于 .bss，不增加镜像体积）。
+pub const KERNEL_HEAP_SIZE: usize = 32 * 1024 * 1024;
 
 #[cfg(target_os = "none")]
 #[global_allocator]
