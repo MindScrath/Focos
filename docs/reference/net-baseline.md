@@ -1,6 +1,6 @@
 # iperf / netperf 基线核对与首个失败点（2026-12-01）
 
-> 这是 2026-12-01 的基线快照，记录当时还没有 socket 的状态。socket 已接上，实现与最新结果见 [tcp-loopback.md](tcp-loopback.md)。
+> 这是 2026-12-01 的基线快照，记录当时还没有 socket 的状态，按当时的事实保留，不回填后来的进展。socket 接通之后的实现与结果另文记录。
 
 对应 [Issue #24](https://github.com/MindScrath/Focos/issues/24) 的第一个切片：核对固定比赛盘里的网络组脚本与二进制，在 FOCOS 上用原盘跑一遍能跑的入口，记录首个失败点，并标出 socket 要接进现有层的具体位置。
 
@@ -112,7 +112,7 @@ QEMU 的 DTB 带 `/chosen/rng-seed`，所以 `process::runtime::seeded()` 为真
 
 | 文件:行 | 现在的内容 | 需要什么 |
 |---|---|---|
-| `process/fd.rs:23` | `enum Kind { Node, ReadPipe, WritePipe }`，闭合枚举 | 加 `Socket` 变体。**这是 #80/#81 也在改的文件**，见待决问题 |
+| `process/fd.rs:23` | `enum Kind { Node, ReadPipe, WritePipe }`，闭合枚举 | 加 `Socket` 变体。**这是 #80/#81 也在改的文件**，改之前先和这两条对齐 |
 | `process/fd.rs:61` | `poll_events` 只按管道和控制台算就绪 | socket 的 IN/OUT/HUP/ERR |
 | `process/fd.rs:104` | `read_ready` 同样只覆盖节点和管道 | socket 有可读数据时返回 true |
 | `process/fd.rs:114`/`131` | `read`/`write` 只处理节点和管道 | socket 收发，空时返回 `EAGAIN` |
@@ -130,7 +130,7 @@ QEMU 的 DTB 带 `/chosen/rng-seed`，所以 `process::runtime::seeded()` 为真
 - 最新版 0.14.0（2026-08 前后），0.13.1、0.12.0 也在维护线上。全部 **0BSD** 许可，仓库 `https://github.com/smoltcp-rs/smoltcp`。
 - 0.14/0.13 的 MSRV 是 Rust 1.91，仓库锁的是 1.99.0，够用。0.12 的 MSRV 是 1.80。
 - 它有 `phy::Loopback`，回环不需要真的网卡；协议栈本身和板型无关，接 VisionFive2 时换 `phy` 实现即可。
-- 本轮还没有把它加进 `Cargo.toml`，因为要先定 `fd.rs` 的接口归属（见待决问题）。
+- 本轮还没有把它加进 `Cargo.toml`，因为要先定 `fd.rs` 的接口归属。
 
 ## 未完成
 

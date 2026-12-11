@@ -1734,3 +1734,47 @@ fn devfs_urandom_requires_trusted_source() {
     vfs.sync_all().unwrap();
     root_fs.unmount().unwrap();
 }
+
+/// `/dev/random` 与 `/dev/urandom` 共用同一套门控：无源不存在、有源可读、
+/// 熵池空了读取报错。
+#[test]
+fn devfs_random_follows_same_gating() {
+    let (vfs, root_fs) = make_ext4_vfs();
+    vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
+        .unwrap();
+    assert_eq!(
+        vfs.open("/", "/dev/random", OpenFlags::RDONLY, 0).err(),
+        Some(FsError::NotFound)
+    );
+    assert!(
+        !vfs.read_dir("/", "/dev")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == "random")
+    );
+    // 没有源时 stat 也要一致，不能摸到看不见的节点。
+    assert_eq!(
+        vfs.stat("/", "/dev/random", false).err(),
+        Some(FsError::NotFound)
+    );
+    vfs.umount("/dev").unwrap();
+
+    let dev_fs = Arc::new(DevFs::new(Arc::new(NullConsole)).with_rng(good_rng));
+    vfs.mount("/dev", dev_fs).unwrap();
+    let file = vfs.open("/", "/dev/random", OpenFlags::RDONLY, 0).unwrap();
+    let mut buf = [0u8; 4];
+    assert_eq!(file.read(&mut buf), Ok(4));
+    assert_eq!(buf, [0x5a; 4]);
+    drop(file);
+    vfs.umount("/dev").unwrap();
+
+    let dev_fs = Arc::new(DevFs::new(Arc::new(NullConsole)).with_rng(dead_rng));
+    vfs.mount("/dev", dev_fs).unwrap();
+    let file = vfs.open("/", "/dev/random", OpenFlags::RDONLY, 0).unwrap();
+    assert_eq!(file.read(&mut buf), Err(FsError::Io));
+    drop(file);
+
+    vfs.umount("/dev").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}

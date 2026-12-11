@@ -161,9 +161,13 @@ impl Filesystem for DevFs {
     fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
         match ino {
             DEV_ROOT_INO | DEV_MISC_INO => Ok(Self::dev_meta(ino, NodeKind::Directory, 0o040755)),
-            DEV_NULL_INO | DEV_ZERO_INO | DEV_URANDOM_INO | DEV_RANDOM_INO => {
+            DEV_NULL_INO | DEV_ZERO_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666)),
+            // 没有可信随机源时 lookup/read_dir 已经隐藏了这两个节点，
+            // stat 也要一致，否则 fstatat 能摸到看不见的节点。
+            DEV_URANDOM_INO | DEV_RANDOM_INO if self.rng.is_some() => {
                 Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666))
             }
+            DEV_URANDOM_INO | DEV_RANDOM_INO => Err(FsError::NotFound),
             DEV_CONSOLE_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020620)),
             DEV_RTC_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020644)),
             DEV_LOOP_CTL_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020660)),
@@ -364,7 +368,8 @@ impl Filesystem for DevFs {
 
     fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         match ino {
-            DEV_NULL_INO | DEV_ZERO_INO | DEV_URANDOM_INO | DEV_RANDOM_INO => Ok(data.len()),
+            DEV_NULL_INO | DEV_ZERO_INO => Ok(data.len()),
+            DEV_URANDOM_INO | DEV_RANDOM_INO if self.rng.is_some() => Ok(data.len()),
             DEV_CONSOLE_INO => self.console.write(data),
             DEV_RTC_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
@@ -402,8 +407,10 @@ impl Filesystem for DevFs {
 
     fn truncate(&self, ino: u64, _size: u64) -> Result<(), FsError> {
         match ino {
-            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO | DEV_RTC_INO | DEV_URANDOM_INO
-            | DEV_RANDOM_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
+            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO | DEV_RTC_INO | DEV_LOOP_CTL_INO => {
+                Err(FsError::InvalidInput)
+            }
+            DEV_URANDOM_INO | DEV_RANDOM_INO if self.rng.is_some() => Err(FsError::InvalidInput),
             DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
             _ if self.block_device(ino).is_some() => Err(FsError::InvalidInput),
             _ => Err(FsError::NotFound),
