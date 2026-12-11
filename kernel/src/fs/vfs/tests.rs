@@ -1820,7 +1820,7 @@ fn devfs_device_numbers_come_from_real_lookup() {
         u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
     };
     for (path, major, minor, mode) in [
-        ("/dev/tty", 5u32, 0u32, 0o020666u16),
+        ("/dev/tty", 5u32, 0u32, 0o020620u16),
         ("/dev/console", 5, 1, 0o020620),
         ("/dev/loop-control", 10, 237, 0o020660),
         ("/dev/loop0", 7, 0, 0o060660),

@@ -201,7 +201,8 @@ impl Filesystem for DevFs {
                 Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666))
             }
             DEV_CONSOLE_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020620)),
-            DEV_TTY_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666)),
+            // 独立 inode 只换设备号，权限沿用主线 console 家族的 0620。
+            DEV_TTY_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020620)),
             DEV_RTC_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020644)),
             DEV_LOOP_CTL_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020660)),
             _ => {
