@@ -70,6 +70,15 @@ CASES = (
         "abi: IPv6 ok": 1,
         "abi: PASS": 1,
     }),
+    ("net_io.rs", "阻塞发送、跨族隔离与非阻塞连接", {
+        "io: family errors ok": 1,
+        "io: IPv4 TCP wildcard ok": 1,
+        "io: UDP families ok": 1,
+        "io: EINPROGRESS": 1,
+        "io: EOF without SO_ERROR ok": 1,
+        "io: blocking write resumed": 3,
+        "io: PASS": 1,
+    }),
 )
 # 被覆盖的文件必须在镜像里是 0755，否则 execve 的权限检查会拒绝。
 VICTIM = "/musl/lat_rpc"

@@ -719,7 +719,11 @@ impl Task {
             .next_signal()
             .is_some_and(|s| self.signal_action(s).flags & abi::SA_RESTART != 0);
         match wait {
-            Wait::Child(_) | Wait::Read(_) | Wait::PipeWrite(_) | Wait::FileLock { .. }
+            Wait::Child(_)
+            | Wait::Read(_)
+            | Wait::SocketWrite(_)
+            | Wait::PipeWrite(_)
+            | Wait::FileLock { .. }
                 if restart =>
             {
                 return;

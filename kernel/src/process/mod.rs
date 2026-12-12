@@ -338,6 +338,7 @@ enum Wait {
         deadline: u64,
     },
     Connect(usize),
+    SocketWrite(usize),
     PipeWrite(usize),
     SyslogRead(usize, usize),
     Pending(Pending),
@@ -365,7 +366,7 @@ impl Wait {
             Self::Futex(f) => f.deadline.is_some(),
             Self::SemOp(s) => s.deadline.is_some(),
             Self::TimedRead { .. } | Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
-            Self::Read(fd) | Self::Connect(fd) => {
+            Self::Read(fd) | Self::Connect(fd) | Self::SocketWrite(fd) => {
                 fds.get(*fd).is_ok_and(|f| f.has_external_wakeup())
             }
             Self::Pending(Pending::FdRead(read)) => read.external_wakeup(),
@@ -624,6 +625,10 @@ impl Scheduler {
                         .fds
                         .get(*fd)
                         .is_ok_and(|file| file.socket().is_ok_and(|s| !s.connect_settled())),
+                    Wait::SocketWrite(fd) => !task
+                        .fds
+                        .get(*fd)
+                        .is_ok_and(|file| file.socket().is_ok_and(|s| !s.write_ready())),
                     Wait::PipeWrite(fd) => !task
                         .fds
                         .get(*fd)

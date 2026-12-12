@@ -956,7 +956,7 @@ impl Scheduler {
                 let mem = task.memory.borrow();
                 let (addr, port) = sockaddr(&mem, b, c)?;
                 drop(mem);
-                match crate::net::connect(&socket, addr, port) {
+                match crate::net::connect(&socket, addr, port, file.flags() & NONBLOCK != 0) {
                     Ok(()) => 0,
                     // 阻塞 socket 先挂起，握手定下来后再重入把结论返回。
                     Err(crate::net::EINPROGRESS) if file.flags() & NONBLOCK == 0 => {
@@ -1005,7 +1005,16 @@ impl Scheduler {
                 let mut data = io_buffer(len)?;
                 mem.read(b, &mut data)?;
                 drop(mem);
-                socket.write(&data, dest)?
+                match socket.write(&data, dest) {
+                    Err(EAGAIN)
+                        if socket.is_tcp()
+                            && file.flags() & NONBLOCK == 0
+                            && d & MSG_DONTWAIT == 0 =>
+                    {
+                        return Ok(Action::Block(Wait::SocketWrite(a)));
+                    }
+                    result => result?,
+                }
             }
             nr::RECVFROM => {
                 // recvfrom(fd, buf, len, flags, src_addr, addrlen)
@@ -2834,7 +2843,14 @@ fn io(
         };
     }
     let n = if write {
-        file.write(&buf[..filled])?
+        match file.write(&buf[..filled]) {
+            Err(EAGAIN)
+                if file.flags() & NONBLOCK == 0 && file.socket().is_ok_and(|s| s.is_tcp()) =>
+            {
+                return Ok(Action::Block(Wait::SocketWrite(fd)));
+            }
+            result => result?,
+        }
     } else {
         let n = match file.read(&mut buf[..filled]) {
             Err(EAGAIN) if file.socket().is_ok() && file.flags() & NONBLOCK == 0 => {
@@ -3114,8 +3130,8 @@ fn sockaddr_output(
     if addr == 0 {
         return Ok(None);
     }
-    let len = read_addrlen(mem, addrlen)?;
-    mem.check(addr, len.min(socket.address_capacity()), true)?;
+    let len = read_addrlen(mem, addrlen)?.min(socket.address_capacity());
+    mem.check(addr, len, true)?;
     Ok(Some(len))
 }
 

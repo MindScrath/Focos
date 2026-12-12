@@ -24,6 +24,7 @@ pub const ENOMEM: isize = 12;
 pub const EINVAL: isize = 22;
 pub const EPIPE: isize = 32;
 pub const EOPNOTSUPP: isize = 95;
+pub const EAFNOSUPPORT: isize = 97;
 pub const EADDRINUSE: isize = 98;
 pub const ENETDOWN: isize = 100;
 pub const ENOTCONN: isize = 107;
@@ -118,8 +119,19 @@ struct PendingConnection {
     since: u64,
 }
 
+impl TcpState {
+    /// 首次观察到握手完成就记住结果。不能要求调用方额外读取 SO_ERROR。
+    fn observe(&mut self, phase: tcp::State) {
+        if self.connecting && connect_completed(phase) {
+            self.connecting = false;
+            self.connected = true;
+        }
+    }
+}
+
 struct UdpState {
     handle: SocketHandle,
+    bound_addr: Option<IpAddress>,
     peer: Option<IpEndpoint>,
     removed: bool,
 }
@@ -337,10 +349,14 @@ fn new_tcp() -> tcp::Socket<'static> {
 }
 
 fn listen_endpoint(addr: IpAddress, port: u16) -> IpListenEndpoint {
-    IpListenEndpoint {
-        addr: (!addr.is_unspecified()).then_some(addr),
-        port,
-    }
+    // smoltcp 的 None 同时匹配两种协议。回环接口只配置了一个 IPv4 地址，
+    // AF_INET 通配只使用该地址，AF_INET6 通配保留双栈。
+    let addr = match addr {
+        IpAddress::Ipv4(ip) if ip.is_unspecified() => Some(IpAddress::v4(127, 0, 0, 1)),
+        address if address.is_unspecified() => None,
+        address => Some(address),
+    };
+    IpListenEndpoint { addr, port }
 }
 
 /// 关闭并把发送队列、FIN 推出去，然后从 socket 表摘掉。
@@ -419,6 +435,7 @@ impl Socket {
         Self::new(
             Inner::Udp(UdpState {
                 handle,
+                bound_addr: None,
                 peer: None,
                 removed: false,
             }),
@@ -432,6 +449,24 @@ impl Socket {
         } else {
             IpAddress::v4(0, 0, 0, 0)
         }
+    }
+
+    /// 在交给协议栈之前检查用户传入的地址族。双栈对端使用 IPv4 映射地址。
+    fn peer_addr(&self, addr: IpAddress) -> Result<IpAddress, isize> {
+        match (self.ipv6, addr) {
+            (false, IpAddress::Ipv4(_)) => Ok(addr),
+            (true, IpAddress::Ipv6(v6)) => Ok(v6.to_ipv4_mapped().map_or(addr, IpAddress::Ipv4)),
+            _ => Err(EAFNOSUPPORT),
+        }
+    }
+
+    fn user_endpoint(&self, mut endpoint: IpEndpoint) -> IpEndpoint {
+        if self.ipv6
+            && let IpAddress::Ipv4(v4) = endpoint.addr
+        {
+            endpoint.addr = IpAddress::Ipv6(v4.to_ipv6_mapped());
+        }
+        endpoint
     }
 
     pub fn is_tcp(&self) -> bool {
@@ -455,9 +490,9 @@ impl Socket {
     /// 先处理入站包并回收失效连接，再查看当前队列。不能跨 poll 缓存句柄。
     pub fn events(&self) -> Events {
         let events = with_stack(|stack| {
-            let inner = self.inner.borrow();
+            let mut inner = self.inner.borrow_mut();
             let mut events = Events::default();
-            match &*inner {
+            match &mut *inner {
                 Inner::Tcp(state) if state.listening => {
                     events.readable = state.pending.iter().any(|entry| {
                         is_acceptable(stack.sockets.get::<tcp::Socket>(entry.handle).state())
@@ -466,11 +501,12 @@ impl Socket {
                 Inner::Tcp(state) => {
                     let tcp = stack.sockets.get::<tcp::Socket>(state.handle);
                     let phase = tcp.state();
+                    state.observe(phase);
                     if state.connecting && phase == tcp::State::Closed {
                         events.error = true;
                         events.hangup = true;
                         events.writable = true;
-                    } else if state.connected || connect_completed(phase) {
+                    } else if state.connected {
                         events.readable = self.shut_read.get() || tcp.can_recv() || !tcp.may_recv();
                         events.writable = tcp.can_send();
                         events.hangup = !tcp.may_recv() && !tcp.may_send();
@@ -506,6 +542,11 @@ impl Socket {
         events.readable || events.error
     }
 
+    pub fn write_ready(&self) -> bool {
+        let events = self.events();
+        self.shut_write.get() || events.writable || events.error || events.hangup
+    }
+
     fn drained(&self) {
         self.last_events.set(Events {
             readable: false,
@@ -520,11 +561,12 @@ impl Socket {
     /// 只有已建连的 TCP 才能把不可再收解释为 EOF。
     pub fn recv_from(&self, dst: &mut [u8]) -> Result<(usize, Option<IpEndpoint>), isize> {
         with_stack(|stack| {
-            let inner = self.inner.borrow();
-            match &*inner {
+            let mut inner = self.inner.borrow_mut();
+            match &mut *inner {
                 Inner::Tcp(state) => {
                     let socket = stack.sockets.get_mut::<tcp::Socket>(state.handle);
-                    if !state.connected && !connect_completed(socket.state()) {
+                    state.observe(socket.state());
+                    if !state.connected {
                         return Err(
                             if state.connecting && socket.state() != tcp::State::Closed {
                                 EAGAIN
@@ -551,7 +593,9 @@ impl Socket {
                         return Ok((0, state.peer));
                     }
                     let socket = stack.sockets.get_mut::<udp::Socket>(state.handle);
-                    let (n, meta) = socket.recv_slice(dst).map_err(|_| EAGAIN)?;
+                    let (packet, meta) = socket.recv().map_err(|_| EAGAIN)?;
+                    let n = packet.len().min(dst.len());
+                    dst[..n].copy_from_slice(&packet[..n]);
                     if !socket.can_recv() {
                         self.drained();
                     }
@@ -559,6 +603,7 @@ impl Socket {
                 }
             }
         })
+        .map(|(n, from)| (n, from.map(|ep| self.user_endpoint(ep))))
     }
 
     /// 写一段数据。`dst` 只对 UDP 有意义；TCP 用已建立的连接。
@@ -566,16 +611,15 @@ impl Socket {
         if self.shut_write.get() {
             return Err(EPIPE);
         }
-        let inner = self.inner.borrow();
-        match &*inner {
-            Inner::Tcp(state) => {
-                if state.listening {
-                    return Err(ENOTCONN);
-                }
-                let handle = state.handle;
-                drop(inner);
-                with_stack(|stack| {
-                    let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
+        with_stack(|stack| {
+            let mut inner = self.inner.borrow_mut();
+            match &mut *inner {
+                Inner::Tcp(state) => {
+                    if state.listening {
+                        return Err(ENOTCONN);
+                    }
+                    let socket = stack.sockets.get_mut::<tcp::Socket>(state.handle);
+                    state.observe(socket.state());
                     if !socket.may_send() {
                         return Err(ENOTCONN);
                     }
@@ -594,30 +638,26 @@ impl Socket {
                         Ok(n) => Ok(n),
                         Err(_) => Err(EAGAIN),
                     }
-                })
-            }
-            Inner::Udp(state) => {
-                let target = dst.or(state.peer).ok_or(EINVAL)?;
-                let handle = state.handle;
-                drop(inner);
-                with_stack(|stack| {
-                    let socket = stack.sockets.get_mut::<udp::Socket>(handle);
+                }
+                Inner::Udp(state) => {
+                    let target = match dst {
+                        Some(to) => IpEndpoint::new(self.peer_addr(to.addr)?, to.port),
+                        None => state.peer.ok_or(EINVAL)?,
+                    };
+                    let socket = stack.sockets.get_mut::<udp::Socket>(state.handle);
                     // 没 bind 过的 UDP socket 没有本地端口，smoltcp 会拒绝发送。
                     if socket.endpoint().port == 0 {
                         socket
-                            .bind(IpListenEndpoint {
-                                addr: None,
-                                port: next_port(),
-                            })
+                            .bind(listen_endpoint(self.any_addr(), next_port()))
                             .map_err(|_| EADDRINUSE)?;
                     }
                     socket
                         .send_slice(src, target)
                         .map(|()| src.len())
                         .map_err(|_| EAGAIN)
-                })
+                }
             }
-        }
+        })
     }
 
     /// SHUT_RD 只结束本地读取，SHUT_WR / SHUT_RDWR 才向 TCP 对端发送 FIN。
@@ -626,10 +666,11 @@ impl Socket {
             return Err(EINVAL);
         }
         with_stack(|stack| {
-            let inner = self.inner.borrow();
-            match &*inner {
+            let mut inner = self.inner.borrow_mut();
+            match &mut *inner {
                 Inner::Tcp(state) => {
                     let tcp = stack.sockets.get_mut::<tcp::Socket>(state.handle);
+                    state.observe(tcp.state());
                     if state.listening || !connect_completed(tcp.state()) {
                         return Err(ENOTCONN);
                     }
@@ -702,13 +743,17 @@ impl Socket {
                 Inner::Udp(state) => {
                     let endpoint = stack.sockets.get::<udp::Socket>(state.handle).endpoint();
                     IpEndpoint::new(
-                        endpoint.addr.unwrap_or_else(|| self.any_addr()),
+                        state
+                            .bound_addr
+                            .or(endpoint.addr)
+                            .unwrap_or_else(|| self.any_addr()),
                         endpoint.port,
                     )
                 }
             })
         })
         .ok()
+        .map(|ep| self.user_endpoint(ep))
     }
 
     /// 对端地址；没有连接时返回 `None`。
@@ -727,6 +772,7 @@ impl Socket {
             }
             Inner::Udp(state) => state.peer,
         }
+        .map(|ep| self.user_endpoint(ep))
     }
 
     /// 关闭时把监听槽和还没被接受走的连接一起回收。
@@ -859,7 +905,9 @@ pub fn bind(socket: &Socket, addr: IpAddress, port: u16) -> Result<(), isize> {
                     .sockets
                     .get_mut::<udp::Socket>(state.handle)
                     .bind(listen_endpoint(addr, port))
-                    .map_err(|_| EADDRINUSE)
+                    .map_err(|_| EADDRINUSE)?;
+                state.bound_addr = Some(addr);
+                Ok(())
             }
         }
     })
@@ -900,22 +948,26 @@ pub fn listen(socket: &Rc<Socket>, backlog: usize) -> Result<(), isize> {
     })
 }
 
-pub fn connect(socket: &Socket, addr: IpAddress, port: u16) -> Result<(), isize> {
+pub fn connect(
+    socket: &Socket,
+    addr: IpAddress,
+    port: u16,
+    nonblocking: bool,
+) -> Result<(), isize> {
+    let addr = socket.peer_addr(addr)?;
     let mut inner = socket.inner.borrow_mut();
     match &mut *inner {
         Inner::Udp(state) => {
             state.peer = Some(IpEndpoint::new(addr, port));
             let handle = state.handle;
+            let local = socket.any_addr();
             drop(inner);
             with_stack(|stack| {
                 let socket = stack.sockets.get_mut::<udp::Socket>(handle);
                 // 已连接的 UDP socket 必须有本地端口，否则对端回包没有目标。
                 if socket.endpoint().port == 0 {
                     socket
-                        .bind(IpListenEndpoint {
-                            addr: None,
-                            port: next_port(),
-                        })
+                        .bind(listen_endpoint(local, next_port()))
                         .map_err(|_| EADDRINUSE)?;
                 }
                 Ok(())
@@ -956,6 +1008,11 @@ pub fn connect(socket: &Socket, addr: IpAddress, port: u16) -> Result<(), isize>
                     if bound.is_none() {
                         stack.bound_tcp.push(local);
                         bound = Some(local);
+                    }
+                    if nonblocking {
+                        // 只把 SYN 送出去。完成状态由后续事件或 I/O 观察。
+                        poll_locked(stack);
+                        return Ok(ConnectStage::Initiated);
                     }
                 } else if stack.sockets.get::<tcp::Socket>(handle).state() == tcp::State::Closed {
                     return Ok(ConnectStage::Refused);
@@ -1137,7 +1194,7 @@ mod tests {
         .unwrap();
         assert!(!listener.read_ready());
         let client = socket(2, 1, 0).unwrap();
-        connect(&client, addr, 39001).unwrap();
+        connect(&client, addr, 39001, false).unwrap();
         assert!(listener.read_ready());
         let accepted = accept(&listener).unwrap();
         assert!(!listener.read_ready());
