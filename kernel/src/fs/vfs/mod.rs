@@ -5,6 +5,7 @@
 pub mod ext4_adapter;
 pub mod fat32_adapter;
 pub mod fd;
+pub mod loopdev;
 pub mod pseudo;
 pub mod tmpfs;
 
@@ -23,6 +24,7 @@ use crate::fs::ext4::FsClock;
 pub use ext4_adapter::Ext4Filesystem;
 pub use fat32_adapter::Fat32Filesystem;
 pub use fd::{FdTable, OpenFileDescription};
+pub use loopdev::{LoopConfig, LoopControl, LoopDevice, LoopInfo, LoopInfo64};
 pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider, ProcTaskStatus};
 pub use tmpfs::TmpFs;
 
@@ -213,9 +215,27 @@ bitflags! {
 }
 
 /// 统一文件系统后端抽象（Ext4、FAT32、DevFs、ProcFs 均实现此接口）。
+/// `/proc/<pid>/fd/<n>` 等魔法符号链接的跳转目标（对齐 Linux `nd_jump_link`）。
+pub enum MagicLinkTarget {
+    /// 跳转到真实 VFS 打开文件描述（即使原路径已 `unlink`/`rename` 仍保留原 inode 身份）。
+    VfsNode(Arc<OpenFileDescription>),
+    /// 指向非 VFS 内核对象（pipe/socketpair/eventfd/timerfd/epoll），交由进程层按 `(pid, fd)` 接管。
+    NonVfsFd(Option<u64>, usize),
+}
+
 pub trait Filesystem: Send + Sync {
     /// 若节点是块设备，返回其共享块设备句柄供用户态 `mount` 打开。
     fn block_device(&self, _ino: u64) -> Option<Arc<dyn SharedBlockDevice>> {
+        None
+    }
+
+    /// 若节点是 `/dev/loop<n>` 回环块设备，返回其设备句柄供 `LOOP_*` ioctl 使用。
+    fn loop_device(&self, _ino: u64) -> Option<Arc<LoopDevice>> {
+        None
+    }
+
+    /// 若节点是 `/dev/loop-control`，返回控制器句柄供 `LOOP_CTL_*` ioctl 使用。
+    fn loop_control(&self, _ino: u64) -> Option<&LoopControl> {
         None
     }
 
@@ -286,10 +306,38 @@ pub trait Filesystem: Send + Sync {
         Ok((end.saturating_add(n as u64), n))
     }
     fn truncate(&self, ino: u64, size: u64) -> Result<(), FsError>;
+    fn fallocate(&self, _ino: u64, _mode: u32, _offset: u64, _len: u64) -> Result<(), FsError> {
+        if self.is_read_only() {
+            Err(FsError::ReadOnly)
+        } else {
+            Err(FsError::Unsupported)
+        }
+    }
     fn create_file(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError>;
+    fn create_special(
+        &self,
+        _parent: u64,
+        _name: &str,
+        _kind: NodeKind,
+        _mode: u16,
+    ) -> Result<Metadata, FsError> {
+        if self.is_read_only() {
+            Err(FsError::ReadOnly)
+        } else {
+            Err(FsError::Unsupported)
+        }
+    }
     fn create_dir(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError>;
     fn create_symlink(&self, parent: u64, name: &str, target: &str) -> Result<Metadata, FsError>;
     fn read_symlink(&self, ino: u64) -> Result<String, FsError>;
+    /// 若符号链接为魔法链接（如 `/proc/<pid>/fd/<n>`），返回直接跳转目标而非按路径字符串重解析。
+    fn magic_link_target(&self, _ino: u64) -> Result<Option<MagicLinkTarget>, FsError> {
+        Ok(None)
+    }
+    /// 非 `O_PATH` 打开节点时的附加权限/状态校验（如 `/proc/<pid>/{maps,fd}` 的 ptrace-read 校验）。
+    fn on_open(&self, _ino: u64, _flags: OpenFlags) -> Result<(), FsError> {
+        Ok(())
+    }
     fn hard_link(&self, target: u64, parent: u64, name: &str) -> Result<Metadata, FsError>;
     /// 返回 `(unlinked_ino, requires_reap)`。
     fn unlink(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError>;
@@ -401,15 +449,8 @@ impl Mount {
         Arc::new(self)
     }
 
-    fn unregister(&self, core: &SharedVfsCore) -> bool {
-        let last = decrement_mount_count(&mut core.active_fs_mounts.lock(), self.fs_key);
-        // Bind 挂载不登记新设备，原设备仍由同一个文件系统实例占用。
-        if last {
-            core.active_backing_devices
-                .lock()
-                .retain(|_, fs_key| *fs_key != self.fs_key);
-        }
-        last
+    fn unregister_mount_count(&self, core: &SharedVfsCore) -> bool {
+        decrement_mount_count(&mut core.active_fs_mounts.lock(), self.fs_key)
     }
 
     fn release_root(&self, core: &SharedVfsCore) {
@@ -506,17 +547,35 @@ impl Drop for Mount {
     fn drop(&mut self) {
         if let Some(core) = self.core.upgrade() {
             if self.unmounted_explicitly.load(Ordering::Relaxed) {
-                self.unregister(&core);
+                if self.unregister_mount_count(&core)
+                    && !core.pending_unmounts.lock().contains_key(&self.fs_key)
+                {
+                    core.release_backing_devices_for_fs(self.fs_key);
+                }
                 return;
             }
-            let _op = core.op_lock.lock();
-            self.release_root(&core);
-            if self.unregister(&core) && core.reap_pending_locked(Some(self.fs_key)).is_ok() {
-                // 启动根盘由传入 Vfs::with_clock 的调用方负责显式卸载。
-                if self.attachment != MountAttachment::Root {
-                    let _ = self.fs.unmount();
+            {
+                let _op = core.op_lock.lock();
+                self.release_root(&core);
+                if self.unregister_mount_count(&core) {
+                    if self.attachment == MountAttachment::Root {
+                        // 启动根盘由传入 Vfs::with_clock 的调用方负责显式卸载。
+                        let _ = core.reap_pending_locked(Some(self.fs_key));
+                        core.release_backing_devices_for_fs(self.fs_key);
+                    } else if core.reap_pending_locked(Some(self.fs_key)).is_ok()
+                        && self.fs.unmount().is_ok()
+                    {
+                        // 仅在孤儿回收与后端卸载均成功后释放底层设备并入队 AUTOCLEAR。
+                        core.release_backing_devices_for_fs(self.fs_key);
+                    } else {
+                        // 回收或卸载失败：保留底层设备占用并登记待重试卸载，避免丢失未刷盘数据或泄露占用态。
+                        core.pending_unmounts
+                            .lock()
+                            .insert(self.fs_key, self.fs.clone());
+                    }
                 }
             }
+            core.drain_pending_autoclear();
         }
     }
 }
@@ -528,6 +587,9 @@ struct OpenInodeState {
     pending_fs: Option<Arc<dyn Filesystem>>,
 }
 
+type LoopAutoclearEntry = (FsKey, u64, Weak<LoopDevice>);
+type PendingAutoclear = (FsKey, u64, Weak<LoopDevice>, u64);
+
 pub struct SharedVfsCore {
     clock: FsClock,
     // 先取 op_lock，再访问挂载表或打开 inode 表。后端调用不持有挂载表锁。
@@ -537,11 +599,148 @@ pub struct SharedVfsCore {
     active_fs_mounts: Mutex<BTreeMap<FsKey, usize>>,
     active_backing_devices: Mutex<BTreeMap<usize, FsKey>>,
     open_inodes: Mutex<BTreeMap<(FsKey, u64), OpenInodeState>>,
+    pending_unmounts: Mutex<BTreeMap<FsKey, Arc<dyn Filesystem>>>,
+    loop_autoclear: Mutex<BTreeMap<usize, LoopAutoclearEntry>>,
+    pending_autoclear: Mutex<Vec<PendingAutoclear>>,
 }
 
 impl SharedVfsCore {
     fn next_mount_id(&self) -> MountId {
         self.next_mount_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn release_backing_devices_for_fs(&self, target_fs_key: FsKey) {
+        let mut released_devs = Vec::new();
+        self.active_backing_devices.lock().retain(|&dev, fs_key| {
+            if *fs_key == target_fs_key {
+                released_devs.push(dev);
+                false
+            } else {
+                true
+            }
+        });
+        for dev in released_devs {
+            self.queue_autoclear_if_idle(dev);
+        }
+    }
+
+    /// 重试隐式 `Mount::drop` 时因临时 I/O 失败而延迟的孤儿回收与卸载，成功后释放底层设备并入队 AUTOCLEAR。
+    fn retry_pending_unmounts_locked(&self) -> Result<(), FsError> {
+        let pending: Vec<(FsKey, Arc<dyn Filesystem>)> = self
+            .pending_unmounts
+            .lock()
+            .iter()
+            .map(|(&k, fs)| (k, fs.clone()))
+            .collect();
+        let mut first_err: Option<FsError> = None;
+        for (fs_key, fs) in pending {
+            if let Err(err) = self.reap_pending_locked(Some(fs_key)) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+            match fs.unmount() {
+                Ok(()) => {
+                    self.pending_unmounts.lock().remove(&fs_key);
+                    self.release_backing_devices_for_fs(fs_key);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn register_loop_autoclear(&self, fs_key: FsKey, ino: u64, dev: &Arc<LoopDevice>) {
+        self.loop_autoclear
+            .lock()
+            .insert(dev.dev_key(), (fs_key, ino, Arc::downgrade(dev)));
+    }
+
+    fn unregister_loop_autoclear(&self, dev_key: usize) {
+        self.loop_autoclear.lock().remove(&dev_key);
+    }
+
+    fn queue_autoclear_if_idle(&self, dev_key: usize) {
+        let candidate = {
+            let mut hooks = self.loop_autoclear.lock();
+            if let Some((fs_key, ino, weak_dev)) = hooks.get(&dev_key) {
+                let Some(dev) = weak_dev.upgrade() else {
+                    hooks.remove(&dev_key);
+                    return;
+                };
+                let open = self
+                    .open_inodes
+                    .lock()
+                    .get(&(*fs_key, *ino))
+                    .map_or(0, |s| s.open_count);
+                let mounted = self.active_backing_devices.lock().contains_key(&dev_key);
+                if open == 0 && !mounted && dev.autoclear_enabled() {
+                    let expected_gen = dev.bind_gen();
+                    hooks
+                        .remove(&dev_key)
+                        .map(|(fk, i, wd)| (fk, i, wd, expected_gen))
+                } else if !dev.is_bound() || !dev.autoclear_enabled() {
+                    hooks.remove(&dev_key);
+                    None
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(item) = candidate {
+            self.pending_autoclear.lock().push(item);
+        }
+    }
+
+    /// 必须在释放 `op_lock` 之后调用：在 `op_lock` 内复查条件并原子取出 `backing`，
+    /// 释放 `op_lock` 后再 `drop(backing)`，避免竞态与关闭 `backing` 重入 `op_lock` 死锁。
+    fn drain_pending_autoclear(&self) {
+        loop {
+            let batch: Vec<PendingAutoclear> = {
+                let mut pending = self.pending_autoclear.lock();
+                if pending.is_empty() {
+                    break;
+                }
+                core::mem::take(&mut *pending)
+            };
+            for (fs_key, ino, weak_dev, expected_gen) in batch {
+                let old_backing = {
+                    let _op = self.op_lock.lock();
+                    let Some(dev) = weak_dev.upgrade() else {
+                        continue;
+                    };
+                    let open = self
+                        .open_inodes
+                        .lock()
+                        .get(&(fs_key, ino))
+                        .map_or(0, |s| s.open_count);
+                    let mounted = self
+                        .active_backing_devices
+                        .lock()
+                        .contains_key(&dev.dev_key());
+                    if open == 0 && !mounted {
+                        dev.take_backing_if_autoclear(expected_gen)
+                    } else {
+                        if dev.autoclear_enabled() {
+                            self.register_loop_autoclear(fs_key, ino, &dev);
+                        }
+                        None
+                    }
+                };
+                drop(old_backing);
+            }
+        }
     }
 
     fn acquire_open_inode(&self, fs_key: FsKey, ino: u64) {
@@ -551,8 +750,17 @@ impl SharedVfsCore {
     }
 
     fn release_open_inode(&self, fs_key: FsKey, ino: u64, fs: &Arc<dyn Filesystem>) {
-        let _op = self.op_lock.lock();
-        self.release_open_inode_locked(fs_key, ino, fs);
+        {
+            let _op = self.op_lock.lock();
+            self.release_open_inode_locked(fs_key, ino, fs);
+            if let Some(loop_dev) = fs.loop_device(ino)
+                && loop_dev.autoclear_enabled()
+            {
+                self.register_loop_autoclear(fs_key, ino, &loop_dev);
+                self.queue_autoclear_if_idle(loop_dev.dev_key());
+            }
+        }
+        self.drain_pending_autoclear();
     }
 
     fn release_open_inode_locked(&self, fs_key: FsKey, ino: u64, fs: &Arc<dyn Filesystem>) {
@@ -953,6 +1161,9 @@ impl Vfs {
             active_fs_mounts: Mutex::new(BTreeMap::new()),
             active_backing_devices: Mutex::new(BTreeMap::new()),
             open_inodes: Mutex::new(BTreeMap::new()),
+            pending_unmounts: Mutex::new(BTreeMap::new()),
+            loop_autoclear: Mutex::new(BTreeMap::new()),
+            pending_autoclear: Mutex::new(Vec::new()),
         });
         Self::from_namespace(Arc::new_cyclic(|namespace| {
             let root = Self::new_mount(
@@ -1488,31 +1699,36 @@ impl Vfs {
 
     /// 卸载当前可见的非根挂载点。
     pub fn umount(&self, mount_point: &str) -> Result<(), FsError> {
-        let _op = self.ns.core.op_lock.lock();
-        if !mount_point.starts_with('/') {
-            return Err(FsError::InvalidInput);
-        }
-        if mount_point.trim_end_matches('/').is_empty() {
-            return Err(FsError::Busy);
-        }
-        let (parent, name) = self.resolve_parent_and_name("/", mount_point, &FsCreds::root())?;
-        let mut node = parent;
-        if let Some(mount) = self.ns.virtual_mount(node.mount.id, node.meta.ino, &name) {
-            node.set_mount_root(mount)?;
-        } else {
-            node.meta = node
-                .mount
-                .fs
-                .lookup(node.meta.ino, &name)?
-                .ok_or(FsError::NotFound)?;
-            if self.ns.host_mount(node.mount.id, node.meta.ino).is_none() {
-                return Err(FsError::NotFound);
+        let result = (|| {
+            let _op = self.ns.core.op_lock.lock();
+            if !mount_point.starts_with('/') {
+                return Err(FsError::InvalidInput);
             }
-        }
-        self.ns.enter_topmost_mount(&mut node)?;
-        let id = node.mount.id;
-        drop(node);
-        self.umount_by_id(id)
+            if mount_point.trim_end_matches('/').is_empty() {
+                return Err(FsError::Busy);
+            }
+            let (parent, name) =
+                self.resolve_parent_and_name("/", mount_point, &FsCreds::root())?;
+            let mut node = parent;
+            if let Some(mount) = self.ns.virtual_mount(node.mount.id, node.meta.ino, &name) {
+                node.set_mount_root(mount)?;
+            } else {
+                node.meta = node
+                    .mount
+                    .fs
+                    .lookup(node.meta.ino, &name)?
+                    .ok_or(FsError::NotFound)?;
+                if self.ns.host_mount(node.mount.id, node.meta.ino).is_none() {
+                    return Err(FsError::NotFound);
+                }
+            }
+            self.ns.enter_topmost_mount(&mut node)?;
+            let id = node.mount.id;
+            drop(node);
+            self.umount_by_id(id)
+        })();
+        self.ns.core.drain_pending_autoclear();
+        result
     }
 
     /// 用户态 `umount2`：目标路径不存在返回 `NotFound`，存在但非挂载点返回 `InvalidInput`。
@@ -1532,19 +1748,24 @@ impl Vfs {
         nofollow: bool,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
-        let cwd = cwd.into();
-        let _op = self.lock_paths([cwd]);
-        let node = self.resolve_existing(cwd, target, !nofollow, creds)?;
-        if !self.ns.contains_mount(node.mount.id) {
-            return Err(FsError::InvalidInput);
-        }
-        if (nofollow && node.meta.kind == NodeKind::Symlink) || node.meta.ino != node.mount.root_ino
-        {
-            return Err(FsError::InvalidInput);
-        }
-        let id = node.mount.id;
-        drop(node);
-        self.umount_by_id(id)
+        let result = (|| {
+            let cwd = cwd.into();
+            let _op = self.lock_paths([cwd]);
+            let node = self.resolve_existing(cwd, target, !nofollow, creds)?;
+            if !self.ns.contains_mount(node.mount.id) {
+                return Err(FsError::InvalidInput);
+            }
+            if (nofollow && node.meta.kind == NodeKind::Symlink)
+                || node.meta.ino != node.mount.root_ino
+            {
+                return Err(FsError::InvalidInput);
+            }
+            let id = node.mount.id;
+            drop(node);
+            self.umount_by_id(id)
+        })();
+        self.ns.core.drain_pending_autoclear();
+        result
     }
 
     /// 关机前按逆序卸载全部非根挂载点，遇到错误时继续处理其他挂载并保留失败条目。
@@ -1554,38 +1775,81 @@ impl Vfs {
 
     /// 按逆序卸载除 `keep` 列表及根挂载点之外的全部挂载点，供测试组间清理使用。
     pub fn umount_mounts_except(&self, keep: &[&str]) -> Result<(), FsError> {
-        let _op = self.ns.core.op_lock.lock();
-        let mut kept_ids = BTreeSet::new();
-        for path in keep {
-            match self.resolve_existing("/", path, true, &FsCreds::root()) {
-                Ok(node) if node.meta.ino == node.mount.root_ino => {
-                    let mut mount = node.mount;
-                    kept_ids.insert(mount.id);
-                    while let Some(id) = mount.attachment.parent_id() {
-                        kept_ids.insert(id);
-                        mount = self.ns.mount_by_id(id)?;
+        let result = (|| {
+            let _op = self.ns.core.op_lock.lock();
+            let mut kept_ids = BTreeSet::new();
+            for path in keep {
+                match self.resolve_existing("/", path, true, &FsCreds::root()) {
+                    Ok(node) if node.meta.ino == node.mount.root_ino => {
+                        let mut mount = node.mount;
+                        kept_ids.insert(mount.id);
+                        while let Some(id) = mount.attachment.parent_id() {
+                            kept_ids.insert(id);
+                            mount = self.ns.mount_by_id(id)?;
+                        }
                     }
+                    Ok(_) | Err(FsError::NotFound) => {}
+                    Err(error) => return Err(error),
                 }
-                Ok(_) | Err(FsError::NotFound) => {}
-                Err(error) => return Err(error),
             }
-        }
-        let ids: Vec<_> = self
-            .ns
-            .mounts
-            .read()
-            .iter()
-            .rev()
-            .filter(|m| m.attachment != MountAttachment::Root && !kept_ids.contains(&m.id))
-            .map(|m| m.id)
-            .collect();
-        let mut result = Ok(());
-        for id in ids {
-            if let Err(err) = self.umount_by_id(id) {
+            let ids: Vec<_> = self
+                .ns
+                .mounts
+                .read()
+                .iter()
+                .rev()
+                .filter(|m| m.attachment != MountAttachment::Root && !kept_ids.contains(&m.id))
+                .map(|m| m.id)
+                .collect();
+            let mut result = Ok(());
+            for id in ids {
+                if let Err(err) = self.umount_by_id(id) {
+                    result = result.and(Err(err));
+                }
+            }
+            if let Err(err) = self.ns.core.retry_pending_unmounts_locked() {
                 result = result.and(Err(err));
             }
-        }
+            result
+        })();
+        self.ns.core.drain_pending_autoclear();
         result
+    }
+
+    /// 在持有 `SharedVfsCore::op_lock` 下执行回调，保证挂载/打开计数查询与设备状态变更原子同步。
+    /// 若回调需要释放可能重入 `op_lock` 的 `OpenFileDescription`，应将其作为返回值带出锁外 `drop`。
+    pub fn with_op_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _op = self.ns.core.op_lock.lock();
+        f()
+    }
+
+    /// 查询底层块设备（由 `dev_key` 标识）是否仍被任意挂载点使用。
+    pub fn is_backing_dev_mounted(&self, dev_key: usize) -> bool {
+        self.ns
+            .core
+            .active_backing_devices
+            .lock()
+            .contains_key(&dev_key)
+    }
+
+    /// 查询指定 `(fs_key, ino)` 当前活跃打开文件描述计数。
+    pub fn open_inode_count(&self, fs_key: usize, ino: u64) -> usize {
+        self.ns
+            .core
+            .open_inodes
+            .lock()
+            .get(&(fs_key, ino))
+            .map_or(0, |s| s.open_count)
+    }
+
+    /// 登记 `LO_FLAGS_AUTOCLEAR` 回环设备：在最后一个 fd 关闭且所有挂载点卸载后自动解绑。
+    pub fn register_loop_autoclear(&self, fs_key: usize, ino: u64, dev: &Arc<LoopDevice>) {
+        self.ns.core.register_loop_autoclear(fs_key, ino, dev);
+    }
+
+    /// 取消 `LO_FLAGS_AUTOCLEAR` 登记，避免表项滞留。
+    pub fn unregister_loop_autoclear(&self, dev_key: usize) {
+        self.ns.core.unregister_loop_autoclear(dev_key);
     }
 
     fn umount_by_id(&self, id: MountId) -> Result<(), FsError> {
@@ -1629,6 +1893,11 @@ impl Vfs {
         if !reaped_root {
             result?;
             mount.release_root(core);
+        } else if result.is_err() {
+            // 根 inode 已回收但后端卸载失败：保留底层设备占用并登记待重试卸载，避免 Drop 提前触发 AUTOCLEAR。
+            core.pending_unmounts
+                .lock()
+                .insert(mount.fs_key, mount.fs.clone());
         }
         // 若根 inode 已回收，即使最后的后端卸载报错也不能保留失效的挂载点。
         self.ns.mounts.write().remove(pos);
@@ -1688,10 +1957,7 @@ impl Vfs {
                 if creat_excl {
                     return Err(FsError::AlreadyExists);
                 }
-                if !path_only
-                    && flags.contains(OpenFlags::NOFOLLOW)
-                    && node.meta.kind == NodeKind::Symlink
-                {
+                if !path_only && node.meta.kind == NodeKind::Symlink {
                     return Err(FsError::TooManySymlinks);
                 }
                 // fs.protected_regular=1 也适用于 root 和只读 O_CREAT。
@@ -1783,6 +2049,9 @@ impl Vfs {
                 mask |= MAY_WRITE;
             }
             creds.check_access(&resolved.meta, mask)?;
+        }
+        if !path_only {
+            resolved.mount.fs.on_open(resolved.meta.ino, flags)?;
         }
         if flags.contains(OpenFlags::TRUNC)
             && writable
@@ -2059,6 +2328,44 @@ impl Vfs {
             ns.augment_dir_with_mounts(&node.mount, node.meta.ino, &mut entries);
         }
         Ok(entries)
+    }
+
+    pub fn mknod_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        kind: NodeKind,
+        mode: u16,
+        creds: &FsCreds,
+    ) -> Result<Metadata, FsError> {
+        let cwd = cwd.into();
+        let _op = self.lock_paths([cwd]);
+        let (parent, name) = self.vacant_entry_as(cwd, path, false, creds)?;
+        parent.mount.check_writable()?;
+        creds.check_access(&parent.meta, MAY_WRITE | MAY_EXEC)?;
+        if matches!(kind, NodeKind::CharDevice | NodeKind::BlockDevice) && creds.uid != 0 {
+            return Err(FsError::NotPermitted);
+        }
+        let (child_gid, mut child_mode) = if parent.meta.mode & 0o2000 != 0 {
+            (parent.meta.gid, mode & 0o7777)
+        } else {
+            (creds.gid, mode & 0o7777)
+        };
+        if child_mode & 0o2000 != 0 && !creds.in_group(child_gid) && creds.uid != 0 {
+            child_mode &= !0o2000;
+        }
+        let meta = if kind == NodeKind::RegularFile {
+            parent
+                .mount
+                .fs
+                .create_file(parent.meta.ino, &name, child_mode)?
+        } else {
+            parent
+                .mount
+                .fs
+                .create_special(parent.meta.ino, &name, kind, child_mode)?
+        };
+        init_child_owner(&parent.mount, meta, creds.uid, child_gid)
     }
 
     pub fn mkdir<'a>(
@@ -2482,27 +2789,39 @@ impl Vfs {
 
     /// 重试所有延迟回收失败的孤儿 inode，并同步所有已挂载文件系统（按实例去重）。
     pub fn sync_all(&self) -> Result<(), FsError> {
-        let _op = self.ns.core.op_lock.lock();
-        self.ns.core.reap_pending_locked(None)?;
-        let mut seen: Vec<FsKey> = Vec::new();
-        let filesystems: Vec<Arc<dyn Filesystem>> = {
-            let mounts = self.ns.mounts.read();
-            mounts
-                .iter()
-                .filter_map(|m| {
-                    if seen.contains(&m.fs_key) {
-                        None
-                    } else {
-                        seen.push(m.fs_key);
-                        Some(m.fs.clone())
-                    }
-                })
-                .collect()
-        };
-        for fs in filesystems {
-            fs.sync()?;
-        }
-        Ok(())
+        let result = (|| {
+            let _op = self.ns.core.op_lock.lock();
+            let mut first_err = self.ns.core.reap_pending_locked(None).err();
+            if let Err(err) = self.ns.core.retry_pending_unmounts_locked()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            let mut seen: Vec<FsKey> = Vec::new();
+            let filesystems: Vec<Arc<dyn Filesystem>> = {
+                let mounts = self.ns.mounts.read();
+                mounts
+                    .iter()
+                    .filter_map(|m| {
+                        if seen.contains(&m.fs_key) {
+                            None
+                        } else {
+                            seen.push(m.fs_key);
+                            Some(m.fs.clone())
+                        }
+                    })
+                    .collect()
+            };
+            for fs in filesystems {
+                fs.sync()?;
+            }
+            Ok(())
+        })();
+        self.ns.core.drain_pending_autoclear();
+        result
     }
 
     fn root_node(&self) -> Result<ResolvedNode, FsError> {
@@ -2660,6 +2979,33 @@ impl Vfs {
                         symlink_depth += 1;
                         if symlink_depth > MAX_SYMLINK_DEPTH {
                             return Err(FsError::TooManySymlinks);
+                        }
+                        if let Some(magic) = cur.mount.fs.magic_link_target(next_meta.ino)? {
+                            match magic {
+                                MagicLinkTarget::VfsNode(desc) => {
+                                    let target_meta = desc.stat()?;
+                                    if is_last
+                                        && trailing_slash
+                                        && target_meta.kind != NodeKind::Directory
+                                    {
+                                        return Err(FsError::NotADirectory);
+                                    }
+                                    cur = ResolvedNode {
+                                        mount: desc.mount.clone(),
+                                        meta: target_meta,
+                                        parent_ino: None,
+                                        parent_meta: None,
+                                        abs_path: desc.path_hint_in(&self.ns),
+                                    };
+                                    continue;
+                                }
+                                MagicLinkTarget::NonVfsFd(pid, fd) => {
+                                    if !is_last || trailing_slash {
+                                        return Err(FsError::NotADirectory);
+                                    }
+                                    return Err(FsError::ExternalFd(pid, fd));
+                                }
+                            }
                         }
                         let target = cur.mount.fs.read_symlink(next_meta.ino)?;
                         if target.is_empty() {

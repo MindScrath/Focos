@@ -29,6 +29,14 @@ pub(super) struct FilePage {
 }
 
 impl FilePage {
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub fn file(&self) -> Arc<OpenFileDescription> {
+        self.state.borrow().file.clone()
+    }
+
     fn load(file: &Arc<OpenFileDescription>, offset: u64, size: u64) -> Result<Self> {
         let frame = mm::alloc_frame().ok_or(ENOMEM)?;
         let valid = size.saturating_sub(offset).min(PAGE_SIZE as u64) as usize;
@@ -180,6 +188,27 @@ impl FileMappings {
                     page.frame.ppn.as_bytes_mut()[dst.clone()].copy_from_slice(src);
                 }
                 page.state.borrow_mut().clean_bytes()[dst].copy_from_slice(src);
+            }
+        }
+    }
+
+    /// 将 `[start, end)` 内已映射的共享文件页清零（无共享映射时 O(log M) 直接返回）。
+    pub fn zero_range(&self, file: &OpenFileDescription, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let id = file.identity();
+        let page_start = start & !(PAGE_SIZE as u64 - 1);
+        for ((_, at), page) in self.pages.borrow().range((id, page_start)..(id, end)) {
+            let lo = start.max(*at);
+            let hi = end.min(at.saturating_add(PAGE_SIZE as u64));
+            if hi > lo {
+                let dst = (lo - at) as usize..(hi - at) as usize;
+                // SAFETY: 单 hart，用户此时未执行，清零已映射共享页对应区间。
+                unsafe {
+                    page.frame.ppn.as_bytes_mut()[dst.clone()].fill(0);
+                }
+                page.state.borrow_mut().clean_bytes()[dst].fill(0);
             }
         }
     }

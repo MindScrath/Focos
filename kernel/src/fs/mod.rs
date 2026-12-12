@@ -4,15 +4,18 @@ pub mod cpio;
 pub mod error;
 pub mod ext4;
 pub mod fat32;
+pub mod sysfs;
 pub mod vfs;
 
 pub use cpio::unpack_newc_cpio;
 pub use error::FsError;
 pub use ext4::{Ext4DirEntry, Ext4Fs, Ext4NodeKind, Ext4Stat, Ext4UnlinkOutcome, FsClock};
 pub use fat32::{Fat32DirEntry, Fat32Fs, Fat32Stat};
+pub use sysfs::SysFs;
 pub use vfs::{
     ConsoleIo, DevFs, DirEntry, Ext4Filesystem, Fat32Filesystem, FdTable, FileTime, Filesystem,
-    FsCreds, FsStats, MAY_EXEC, MAY_READ, MAY_WRITE, Metadata, Mount, MountId, MountNamespace,
-    NodeKind, NullConsole, OpenFileDescription, OpenFlags, PathBase, ProcFs, ProcStateProvider,
+    FsCreds, FsStats, LoopConfig, LoopControl, LoopDevice, LoopInfo, LoopInfo64, MAY_EXEC,
+    MAY_READ, MAY_WRITE, MagicLinkTarget, Metadata, Mount, MountId, MountNamespace, NodeKind,
+    NullConsole, OpenFileDescription, OpenFlags, PathBase, ProcFs, ProcStateProvider,
     ProcTaskStatus, SeekFrom, SharedVfsCore, TmpFs, Vfs,
 };

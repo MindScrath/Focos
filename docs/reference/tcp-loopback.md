@@ -10,7 +10,7 @@
 | 版本 | `0.14.0`（`Cargo.lock` 锁定） |
 | 许可 | 0BSD（[smoltcp-rs/smoltcp](https://github.com/smoltcp-rs/smoltcp)） |
 | MSRV | 1.91，仓库锁 1.99.0 |
-| 启用 feature | `medium-ip`、`proto-ipv4`、`socket-tcp`、`socket-udp`、`alloc` |
+| 启用 feature | `medium-ip`、`proto-ipv4`、`proto-ipv6`、`socket-tcp`、`socket-udp`、`alloc` |
 | 目标 | `riscv64gc-unknown-none-elf` 可编译 |
 
 `medium-ip` 而不是 `medium-ethernet`：回环只需要 IP 报文，省掉 ARP 和以太网头。接真板时把 `Device` 实现换成网卡驱动即可，协议栈和 socket 表都不动。
@@ -26,7 +26,7 @@
 | `tests/process/net.rs` | 用户态测试程序：父进程客户端、子进程服务端 |
 | `scripts/net_smoke.py` | 把测试程序送进镜像并跑完整个验收 |
 
-`net.rs` 里没有任何 `#[cfg(target_arch)]`，只有时钟入口一处宿主垫片（宿主单测没有平台时钟，返回 0）。
+`net.rs` 只在时钟入口区分目标架构，宿主单测没有平台时钟，返回 0。
 
 ## 三个必须这么做的点
 

@@ -76,6 +76,7 @@
 | `elf` | `0.8.0` | [cole14/rust-elf](https://github.com/cole14/rust-elf) | MIT OR Apache-2.0 | 解析 ELF 程序头、节头与解释器 |
 | `rand_chacha` | `0.3.1` | [rust-random/rand](https://github.com/rust-random/rand) | MIT OR Apache-2.0 | 用设备树随机种子提供用户启动随机数与 getrandom |
 | `rsext4` | `0.9.2` | [Starry-OS/rsext4](https://github.com/Starry-OS/rsext4) | Apache-2.0 | 可读写 Ext4 文件系统后端（#22） |
+| `smoltcp` | `0.14.0` | [smoltcp-rs/smoltcp](https://github.com/smoltcp-rs/smoltcp) | 0BSD | IPv4 / IPv6 回环及 TCP、UDP socket（#24） |
 
 RISC-V 用户信号帧的整数、浮点寄存器和信号掩码布局依据 Linux v6.12 的 [ucontext.h](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/include/uapi/asm/ucontext.h)、[sigcontext.h](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/include/uapi/asm/sigcontext.h) 和 [signal.c](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/kernel/signal.c)。内核独立实现保存和恢复逻辑。
 

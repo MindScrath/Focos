@@ -8,10 +8,12 @@ mod files;
 mod futex;
 mod memory;
 mod poll;
+mod rt_prio;
 pub mod runtime;
 mod shm;
 mod signal;
 mod syscall;
+mod sysv_ipc;
 
 use crate::{
     fs::{
@@ -88,7 +90,6 @@ impl Usage {
 
 const SIGPIPE: i32 = 13;
 const SIGCHLD: usize = 17;
-const RLIMIT_RTPRIO: usize = 14;
 
 #[derive(Clone)]
 struct FsContext {
@@ -181,6 +182,7 @@ struct Task {
     pdeathsig: i32,
     dumpable: u8,
     no_new_privs: bool,
+    sem_undo_id: Rc<usize>,
     usage: Usage,
     children_usage: Usage,
 }
@@ -200,6 +202,14 @@ impl SchedEntity for Task {
 }
 
 impl Task {
+    fn sync_memory_limits(&self) {
+        // CLONE_VM 可跨线程组共享地址空间，扩栈时使用当前任务的限制和权限。
+        let mut memory = self.memory.borrow_mut();
+        memory.set_rlimits(self.rlimits.clone());
+        memory.set_stack_limit(self.stack_limit.clone());
+        memory.set_privileged(self.creds.euid == 0);
+    }
+
     fn fs_creds(&self) -> FsCreds {
         self.creds.fs_creds()
     }
@@ -261,46 +271,22 @@ impl Task {
             Some(node.clone())
         };
 
-        let mut name = raw.to_string();
+        let name = raw.to_string();
         let mut proc_path = None;
-        if let Some(dir) = &dir {
-            if dir.belongs_to(&self.mount_ns)
-                && let Ok(path) = dir.directory_path(&self.mount_ns)
-            {
-                if path == "/proc" {
-                    name = self.rewrite_proc_self(raw);
-                } else if path == "/"
-                    && let Some(rest) = raw.strip_prefix("proc/")
-                {
-                    name = format!("proc/{}", self.rewrite_proc_self(rest));
-                }
-                if path == "/proc"
-                    || path.starts_with("/proc/")
-                    || (path == "/" && raw.starts_with("proc/"))
-                {
-                    proc_path = Some(format!("{}/{name}", path.trim_end_matches('/')));
-                }
-            }
-        } else if let Some(rest) = raw.strip_prefix("/proc/") {
-            name = format!("/proc/{}", self.rewrite_proc_self(rest));
+        if let Some(dir) = &dir
+            && dir.belongs_to(&self.mount_ns)
+            && let Ok(path) = dir.directory_path(&self.mount_ns)
+            && (path == "/proc"
+                || path.starts_with("/proc/")
+                || (path == "/" && raw.starts_with("proc/")))
+        {
+            proc_path = Some(format!("{}/{name}", path.trim_end_matches('/')));
         }
         Ok(TaskPath {
             dir,
             name,
             proc_path,
         })
-    }
-
-    fn rewrite_proc_self(&self, name: &str) -> String {
-        if name == "self" {
-            return self.tgid.to_string();
-        }
-        if let Some(rest) = name.strip_prefix("self/")
-            && rest != "mounts"
-        {
-            return format!("{}/{rest}", self.tgid);
-        }
-        name.to_string()
     }
 
     fn finish(&mut self, value: isize) {
@@ -324,20 +310,16 @@ impl TaskPath {
         self.proc_path.as_deref().unwrap_or(&self.name)
     }
 
-    fn proc_exe_tgid(&self) -> Option<usize> {
-        self.proc_name()
-            .strip_prefix("/proc/")?
-            .strip_suffix("/exe")?
-            .parse()
-            .ok()
-    }
-
-    fn proc_fd(&self) -> Option<(usize, usize)> {
-        let (pid, fd) = self
+    fn proc_exe_tgid(&self, self_tgid: usize) -> Option<usize> {
+        let mid = self
             .proc_name()
             .strip_prefix("/proc/")?
-            .split_once("/fd/")?;
-        Some((pid.parse().ok()?, fd.parse().ok()?))
+            .strip_suffix("/exe")?;
+        if mid == "self" {
+            Some(self_tgid)
+        } else {
+            mid.parse().ok()
+        }
     }
 
     fn absolute(name: String) -> Self {
@@ -351,8 +333,8 @@ impl TaskPath {
 
 enum Wait {
     Read(usize),
-    /// 阻塞 connect：等握手定下来（成功或失败）。
     Connect(usize),
+    PipeWrite(usize),
     SyslogRead(usize, usize),
     Pending(Pending),
     Child(ChildWait),
@@ -368,18 +350,23 @@ enum Wait {
     },
     Stopped,
     SignalSet(u64, usize, Option<u64>),
+    MsgSend(sysv_ipc::PendingMsgSend),
+    MsgRecv(sysv_ipc::PendingMsgRecv),
+    SemOp(sysv_ipc::PendingSemOp),
 }
 
 impl Wait {
     fn external_wakeup(&self, fds: &Fds) -> bool {
         match self {
             Self::Futex(f) => f.deadline.is_some(),
+            Self::SemOp(s) => s.deadline.is_some(),
             Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
-            // socket 的数据靠协议栈轮询到达，时钟 tick 会重新检查，算作有效唤醒源。
-            Self::Read(fd) | Self::Connect(fd) => fds
-                .get(*fd)
-                .is_ok_and(|f| f.is_console_input() || f.is_socket()),
+            Self::Read(fd) | Self::Connect(fd) => {
+                fds.get(*fd).is_ok_and(|f| f.has_external_wakeup())
+            }
+            Self::Pending(Pending::FdRead(read)) => read.external_wakeup(),
             Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
+            Self::Pending(Pending::Epoll(epoll)) => epoll.external_wakeup(),
             _ => false,
         }
     }
@@ -387,20 +374,28 @@ impl Wait {
 
 enum Pending {
     Write(syscall::PipeWrite),
+    EventFdWrite(syscall::EventFdWrite),
+    FdRead(syscall::FdRead),
     Poll(poll::WaitSet),
+    Epoll(poll::EpollWait),
 }
 
 impl Pending {
     fn written(&self) -> usize {
         match self {
             Self::Write(write) => write.written(),
-            Self::Poll(_) => 0,
+            Self::EventFdWrite(write) => write.written(),
+            Self::FdRead(read) => read.progress(),
+            Self::Poll(_) | Self::Epoll(_) => 0,
         }
     }
     fn advance(&mut self, task: &mut Task, frequency: u64) -> Result<Option<usize>> {
         match self {
             Self::Write(write) => write.advance(task),
+            Self::EventFdWrite(write) => write.advance(task),
+            Self::FdRead(read) => read.advance(task),
             Self::Poll(poll) => poll.advance(task, frequency),
+            Self::Epoll(epoll) => epoll.advance(task),
         }
     }
 
@@ -423,6 +418,7 @@ enum Action {
 }
 
 struct Zombie {
+    uid: u32,
     pid: usize,
     parent: usize,
     group: usize,
@@ -440,6 +436,7 @@ struct Scheduler {
     next_pid: usize,
     preemptions: usize,
     trace: bool,
+    sysv: sysv_ipc::SysvIpcTable,
 }
 
 #[derive(Clone, Copy)]
@@ -481,15 +478,52 @@ impl Scheduler {
         self.ready.iter().chain(self.blocked.iter().map(|(t, _)| t))
     }
 
-    fn check_proc_ptrace_read<'a>(
+    pub(super) fn live_task_by_tgid(&self, tgid: usize) -> Option<&Task> {
+        let mut fallback = None;
+        for task in self.live() {
+            if task.tgid == tgid {
+                if task.pid == tgid {
+                    return Some(task);
+                }
+                if fallback.is_none() {
+                    fallback = Some(task);
+                }
+            }
+        }
+        fallback
+    }
+
+    pub(super) fn with_proc_view<R>(&self, caller: &Task, f: impl FnOnce() -> R) -> R {
+        runtime::with_proc_view(self, caller, f)
+    }
+
+    pub(super) fn resolve_external_fd(
+        &self,
+        caller: &Task,
+        pid: Option<u64>,
+        target_fd: usize,
+    ) -> Result<Rc<fd::OpenFile>> {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| ENOENT)?,
+        };
+        let target = self.check_proc_ptrace_read(caller, target_tgid)?;
+        target.fds.get(target_fd).map_err(|_| ENOENT)
+    }
+
+    pub(super) fn check_proc_ptrace_read<'a>(
         &'a self,
         caller: &'a Task,
         target_tgid: usize,
     ) -> Result<&'a Task> {
         if target_tgid == caller.tgid {
-            return Ok(caller);
+            return Ok(if caller.pid == target_tgid {
+                caller
+            } else {
+                self.live_task_by_tgid(target_tgid).unwrap_or(caller)
+            });
         }
-        let target = self.live().find(|t| t.tgid == target_tgid).ok_or(ENOENT)?;
+        let target = self.live_task_by_tgid(target_tgid).ok_or(ENOENT)?;
         let Creds {
             uid,
             euid,
@@ -534,12 +568,20 @@ impl Scheduler {
         !notices.is_empty()
     }
 
-    fn wake(&mut self, running: Option<&Task>) -> bool {
+    fn wake(&mut self, mut running: Option<&mut Task>) -> bool {
         let mut i = 0;
-        let mut wrote = self.flush_parent_notices(running);
+        let mut wrote = self.flush_parent_notices(running.as_deref());
+        let mut timer_updates = signal::TimerUpdates::default();
         while i < self.blocked.len() {
+            let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&self.blocked[i].0);
+            let group_mask = self.group_blocked_mask(self.blocked[i].0.tgid, running.as_deref());
             let (task, wait) = &mut self.blocked[i];
-            task.update_timer();
+            task.sync_memory_limits();
+            let more = task.update_timer(proc_ns, thread_ns, group_mask);
+            timer_updates.directed.extend(more.directed);
+            timer_updates.stop_cont.extend(more.stop_cont);
+            timer_updates.changed |= more.changed;
+            wrote |= more.changed;
             let wanted_signal =
                 matches!(wait, Wait::SignalSet(set, ..) if task.pending_mask() & *set != 0);
             if !wanted_signal
@@ -562,7 +604,14 @@ impl Scheduler {
             } else {
                 match wait {
                     Wait::Read(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()),
-                    Wait::Connect(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.connect_settled()),
+                    Wait::Connect(fd) => !task
+                        .fds
+                        .get(*fd)
+                        .is_ok_and(|file| file.socket().is_ok_and(|s| !s.connect_settled())),
+                    Wait::PipeWrite(fd) => !task
+                        .fds
+                        .get(*fd)
+                        .is_ok_and(|f| matches!(f.pipe_space(), Some(Ok(0)))),
                     Wait::SyslogRead(buf, len) => {
                         if crate::klog::size_unread() == 0 {
                             false
@@ -619,6 +668,80 @@ impl Scheduler {
                             false
                         }
                     }
+                    Wait::MsgSend(p) => match self.sysv.try_msgsnd(
+                        p.msqid,
+                        p.mtype,
+                        &p.data,
+                        &task.creds,
+                        task.tgid,
+                        true,
+                    ) {
+                        Ok(true) => {
+                            wrote = true;
+                            task.finish(0);
+                            true
+                        }
+                        Ok(false) => false,
+                        Err(e) => {
+                            task.finish(-e);
+                            true
+                        }
+                    },
+                    Wait::MsgRecv(p) => {
+                        let res = self.sysv.try_msgrcv(
+                            &task.memory.borrow(),
+                            p.msqid,
+                            p.msgp,
+                            p.msgsz,
+                            p.msgtyp,
+                            p.msgflg,
+                            &task.creds,
+                            task.tgid,
+                            true,
+                        );
+                        match res {
+                            Ok(Some(n)) => {
+                                wrote = true;
+                                task.finish(n as isize);
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(e) => {
+                                task.finish(-e);
+                                true
+                            }
+                        }
+                    }
+                    Wait::SemOp(p) => {
+                        match self.sysv.try_semop(
+                            p.semid,
+                            &p.ops,
+                            &task.creds,
+                            task.tgid,
+                            *task.sem_undo_id,
+                            true,
+                        ) {
+                            Ok(sysv_ipc::SemOpOutcome::Done) => {
+                                wrote = true;
+                                task.finish(0);
+                                true
+                            }
+                            Ok(sysv_ipc::SemOpOutcome::Blocked { num, for_zero }) => {
+                                p.blocked_num = num;
+                                p.blocked_for_zero = for_zero;
+                                if p.deadline.is_some_and(|d| hal::read_time() >= d) {
+                                    task.finish(-EAGAIN);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Err(e) => {
+                                task.finish(-e);
+                                true
+                            }
+                        }
+                    }
                     Wait::Suspend => false,
                     Wait::Stopped => !task.group_signals.borrow().stopped,
                     Wait::SignalSet(set, info, end) => {
@@ -656,7 +779,7 @@ impl Scheduler {
                         };
                         let mut children = self
                             .live()
-                            .chain(running)
+                            .chain(running.as_deref())
                             .filter(|t| matches(t.parent, t.tgid, t.group, t.exit_signal))
                             .peekable();
                         (wanted.exited
@@ -682,7 +805,11 @@ impl Scheduler {
                 i += 1;
             }
         }
-        wrote |= self.flush_parent_notices(running);
+        wrote |= self.dispatch_timer_updates(timer_updates, running.as_deref_mut());
+        wrote |= self.flush_parent_notices(running.as_deref());
+        if let Some(task) = running {
+            task.sync_memory_limits();
+        }
         wrote
     }
 
@@ -755,6 +882,15 @@ impl Scheduler {
         if new_mount_ns && task.creds.euid != 0 {
             return Err(EPERM);
         }
+        if task.creds.uid != 0 && task.creds.euid != 0 {
+            let uid = task.creds.uid;
+            let count = 1
+                + self.live().filter(|t| t.creds.uid == uid).count()
+                + self.zombies.iter().filter(|z| z.uid == uid).count();
+            if count >= task.rlimits.borrow()[abi::RLIMIT_NPROC][0] {
+                return Err(EAGAIN);
+            }
+        }
         self.ready
             .try_reserve_one(SchedRank::from_policy(policy, priority))
             .map_err(|_| EAGAIN)?;
@@ -763,10 +899,18 @@ impl Scheduler {
                 task.memory.borrow().check(ptr, 4, true)?;
             }
         }
+        let child_rlimits = if thread {
+            task.rlimits.clone()
+        } else {
+            Rc::new(RefCell::new(*task.rlimits.borrow()))
+        };
         let memory = if vm {
             task.memory.clone()
         } else {
-            Rc::new(RefCell::new(task.memory.borrow().fork()?))
+            let mut memory = task.memory.borrow().fork()?;
+            memory.set_rlimits(child_rlimits.clone());
+            memory.set_privileged(task.creds.euid == 0);
+            Rc::new(RefCell::new(memory))
         };
         let pid = self.next_pid;
         let next = pid
@@ -802,7 +946,7 @@ impl Scheduler {
             limit
         };
         if !vm {
-            task.files.shm.on_fork(&memory.borrow());
+            task.files.shm.on_fork(&memory.borrow(), task.tgid);
         }
         self.next_pid = next;
         let mount_ns = if new_mount_ns {
@@ -842,11 +986,7 @@ impl Scheduler {
             },
             fs_context,
             stack_limit: child_stack_limit,
-            rlimits: if thread {
-                task.rlimits.clone()
-            } else {
-                Rc::new(RefCell::new(*task.rlimits.borrow()))
-            },
+            rlimits: child_rlimits,
             dead_threads: if thread {
                 task.dead_threads.clone()
             } else {
@@ -883,6 +1023,11 @@ impl Scheduler {
             pdeathsig: 0,
             dumpable: task.dumpable,
             no_new_privs: task.no_new_privs,
+            sem_undo_id: if flags & SYSVSEM != 0 {
+                task.sem_undo_id.clone()
+            } else {
+                Rc::new(pid)
+            },
             usage: Usage::default(),
             children_usage: Usage::default(),
         };
@@ -1078,6 +1223,41 @@ impl Scheduler {
         }
     }
 
+    fn check_cpu_rlimit(&self, task: &Task, running: Option<&Task>) {
+        let [soft, hard] = task.rlimits.borrow()[abi::RLIMIT_CPU];
+        if soft == usize::MAX && hard == usize::MAX {
+            return;
+        }
+        let mut usage = self.group_usage(task, false);
+        if let Some(running) =
+            running.filter(|running| running.tgid == task.tgid && running.pid != task.pid)
+        {
+            usage.accumulate(running.usage);
+        }
+        let total_ticks = u128::from(usage.user) + u128::from(usage.system);
+        let hz = u128::from(self.timer.frequency.max(1));
+        let reached = |seconds: u128| {
+            if seconds == 0 {
+                total_ticks > 0
+            } else {
+                total_ticks >= seconds.saturating_mul(hz)
+            }
+        };
+        if hard != usize::MAX && reached(hard as u128) {
+            let _ = task.queue_group_signal(signal::Info::kernel(abi::SIGKILL));
+            return;
+        }
+        if soft != usize::MAX && reached(soft as u128) {
+            let _ = task.queue_group_signal(signal::Info::kernel(abi::SIGXCPU));
+            let next_soft = ((total_ticks / hz) as usize)
+                .saturating_add(1)
+                .min(hard.min(usize::MAX - 1));
+            if soft < next_soft {
+                task.rlimits.borrow_mut()[abi::RLIMIT_CPU][0] = next_soft;
+            }
+        }
+    }
+
     fn group_usage(&self, current: &Task, children: bool) -> Usage {
         let dead = current.dead_threads.borrow();
         let mut sum = if children { dead.children } else { dead.usage };
@@ -1090,9 +1270,38 @@ impl Scheduler {
         sum
     }
 
+    pub(super) fn task_cpu_clocks_ns(&self, current: &Task) -> (u64, u64) {
+        self.task_cpu_clocks_ns_for_tid(current, current.pid)
+    }
+
+    pub(super) fn task_cpu_clocks_ns_for_tid(
+        &self,
+        current: &Task,
+        owner_tid: usize,
+    ) -> (u64, u64) {
+        let sum = self.group_usage(current, false);
+        let thread_usage = if owner_tid == current.pid {
+            current.usage
+        } else {
+            self.live()
+                .find(|t| t.pid == owner_tid && t.tgid == current.tgid)
+                .map_or(Usage::default(), |t| t.usage)
+        };
+        (
+            signal::cpu_ticks_to_ns(sum.user.saturating_add(sum.system)),
+            signal::cpu_ticks_to_ns(thread_usage.user.saturating_add(thread_usage.system)),
+        )
+    }
+
     fn end_thread(&mut self, task: &Task) {
         self.release_vfork(task.pid);
         self.release_thread_words(task);
+        if Rc::strong_count(&task.sem_undo_id) == 1 {
+            self.sysv.on_undo_exit(*task.sem_undo_id, task.tgid);
+        }
+        let final_cpu_ns =
+            signal::cpu_ticks_to_ns(task.usage.user.saturating_add(task.usage.system));
+        task.freeze_thread_cpu_timers(final_cpu_ns);
         let mut dead = task.dead_threads.borrow_mut();
         dead.usage.accumulate(task.usage);
         dead.children.accumulate(task.children_usage);
@@ -1122,7 +1331,9 @@ impl Scheduler {
             task.dead_threads.borrow_mut().leader_status = Some(status);
         }
         if Rc::strong_count(&task.memory) == 1 {
-            task.files.shm.detach_all(&mut task.memory.borrow_mut());
+            task.files
+                .shm
+                .detach_all(&mut task.memory.borrow_mut(), task.tgid);
         }
         let peer = |t: &&Task| t.tgid == task.tgid;
         let survivor = self
@@ -1206,6 +1417,7 @@ impl Scheduler {
         total_usage.accumulate(dead.children);
         runtime::mark_zombie(task.tgid);
         self.zombies.push(Zombie {
+            uid: task.creds.uid,
             pid: task.tgid,
             parent: task.parent,
             group: task.group,
@@ -1219,17 +1431,19 @@ impl Scheduler {
 
     fn run(&mut self) -> Result<i32> {
         loop {
-            // 回环栈没有中断，靠调度循环推进；不推进就收不到包、也发不出去。
             crate::net::poll();
-            let wrote = self.wake(None);
+            while self.wake(None) {}
             let Some(mut task) = self.ready.pop_front() else {
-                // 晚扫描的写者可能刚填入数据，先让所有读者重新检查一次。
-                if wrote {
-                    continue;
-                }
                 if !self.blocked.iter().any(|(task, w)| {
-                    !task.group_signals.borrow().stopped
-                        && (w.external_wakeup(&task.fds) || task.timer_deadline().is_some())
+                    if task.group_signals.borrow().stopped {
+                        task.stopped_wake_timer_deadline(|tid| self.live().any(|t| t.pid == tid))
+                            .is_some()
+                    } else {
+                        w.external_wakeup(&task.fds)
+                            || task
+                                .timer_deadline(|tid| self.live().any(|t| t.pid == tid))
+                                .is_some()
+                    }
                 }) {
                     hal::console_write_fmt(format_args!(
                         "FocOS deadlock: {} blocked tasks, no wake source\n",
@@ -1240,17 +1454,35 @@ impl Scheduler {
                 let alarm = self
                     .blocked
                     .iter()
-                    .filter(|(task, _)| !task.group_signals.borrow().stopped)
                     .flat_map(|(task, w)| {
-                        [
-                            task.timer_deadline(),
-                            match w {
-                                Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
-                                Wait::Futex(f) => f.deadline,
-                                Wait::Pending(Pending::Poll(p)) => p.deadline(),
-                                _ => None,
-                            },
-                        ]
+                        if task.group_signals.borrow().stopped {
+                            [
+                                task.stopped_wake_timer_deadline(|tid| {
+                                    self.live().any(|t| t.pid == tid)
+                                }),
+                                None,
+                            ]
+                        } else {
+                            [
+                                task.timer_deadline(|tid| self.live().any(|t| t.pid == tid)),
+                                match w {
+                                    Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
+                                    Wait::Futex(f) => f.deadline,
+                                    Wait::SemOp(s) => s.deadline,
+                                    Wait::Read(fd) => task
+                                        .fds
+                                        .get(*fd)
+                                        .ok()
+                                        .and_then(|f| f.timer_deadline_ticks()),
+                                    Wait::Pending(Pending::FdRead(r)) => r.deadline(),
+                                    Wait::Pending(Pending::Poll(p)) => {
+                                        p.deadline_with_fds(&task.fds)
+                                    }
+                                    Wait::Pending(Pending::Epoll(e)) => e.deadline(),
+                                    _ => None,
+                                },
+                            ]
+                        }
                     })
                     .flatten()
                     .min();
@@ -1260,7 +1492,12 @@ impl Scheduler {
                 continue;
             };
             loop {
-                task.update_timer();
+                task.sync_memory_limits();
+                let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
+                let group_mask = self.group_blocked_mask(task.tgid, Some(&task));
+                let updates = task.update_timer(proc_ns, thread_ns, group_mask);
+                self.dispatch_timer_updates(updates, Some(&mut task));
+                self.check_cpu_rlimit(&task, None);
                 if let Some(status) = task.deliver_signal() {
                     if let Some(exit) = self.exit_task(task, status, true) {
                         return Ok(exit);
@@ -1295,7 +1532,7 @@ impl Scheduler {
                 match event {
                     UserEvent::Timer => {
                         self.timer.rearm();
-                        self.wake(Some(&task));
+                        self.wake(Some(&mut task));
                         let rank = task.sched_class();
                         if self.ready.has_higher_than(rank) {
                             self.preemptions += 1;
@@ -1352,10 +1589,11 @@ impl Scheduler {
                             continue;
                         }
                         if (load_page_fault || store_page_fault)
-                            && task
-                                .memory
-                                .borrow_mut()
-                                .grow_stack(address, task.stack_limit.get()[0])
+                            && task.memory.borrow_mut().grow_stack(
+                                address,
+                                task.stack_limit.get()[0],
+                                task.creds.euid == 0,
+                            )
                         {
                             task.usage.minor_faults += 1;
                             continue;
@@ -1397,6 +1635,11 @@ impl Scheduler {
                             .usage
                             .system
                             .saturating_add(hal::read_time().wrapping_sub(trap_time));
+                        let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
+                        let group_mask = self.group_blocked_mask(task.tgid, Some(&task));
+                        let updates = task.update_timer(proc_ns, thread_ns, group_mask);
+                        self.dispatch_timer_updates(updates, Some(&mut task));
+                        self.check_cpu_rlimit(&task, None);
                         if self.trace {
                             match &result {
                                 Err(e) => hal::console_write_fmt(format_args!(
@@ -1420,7 +1663,7 @@ impl Scheduler {
                             Ok(Action::Yield) => {
                                 task.finish(0);
                                 task.rr_ticks = self.timer.slice();
-                                self.wake(Some(&task));
+                                self.wake(Some(&mut task));
                                 task.usage.voluntary +=
                                     u64::from(self.ready.has_at_or_above(task.sched_class()));
                                 self.ready.push_back(task);
@@ -1433,6 +1676,7 @@ impl Scheduler {
                                 }
                                 runtime::set_task_state(&task, runtime::SLEEPING);
                                 self.blocked.push((task, wait));
+                                while self.wake(None) {}
                                 break;
                             }
                             Ok(action @ (Action::Exit(_) | Action::ExitThread(_))) => {
@@ -1447,7 +1691,7 @@ impl Scheduler {
                                 break;
                             }
                         }
-                        while self.wake(Some(&task)) {}
+                        while self.wake(Some(&mut task)) {}
                         if self.ready.has_higher_than(task.sched_class()) {
                             self.preemptions += 1;
                             task.usage.involuntary += 1;
@@ -1585,6 +1829,13 @@ pub unsafe fn run(
     )?;
     let init_stack_limit = Rc::new(Cell::new([memory::STACK_CAPACITY; 2]));
     memory.set_stack_limit(init_stack_limit.clone());
+    let mut limits = [[usize::MAX; 2]; 16];
+    limits[abi::RLIMIT_STACK] = [memory::STACK_CAPACITY; 2];
+    limits[abi::RLIMIT_NOFILE] = [fd::FD_LIMIT; 2];
+    limits[abi::RLIMIT_RTPRIO] = [0; 2];
+    let init_rlimits = Rc::new(RefCell::new(limits));
+    memory.set_rlimits(init_rlimits.clone());
+    memory.set_privileged(creds.euid == 0);
     let files = volume.files.clone();
     let fds = Fds::stdio(&volume)?;
     let cwd = volume.open(cwd, OpenFlags::DIRECTORY, 0)?;
@@ -1598,6 +1849,7 @@ pub unsafe fn run(
         next_pid: 2,
         preemptions: 0,
         trace,
+        sysv: sysv_ipc::SysvIpcTable::default(),
     };
     let init = Task {
         pid: 1,
@@ -1615,13 +1867,7 @@ pub unsafe fn run(
         fs_context: Rc::new(RefCell::new(FsContext { cwd, umask: 0o022 })),
         dead_threads: Rc::default(),
         stack_limit: init_stack_limit,
-        rlimits: {
-            let mut limits = [[usize::MAX; 2]; 16];
-            limits[3] = [memory::STACK_CAPACITY; 2];
-            limits[7] = [fd::FD_LIMIT; 2];
-            limits[RLIMIT_RTPRIO] = [0; 2];
-            Rc::new(RefCell::new(limits))
-        },
+        rlimits: init_rlimits,
         robust_list: 0,
         clear_tid: 0,
         signal_mask: 0,
@@ -1641,6 +1887,7 @@ pub unsafe fn run(
         pdeathsig: 0,
         dumpable,
         no_new_privs: false,
+        sem_undo_id: Rc::new(1),
         usage: Usage::default(),
         children_usage: Usage::default(),
     };
@@ -1652,7 +1899,9 @@ pub unsafe fn run(
     let ready = core::iter::from_fn(|| sched.ready.pop_front());
     for task in ready.chain(sched.blocked.drain(..).map(|(task, _)| task)) {
         if Rc::strong_count(&task.memory) == 1 {
-            task.files.shm.detach_all(&mut task.memory.borrow_mut());
+            task.files
+                .shm
+                .detach_all(&mut task.memory.borrow_mut(), task.tgid);
         }
     }
     sched.zombies.clear();

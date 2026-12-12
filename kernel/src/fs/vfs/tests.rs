@@ -892,6 +892,7 @@ fn proc_formats_task_status_and_stat() {
                 uid: [10, 11, 12, 11],
                 gid: [20, 21, 22, 21],
                 groups: Arc::from([100, 200, 200]),
+                vm_lck_kib: 12,
                 threads: 2,
             })
         }
@@ -908,13 +909,177 @@ fn proc_formats_task_status_and_stat() {
     };
     let expected = concat!(
         "Name:\tworker\nState:\tS (sleeping)\nTgid:\t42\nPid:\t42\nPPid:\t3\n",
-        "Uid:\t10\t11\t12\t11\nGid:\t20\t21\t22\t21\nGroups:\t100 200 200 \nThreads:\t2\n",
+        "Uid:\t10\t11\t12\t11\nGid:\t20\t21\t22\t21\nGroups:\t100 200 200 \nVmLck:\t12 kB\nThreads:\t2\n",
     );
     assert_eq!(read("/proc/self/status"), expected);
     assert_eq!(read("/proc/42/status"), expected);
     assert!(read("/proc/43/status").contains("\nGroups:\t \n"));
     assert!(read("/proc/self/stat").starts_with("42 (worker) S 3 "));
     assert!(read("/proc/42/stat").starts_with("42 (worker) S 3 "));
+}
+
+#[test]
+fn proc_exposes_sys_constants_maps_and_fd_symlinks() {
+    use super::{ProcFs, ProcStateProvider};
+    use alloc::{string::String, vec};
+
+    struct Provider;
+
+    impl ProcStateProvider for Provider {
+        fn mounts_text(&self) -> String {
+            String::new()
+        }
+
+        fn memory_kib(&self) -> (u64, u64) {
+            (0, 0)
+        }
+
+        fn pid_exists(&self, pid: u64) -> bool {
+            matches!(pid, 42 | 43)
+        }
+
+        fn pid_maps(&self, pid: Option<u64>) -> Result<String, FsError> {
+            match pid {
+                None | Some(42) => Ok("000000020000-000000021000 r-xp 00000000 00:00 0\n".into()),
+                Some(43) => Err(FsError::PermissionDenied),
+                _ => Err(FsError::NotFound),
+            }
+        }
+
+        fn pid_fds(&self, pid: Option<u64>) -> Result<alloc::vec::Vec<usize>, FsError> {
+            match pid {
+                None | Some(42) => Ok(vec![0, 3]),
+                Some(43) => Err(FsError::PermissionDenied),
+                _ => Err(FsError::NotFound),
+            }
+        }
+
+        fn pid_fd_mode(&self, pid: Option<u64>, fd: usize) -> Option<u16> {
+            match (pid, fd) {
+                (None | Some(42) | Some(43), 0 | 3) => Some(0o120700),
+                _ => None,
+            }
+        }
+
+        fn pid_fd_target(&self, pid: Option<u64>, fd: usize) -> Result<String, FsError> {
+            match (pid, fd) {
+                (None | Some(42), 0) => Ok("/dev/console".into()),
+                (None | Some(42), 3) => Ok("anon_inode:[eventfd]".into()),
+                (Some(43), _) => Err(FsError::PermissionDenied),
+                _ => Err(FsError::NotFound),
+            }
+        }
+
+        fn check_pid_ptrace_read(&self, pid: Option<u64>) -> Result<(), FsError> {
+            match pid {
+                None | Some(42) => Ok(()),
+                Some(43) => Err(FsError::PermissionDenied),
+                _ => Err(FsError::NotFound),
+            }
+        }
+
+        fn pid_fd_owner(&self, pid: Option<u64>) -> Option<(u32, u32)> {
+            match pid {
+                None | Some(42) => Some((1000, 1000)),
+                Some(43) => Some((0, 0)),
+                _ => None,
+            }
+        }
+    }
+
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mount("/proc", Arc::new(ProcFs::new(Arc::new(Provider))))
+        .unwrap();
+    let read = |path, creds: &FsCreds| {
+        let file = vfs.open_as("/", path, OpenFlags::RDONLY, 0, creds).unwrap();
+        let mut text = [0; 256];
+        let len = file.read(&mut text).unwrap();
+        String::from_utf8(text[..len].to_vec()).unwrap()
+    };
+
+    let root = FsCreds::root();
+    let user = fs_creds(1000, 1000, &[]);
+
+    assert_eq!(read("/proc/sys/kernel/tainted", &root), "0\n");
+    assert_eq!(read("/proc/sys/kernel/shmmax", &root), "67108864\n");
+    assert_eq!(read("/proc/sys/kernel/shmall", &root), "16384\n");
+    assert_eq!(read("/proc/sys/kernel/shmmni", &root), "4096\n");
+    assert_eq!(read("/proc/sys/fs/pipe-max-size", &root), "1048576\n");
+    assert_eq!(
+        vfs.open_as("/", "/proc/sys/kernel/tainted", OpenFlags::WRONLY, 0, &root)
+            .err(),
+        Some(FsError::ReadOnly)
+    );
+
+    assert!(read("/proc/self/maps", &user).contains("r-xp"));
+    assert!(read("/proc/42/maps", &user).contains("r-xp"));
+    let maps43 = vfs.stat_as("/", "/proc/43/maps", true, &user).unwrap();
+    assert_eq!(maps43.size, 0);
+    assert_eq!(maps43.mode, 0o100444);
+    assert!(
+        vfs.open_as("/", "/proc/43/maps", OpenFlags::PATH, 0, &user)
+            .is_ok()
+    );
+    assert_eq!(
+        vfs.open_as("/", "/proc/43/maps", OpenFlags::RDONLY, 0, &user)
+            .err(),
+        Some(FsError::PermissionDenied)
+    );
+
+    let fd_dir = vfs
+        .open_as(
+            "/",
+            "/proc/42/fd",
+            OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+            0,
+            &user,
+        )
+        .unwrap();
+    let names: alloc::vec::Vec<String> = fd_dir
+        .read_dir()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(names.contains(&String::from("0")));
+    assert!(names.contains(&String::from("3")));
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/42/fd/0", &user).unwrap(),
+        "/dev/console"
+    );
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/42/fd/3", &user).unwrap(),
+        "anon_inode:[eventfd]"
+    );
+    // 非规范数字路径名必须返回 NotFound。
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/042/fd/0", &user).err(),
+        Some(FsError::NotFound)
+    );
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/42/fd/00", &user).err(),
+        Some(FsError::NotFound)
+    );
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/42/fd/+0", &user).err(),
+        Some(FsError::NotFound)
+    );
+    // 跨用户访问受 0500 DAC 与 ptrace-read 共同保护。
+    assert_eq!(
+        vfs.open_as(
+            "/",
+            "/proc/43/fd",
+            OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+            0,
+            &user
+        )
+        .err(),
+        Some(FsError::PermissionDenied)
+    );
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/43/fd/0", &user).err(),
+        Some(FsError::PermissionDenied)
+    );
 }
 
 fn fs_creds(uid: u32, gid: u32, groups: &[u32]) -> FsCreds {
