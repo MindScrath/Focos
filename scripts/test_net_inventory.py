@@ -1,7 +1,7 @@
 """net_inventory 的 ELF 解析回归。
 
 重点是 ELF32：`Elf32_Dyn` 只有 8 字节，步长如果沿用 ELF64 的 16 字节，
-就会把一个条目拆成两半读，DT_NEEDED 直接丢。
+就会跳过奇数下标的 DT_NEEDED。
 """
 import pathlib
 import struct
@@ -43,7 +43,7 @@ def build_elf(is64: bool, needed: str = "libc.so.6") -> bytes:
             b"\x7fELF", 2, 1, 1, 0, 0, b"\0" * 7,
             3, 243, 1,
             0x400000 + payload_offset, phoff, 0,
-            0, phsize, 2, 64, 0, 0, 0,
+            0, phoff, phsize, 2, 64, 0, 0,
         )
     else:
         phoff = 52
@@ -70,7 +70,7 @@ def build_elf(is64: bool, needed: str = "libc.so.6") -> bytes:
             b"\x7fELF", 1, 1, 1, 0, 0, b"\0" * 7,
             3, 243, 1,
             0x400000 + payload_offset, phoff, 0, 0,
-            phsize, 2, 40, 0, 0, 0,
+            phoff, phsize, 2, 40, 0, 0,
         )
 
     body = header.ljust(phoff, b"\0") + load + dyn_ph
@@ -79,6 +79,17 @@ def build_elf(is64: bool, needed: str = "libc.so.6") -> bytes:
 
 
 class ElfIdentityTests(unittest.TestCase):
+    def test_header_and_program_table_bounds(self):
+        for is64, size in ((False, 52), (True, 64)):
+            with self.subTest(is64=is64):
+                data = bytearray(build_elf(is64))
+                self.assertIsNone(net_inventory.elf_identity(data[:size]))
+                struct.pack_into("<H", data, size - 10, 2)  # e_phentsize
+                self.assertIsNone(net_inventory.elf_identity(data))
+                struct.pack_into("<H", data, size - 8, 0)  # e_phnum
+                self.assertIsNotNone(net_inventory.elf_identity(data[:size]))
+                self.assertIsNone(net_inventory.elf_identity(data[:size - 1]))
+
     def test_elf32_dynamic_entries_are_eight_bytes(self):
         elf = net_inventory.elf_identity(build_elf(is64=False))
         self.assertIsNotNone(elf)

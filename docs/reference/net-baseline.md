@@ -31,7 +31,7 @@ python scripts/net_inventory.py --image ../inputs/sdcard-rv.img --json ../work/n
 | `iperf3` | glibc | 1,372,080 | 静态 | 同上，和 musl 那份不是同一个构建 |
 | `netperf` | musl | 232,720 | 动态 | `/lib/ld-musl-riscv64-sf.so.1`，`NEEDED libc.so` |
 | `netserver` | musl | 242,568 | 动态 | 同上 |
-| `netperf` | glibc | 251,288 | 动态 | `/lib/ld-linux-riscv64-lp64d.so.1`，`NEEDED libm.so.6`、`libc.so.6` |
+| `netperf` | glibc | 251,288 | 动态 | `/lib/ld-linux-riscv64-lp64d.so.1`，`NEEDED libm.so.6`、`libc.so.6`、`ld-linux-riscv64-lp64d.so.1` |
 | `netserver` | glibc | 261,200 | 动态 | 同上 |
 
 `iperf3` 的完整哈希是 `8a87cda6b79966699bc68c72894288ba9aa4a5d44dc0036cfb257a4a4d73860b`（musl）和 `8c6a87b84675b0c57fa8cef83342d5d2cb151379b6ac7a12758b59a1bfa962e3`（glibc）。两份大小差 65%，静态链接的 libc 和编译选项不同，不能把一组的结果套到另一组。

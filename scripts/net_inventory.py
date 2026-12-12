@@ -22,9 +22,10 @@ PROGRAMS = {"musl": ("iperf3", "netperf", "netserver"), "glibc": ("iperf3", "net
 def read_file(volume, path):
     inode = volume.inode_at(path)
     handle = inode.open()
-    data = handle.read()
-    handle.close()
-    return data
+    try:
+        return handle.read()
+    finally:
+        handle.close()
 
 
 def elf_identity(data):
@@ -33,9 +34,12 @@ def elf_identity(data):
     ELF32 与 ELF64 的 program header 布局不同，先按 `EI_CLASS` 选一套解析，
     所有偏移都先核对不越过文件末尾，避免坏文件把切片静默截到 -1。
     """
-    if len(data) < 64 or data[:4] != b"\x7fELF":
+    if len(data) < 6 or data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] != 1:
         return None
     is64 = data[4] == 2
+    header_size = 64 if is64 else 52
+    if len(data) < header_size:
+        return None
     bits = "ELF64" if is64 else "ELF32"
     machine_id = struct.unpack_from("<H", data, 18)[0]
     machine = {243: "riscv", 62: "x86_64", 183: "aarch64"}.get(machine_id, f"machine={machine_id}")
@@ -53,13 +57,13 @@ def elf_identity(data):
         ph_min = 32
         off_offset, off_vaddr, off_filesz = 4, 8, 16
         fmt_off, fmt_size = "<I", "<I"
+    if phnum and (phoff < header_size or phentsize < ph_min or phoff + phnum * phentsize > len(data)):
+        return None
     interp = None
     dynamic = None
     loads = []
     for i in range(phnum):
         off = phoff + i * phentsize
-        if off + ph_min > len(data):
-            break
         p_type = struct.unpack_from("<I", data, off)[0]
         p_offset = struct.unpack_from(fmt_off, data, off + off_offset)[0]
         p_vaddr = struct.unpack_from(fmt_off, data, off + off_vaddr)[0]
@@ -79,9 +83,9 @@ def elf_identity(data):
     if dynamic is not None:
         entries = []
         # ELF64 的 Elf64_Dyn 是 16 字节，ELF32 的 Elf32_Dyn 只有 8 字节，
-        # 步长必须跟着位宽走，否则会把半个条目当成一个读。
+        # 若按 16 字节读取 ELF32，将跳过所有奇数下标的条目。
         step = 16 if is64 else 8
-        for i in range(0, len(dynamic) - (step - 1), step):
+        for i in range(0, len(dynamic) - step + 1, step):
             tag, value = struct.unpack_from("<qQ" if is64 else "<iI", dynamic, i)
             if tag == 0:
                 break
