@@ -100,6 +100,8 @@ pub mod nr {
     pub const RT_SIGACTION: usize = 134;
     pub const RT_SIGPROCMASK: usize = 135;
     pub const RT_SIGQUEUEINFO: usize = 138;
+    pub const SETPRIORITY: usize = 140;
+    pub const GETPRIORITY: usize = 141;
     pub const SETREGID: usize = 143;
     pub const SETGID: usize = 144;
     pub const SETREUID: usize = 145;
@@ -108,6 +110,8 @@ pub mod nr {
     pub const GETRESUID: usize = 148;
     pub const SETRESGID: usize = 149;
     pub const GETRESGID: usize = 150;
+    pub const SETFSUID: usize = 151;
+    pub const SETFSGID: usize = 152;
     pub const TIMES: usize = 153;
     pub const SETPGID: usize = 154;
     pub const GETPGID: usize = 155;
@@ -116,12 +120,15 @@ pub mod nr {
     pub const GETGROUPS: usize = 158;
     pub const SETGROUPS: usize = 159;
     pub const UNAME: usize = 160;
+    pub const SETHOSTNAME: usize = 161;
+    pub const SETDOMAINNAME: usize = 162;
     pub const GETRLIMIT: usize = 163;
     pub const SETRLIMIT: usize = 164;
     pub const PRLIMIT64: usize = 261;
     pub const GETRUSAGE: usize = 165;
     pub const UMASK: usize = 166;
     pub const PRCTL: usize = 167;
+    pub const GETCPU: usize = 168;
     pub const GETTIMEOFDAY: usize = 169;
     pub const GETPID: usize = 172;
     pub const GETPPID: usize = 173;
@@ -225,6 +232,7 @@ pub const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_MEMLOCK: usize = 8;
 pub const RLIMIT_AS: usize = 9;
+pub const RLIMIT_NICE: usize = 13;
 pub const RLIMIT_RTPRIO: usize = 14;
 
 /// RV64 Linux `struct epoll_event`（`include/uapi/linux/eventpoll.h`，非 packed，16 字节）。

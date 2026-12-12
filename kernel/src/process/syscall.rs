@@ -36,7 +36,12 @@ impl Scheduler {
     ) -> Result<Action> {
         let [a, b, c, d, e, _] = args;
         let volume = task.volume();
-        let old_ids = (task.creds.euid, task.creds.egid);
+        let old_ids = (
+            task.creds.euid,
+            task.creds.egid,
+            task.creds.fsuid,
+            task.creds.fsgid,
+        );
         let result = match number {
             nr::GETCWD => {
                 // getcwd
@@ -473,11 +478,11 @@ impl Scheduler {
                 }
                 let meta = node.stat().map_err(FsError::to_errno)?;
                 let mut mode = b as u16;
-                if task.creds.euid != 0 {
-                    if meta.uid != task.creds.euid {
+                if task.creds.fsuid != 0 {
+                    if meta.uid != task.creds.fsuid {
                         return Err(EPERM);
                     }
-                    if !task.creds.in_group(meta.gid) {
+                    if !task.creds.in_fs_group(meta.gid) {
                         mode &= !0o2000;
                     }
                 }
@@ -508,11 +513,11 @@ impl Scheduler {
                         return Err(EROFS);
                     }
                     let mut mode = c as u16;
-                    if task.creds.euid != 0 {
-                        if meta.uid != task.creds.euid {
+                    if task.creds.fsuid != 0 {
+                        if meta.uid != task.creds.fsuid {
                             return Err(EPERM);
                         }
-                        if !task.creds.in_group(meta.gid) {
+                        if !task.creds.in_fs_group(meta.gid) {
                             mode &= !0o2000;
                         }
                     }
@@ -550,11 +555,11 @@ impl Scheduler {
                         return Err(EROFS);
                     }
                     let mut mode = c as u16;
-                    if task.creds.euid != 0 {
-                        if meta.uid != task.creds.euid {
+                    if task.creds.fsuid != 0 {
+                        if meta.uid != task.creds.fsuid {
                             return Err(EPERM);
                         }
-                        if !task.creds.in_group(meta.gid) {
+                        if !task.creds.in_fs_group(meta.gid) {
                             mode &= !0o2000;
                         }
                     }
@@ -782,7 +787,11 @@ impl Scheduler {
                 let follow = !(number == nr::FACCESSAT2 && d & 0x100 != 0);
                 let use_eff = number == nr::FACCESSAT2 && d & 0x200 != 0;
                 let creds = if use_eff {
-                    task.fs_creds()
+                    FsCreds {
+                        uid: task.creds.euid,
+                        gid: task.creds.egid,
+                        groups: task.creds.groups.clone(),
+                    }
                 } else {
                     task.real_fs_creds()
                 };
@@ -993,26 +1002,31 @@ impl Scheduler {
                 return Ok(Action::Block(Wait::Until(until, b)));
             }
             nr::CLOCK_GETTIME => {
-                if matches!(a, 0 | 5) {
+                let clk = a as i32;
+                if matches!(clk, 0 | 5) {
                     let ns = super::runtime::realtime_ns().ok_or(ENOSYS)?;
                     time_pair(task, b, ns / 1_000_000_000, ns % 1_000_000_000)?;
                     return Ok(Action::Return(0));
                 }
-                // CLOCK_MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE, BOOTTIME
-                let ticks = match a {
+                // CLOCK_MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE, BOOTTIME 及动态进程/线程 CPU 时钟
+                let ticks = match clk {
                     1 | 4 | 6 | 7 => hal::read_time(),
                     2 => {
                         let sum = self.group_usage(task, false);
                         sum.user.saturating_add(sum.system)
                     }
                     3 => task.usage.user.saturating_add(task.usage.system),
+                    clk if clk < 0 => self.dynamic_cpu_clock_ticks(task, clk)?,
                     _ => return Err(EINVAL),
                 };
                 self.write_time(task, b, ticks, 1_000_000_000)?;
                 0
             }
             nr::CLOCK_GETRES => {
-                if !matches!(a, 0..=7) {
+                let clk = a as i32;
+                if clk < 0 {
+                    let _ = self.dynamic_cpu_clock_ticks(task, clk)?;
+                } else if !matches!(clk, 0..=7) {
                     return Err(EINVAL);
                 }
                 if b != 0 {
@@ -1102,6 +1116,7 @@ impl Scheduler {
                     0
                 };
                 attr[8..16].copy_from_slice(&flags.to_le_bytes());
+                attr[16..20].copy_from_slice(&i32::from(target.nice).to_le_bytes());
                 attr[20..24].copy_from_slice(&target.sched_priority.to_le_bytes());
                 if target.sched_policy == SCHED_DEADLINE {
                     let params = target.sched_deadline_params.map(u64::to_le_bytes);
@@ -1130,11 +1145,20 @@ impl Scheduler {
                 let size = u32::from_le_bytes(attr[0..4].try_into().unwrap());
                 let policy = i32::from_le_bytes(attr[4..8].try_into().unwrap());
                 let flags = u64::from_le_bytes(attr[8..16].try_into().unwrap());
+                let sched_nice = i32::from_le_bytes(attr[16..20].try_into().unwrap());
                 let priority = i32::from_le_bytes(attr[20..24].try_into().unwrap());
                 if size < 48 || flags & !SCHED_FLAG_RESET_ON_FORK != 0 {
                     return Err(EINVAL);
                 }
                 let reset = flags & SCHED_FLAG_RESET_ON_FORK != 0;
+                let new_nice = if matches!(policy, SCHED_NORMAL | SCHED_BATCH) {
+                    if !(-20..=19).contains(&sched_nice) {
+                        return Err(EINVAL);
+                    }
+                    Some(sched_nice as i8)
+                } else {
+                    None
+                };
                 let deadline_params = if policy == SCHED_DEADLINE {
                     let runtime = u64::from_le_bytes(attr[24..32].try_into().unwrap());
                     let deadline = u64::from_le_bytes(attr[32..40].try_into().unwrap());
@@ -1149,7 +1173,27 @@ impl Scheduler {
                     [0; 3]
                 };
                 check_sched_permission(task, target, policy, priority, reset)?;
-                self.update_sched(task, pid, policy, priority, reset, deadline_params);
+                if let Some(nice) = new_nice
+                    && nice < target.nice
+                    && task.creds.euid != 0
+                {
+                    let limit = target.rlimits.borrow()[abi::RLIMIT_NICE][0];
+                    let need = (20 - i32::from(nice)) as usize;
+                    if need > limit {
+                        return Err(EPERM);
+                    }
+                }
+                self.update_sched(
+                    task,
+                    pid,
+                    SchedUpdate {
+                        policy,
+                        priority,
+                        nice: new_nice,
+                        reset,
+                        deadline_params,
+                    },
+                );
                 0
             }
             nr::SCHED_GETSCHEDULER => {
@@ -1200,7 +1244,17 @@ impl Scheduler {
                 };
                 check_sched_priority(policy, priority)?;
                 check_sched_permission(task, target, policy, priority, reset)?;
-                self.update_sched(task, pid, policy, priority, reset, [0; 3]);
+                self.update_sched(
+                    task,
+                    pid,
+                    SchedUpdate {
+                        policy,
+                        priority,
+                        nice: None,
+                        reset,
+                        deadline_params: [0; 3],
+                    },
+                );
                 0
             }
             nr::SCHED_GETAFFINITY => {
@@ -1368,19 +1422,51 @@ impl Scheduler {
                 let mut data = [0u8; 65 * 6];
                 // release 表示 RISC-V Linux 用户 ABI 目标，version 保留 FocOS 自身版本。
                 for (i, text) in [
-                    "FocOS",
-                    "focos",
-                    "4.15.0-focos",
-                    "FocOS 0.1",
-                    hal::MACHINE_NAME,
-                    "",
-                ]
-                .iter()
-                .enumerate()
-                {
+                    (0, "FocOS"),
+                    (2, "4.15.0-focos"),
+                    (3, "FocOS 0.1"),
+                    (4, hal::MACHINE_NAME),
+                ] {
                     data[i * 65..i * 65 + text.len()].copy_from_slice(text.as_bytes());
                 }
+                data[65..130].copy_from_slice(&self.uts_nodename);
+                data[325..390].copy_from_slice(&self.uts_domainname);
                 task.memory.borrow().write(a, &data)?;
+                0
+            }
+            nr::SETHOSTNAME | nr::SETDOMAINNAME => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
+                let len = b as isize;
+                if !(0..=64).contains(&len) {
+                    return Err(EINVAL);
+                }
+                let mut buf = [0u8; 65];
+                let n = len as usize;
+                if n != 0 {
+                    task.memory.borrow().read(a, &mut buf[..n])?;
+                }
+                if number == nr::SETHOSTNAME {
+                    self.uts_nodename = buf;
+                } else {
+                    self.uts_domainname = buf;
+                }
+                0
+            }
+            nr::GETCPU => {
+                let mem = task.memory.borrow();
+                if a != 0 {
+                    mem.write(a, &0u32.to_le_bytes())?;
+                }
+                if b != 0 {
+                    mem.write(b, &0u32.to_le_bytes())?;
+                }
+                0
+            }
+            nr::GETPRIORITY => self.get_priority(task, a as i32, b as i32)?,
+            nr::SETPRIORITY => {
+                self.set_priority(task, a as i32, b as i32, c as i32)?;
                 0
             }
             nr::GETRLIMIT | nr::SETRLIMIT | nr::PRLIMIT64 => {
@@ -1484,6 +1570,7 @@ impl Scheduler {
                 } else {
                     return Err(EPERM);
                 }
+                task.creds.fsuid = task.creds.euid;
                 0
             }
             nr::SETGID => {
@@ -1500,6 +1587,7 @@ impl Scheduler {
                 } else {
                     return Err(EPERM);
                 }
+                task.creds.fsgid = task.creds.egid;
                 0
             }
             nr::SETREUID => {
@@ -1522,6 +1610,7 @@ impl Scheduler {
                 if ruid != u32::MAX || (euid != u32::MAX && euid != old_uid) {
                     task.creds.suid = task.creds.euid;
                 }
+                task.creds.fsuid = task.creds.euid;
                 0
             }
             nr::SETREGID => {
@@ -1544,6 +1633,7 @@ impl Scheduler {
                 if rgid != u32::MAX || (egid != u32::MAX && egid != old_gid) {
                     task.creds.sgid = task.creds.egid;
                 }
+                task.creds.fsgid = task.creds.egid;
                 0
             }
             nr::SETRESUID => {
@@ -1562,6 +1652,7 @@ impl Scheduler {
                 if suid != u32::MAX {
                     task.creds.suid = suid;
                 }
+                task.creds.fsuid = task.creds.euid;
                 0
             }
             nr::SETRESGID => {
@@ -1580,7 +1671,36 @@ impl Scheduler {
                 if sgid != u32::MAX {
                     task.creds.sgid = sgid;
                 }
+                task.creds.fsgid = task.creds.egid;
                 0
+            }
+            nr::SETFSUID => {
+                let old = task.creds.fsuid;
+                let id = a as u32;
+                if id != u32::MAX
+                    && (task.creds.euid == 0
+                        || id == task.creds.uid
+                        || id == task.creds.euid
+                        || id == task.creds.suid
+                        || id == task.creds.fsuid)
+                {
+                    task.creds.fsuid = id;
+                }
+                old as usize
+            }
+            nr::SETFSGID => {
+                let old = task.creds.fsgid;
+                let id = a as u32;
+                if id != u32::MAX
+                    && (task.creds.euid == 0
+                        || id == task.creds.gid
+                        || id == task.creds.egid
+                        || id == task.creds.sgid
+                        || id == task.creds.fsgid)
+                {
+                    task.creds.fsgid = id;
+                }
+                old as usize
             }
             nr::GETRESUID => {
                 let mem = task.memory.borrow();
@@ -2031,7 +2151,7 @@ impl Scheduler {
                     .get(fd)
                     .and_then(|file| file.node().cloned())
                     .and_then(|node| {
-                        node.init_owner(task.creds.euid, task.creds.egid)
+                        node.init_owner(task.creds.fsuid, task.creds.fsgid)
                             .map_err(FsError::to_errno)
                     })
                 {
@@ -2129,8 +2249,17 @@ impl Scheduler {
             | nr::SETREUID
             | nr::SETREGID
             | nr::SETRESUID
-            | nr::SETRESGID => {
-                if old_ids != (task.creds.euid, task.creds.egid) {
+            | nr::SETRESGID
+            | nr::SETFSUID
+            | nr::SETFSGID => {
+                if old_ids
+                    != (
+                        task.creds.euid,
+                        task.creds.egid,
+                        task.creds.fsuid,
+                        task.creds.fsgid,
+                    )
+                {
                     task.dumpable = 0;
                     task.memory.borrow().set_privileged(task.creds.euid == 0);
                 }
@@ -2270,21 +2399,16 @@ impl Scheduler {
         self.live().find(|t| t.pid as i32 == pid).ok_or(ESRCH)
     }
 
-    fn update_sched(
-        &mut self,
-        current: &mut Task,
-        pid: i32,
-        policy: i32,
-        priority: i32,
-        reset: bool,
-        deadline_params: [u64; 3],
-    ) {
-        let slice = self.timer.slice();
+    fn update_sched(&mut self, current: &mut Task, pid: i32, params: SchedUpdate) {
+        let slice = self.timer.slice() as i64;
         let update = |target: &mut Task| {
-            target.sched_policy = policy;
-            target.sched_priority = priority;
-            target.sched_deadline_params = deadline_params;
-            target.sched_reset_on_fork = reset;
+            target.sched_policy = params.policy;
+            target.sched_priority = params.priority;
+            if let Some(nice) = params.nice {
+                target.nice = nice;
+            }
+            target.sched_deadline_params = params.deadline_params;
+            target.sched_reset_on_fork = params.reset;
             target.rr_ticks = slice;
         };
         if pid == 0 || pid == current.pid as i32 {
@@ -2300,6 +2424,201 @@ impl Scheduler {
         }
     }
 
+    fn get_priority(&self, current: &Task, which: i32, who: i32) -> Result<usize> {
+        let mut best: Option<i8> = None;
+        let mut consider = |t: &Task| {
+            best = Some(best.map_or(t.nice, |b| b.min(t.nice)));
+        };
+        match which {
+            0 => {
+                if who < 0 {
+                    return Err(ESRCH);
+                }
+                let target = self.find_task(current, who)?;
+                consider(target);
+            }
+            1 => {
+                if who < 0 {
+                    return Err(ESRCH);
+                }
+                let pgrp = if who == 0 {
+                    current.group
+                } else {
+                    who as usize
+                };
+                if current.group == pgrp {
+                    consider(current);
+                }
+                for t in self.live() {
+                    if t.group == pgrp {
+                        consider(t);
+                    }
+                }
+            }
+            2 => {
+                if who < 0 {
+                    return Err(ESRCH);
+                }
+                let uid = if who == 0 {
+                    current.creds.uid
+                } else {
+                    who as u32
+                };
+                if current.creds.uid == uid {
+                    consider(current);
+                }
+                for t in self.live() {
+                    if t.creds.uid == uid {
+                        consider(t);
+                    }
+                }
+            }
+            _ => return Err(EINVAL),
+        }
+        best.map(|nice| (20 - i32::from(nice)) as usize)
+            .ok_or(ESRCH)
+    }
+
+    fn set_priority(
+        &mut self,
+        current: &mut Task,
+        which: i32,
+        who: i32,
+        niceval: i32,
+    ) -> Result<()> {
+        if !matches!(which, 0..=2) {
+            return Err(EINVAL);
+        }
+        let nice = niceval.clamp(-20, 19) as i8;
+        let caller_euid = current.creds.euid;
+        let caller_uid = current.creds.uid;
+        let caller_group = current.group;
+        let base_slice = self.timer.slice();
+        let apply = |target: &mut Task, err: &mut isize| {
+            if *err == ESRCH {
+                *err = 0;
+            }
+            if caller_euid != 0 && target.creds.uid != caller_euid && target.creds.uid != caller_uid
+            {
+                *err = EPERM;
+                return;
+            }
+            if nice < target.nice && caller_euid != 0 {
+                let limit = target.rlimits.borrow()[abi::RLIMIT_NICE][0];
+                let need = (20 - i32::from(nice)) as usize;
+                if need > limit {
+                    *err = EACCES;
+                    return;
+                }
+            }
+            target.nice = nice;
+            let slice = base_slice as i64;
+            if target.rr_ticks > slice {
+                target.rr_ticks = slice;
+            }
+        };
+        let mut err = ESRCH;
+        match which {
+            0 => {
+                if who < 0 {
+                    return Err(ESRCH);
+                }
+                if who == 0 || who == current.pid as i32 {
+                    apply(current, &mut err);
+                } else {
+                    for t in self
+                        .ready
+                        .iter_mut()
+                        .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                    {
+                        if t.pid as i32 == who {
+                            apply(t, &mut err);
+                            break;
+                        }
+                    }
+                }
+            }
+            1 => {
+                if who < 0 {
+                    return Err(ESRCH);
+                }
+                let pgrp = if who == 0 { caller_group } else { who as usize };
+                if current.group == pgrp {
+                    apply(current, &mut err);
+                }
+                for t in self
+                    .ready
+                    .iter_mut()
+                    .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                {
+                    if t.group == pgrp {
+                        apply(t, &mut err);
+                    }
+                }
+            }
+            2 => {
+                if who < 0 {
+                    return Err(ESRCH);
+                }
+                let uid = if who == 0 { caller_uid } else { who as u32 };
+                if current.creds.uid == uid {
+                    apply(current, &mut err);
+                }
+                for t in self
+                    .ready
+                    .iter_mut()
+                    .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                {
+                    if t.creds.uid == uid {
+                        apply(t, &mut err);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        if err == 0 { Ok(()) } else { Err(err) }
+    }
+
+    fn dynamic_cpu_clock_ticks(&self, current: &Task, clock_id: i32) -> Result<u64> {
+        let which = clock_id & 3;
+        if which == 3 {
+            return Err(EINVAL);
+        }
+        let per_thread = clock_id & 4 != 0;
+        let pid = !(clock_id >> 3);
+        if pid < 0 {
+            return Err(EINVAL);
+        }
+        let usage = if per_thread {
+            let target = self.find_task(current, pid).map_err(|_| EINVAL)?;
+            if target.tgid != current.tgid
+                && current.creds.euid != 0
+                && !same_sched_owner(current, target)
+            {
+                return Err(EINVAL);
+            }
+            target.usage
+        } else {
+            let target = if pid == 0 || pid == current.tgid as i32 {
+                current
+            } else {
+                self.live().find(|t| t.tgid as i32 == pid).ok_or(EINVAL)?
+            };
+            if target.tgid != current.tgid
+                && current.creds.euid != 0
+                && !same_sched_owner(current, target)
+            {
+                return Err(EINVAL);
+            }
+            self.group_usage(target, false)
+        };
+        Ok(if which == 1 {
+            usage.user
+        } else {
+            usage.user.saturating_add(usage.system)
+        })
+    }
+
     fn write_time(&self, task: &Task, address: usize, ticks: u64, unit: u64) -> Result<()> {
         let freq = self.timer.frequency;
         let mut data = [0u8; 16];
@@ -2308,6 +2627,14 @@ impl Scheduler {
         data[8..].copy_from_slice(&frac.to_le_bytes());
         task.memory.borrow().write(address, &data)
     }
+}
+
+struct SchedUpdate {
+    policy: i32,
+    priority: i32,
+    nice: Option<i8>,
+    reset: bool,
+    deadline_params: [u64; 3],
 }
 
 fn check_sched_priority(policy: i32, priority: i32) -> Result<()> {
@@ -3954,10 +4281,10 @@ fn check_chown_perm(
     uid: Option<u32>,
     gid: Option<u32>,
 ) -> Result<()> {
-    if task.creds.euid == 0 {
+    if task.creds.fsuid == 0 {
         return Ok(());
     }
-    if meta.uid != task.creds.euid {
+    if meta.uid != task.creds.fsuid {
         return Err(EPERM);
     }
     if let Some(u) = uid
@@ -3967,7 +4294,7 @@ fn check_chown_perm(
     }
     if let Some(g) = gid
         && g != meta.gid
-        && !task.creds.in_group(g)
+        && !task.creds.in_fs_group(g)
     {
         return Err(EPERM);
     }

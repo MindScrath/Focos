@@ -5799,6 +5799,7 @@ extern "C" fn start(stack: *const usize) -> ! {
         probe(b"user: sysv ipc", check_sysv_ipc),
         probe(b"user: loop block device", check_loop_device),
         probe(b"user: procfs sys maps and fd", check_procfs_unify),
+        probe(b"user: fsuid priority uts and getcpu", check_cred_prio_uts),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
@@ -9524,4 +9525,202 @@ fn check_procfs_unify() {
         ),
         0
     );
+}
+
+fn check_cred_prio_uts() {
+    const AT_FDCWD: usize = (-100isize) as usize;
+    const NR_OPENAT: usize = 56;
+    const NR_CLOSE: usize = 57;
+    const NR_UNLINKAT: usize = 35;
+    const NR_FSTAT: usize = 80;
+    const NR_CLOCK_GETTIME: usize = 113;
+    const NR_CLOCK_GETRES: usize = 114;
+    const NR_SETPRIORITY: usize = 140;
+    const NR_GETPRIORITY: usize = 141;
+    const NR_SETRESUID: usize = 147;
+    const NR_SETRESGID: usize = 149;
+    const NR_SETFSUID: usize = 151;
+    const NR_SETFSGID: usize = 152;
+    const NR_UNAME: usize = 160;
+    const NR_SETHOSTNAME: usize = 161;
+    const NR_SETDOMAINNAME: usize = 162;
+    const NR_GETCPU: usize = 168;
+    const NR_GETPID: usize = 172;
+    const NR_PRLIMIT64: usize = 261;
+    const NR_SCHED_SETATTR: usize = 274;
+    const NR_SCHED_GETATTR: usize = 275;
+    const RLIMIT_NICE: usize = 13;
+
+    // 1. getcpu：单核返回 cpu=0, node=0，无效指针返回 -EFAULT
+    let mut cpu = 99u32;
+    let mut node = 99u32;
+    assert_eq!(
+        call(NR_GETCPU, &raw mut cpu as usize, &raw mut node as usize, 0),
+        0
+    );
+    assert_eq!((cpu, node), (0, 0));
+    assert_eq!(call(NR_GETCPU, 0, 0, 0), 0);
+    assert_eq!(call(NR_GETCPU, usize::MAX, 0, 0), -14);
+    assert_eq!(call(NR_GETCPU, 0, usize::MAX, 0), -14);
+
+    // 2. sethostname / setdomainname 与 uname 联动及参数/权限校验
+    let mut uts = [0u8; 65 * 6];
+    assert_eq!(call(NR_UNAME, uts.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(&uts[65..70], b"focos");
+    assert_eq!(
+        call(NR_SETHOSTNAME, b"focos-ltp".as_ptr() as usize, 9, 0),
+        0
+    );
+    assert_eq!(
+        call(NR_SETDOMAINNAME, b"local.test".as_ptr() as usize, 10, 0),
+        0
+    );
+    assert_eq!(call(NR_UNAME, uts.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(&uts[65..74], b"focos-ltp");
+    assert_eq!(uts[74], 0);
+    assert_eq!(&uts[325..335], b"local.test");
+    assert_eq!(uts[335], 0);
+    assert_eq!(
+        call(NR_SETHOSTNAME, b"x".as_ptr() as usize, usize::MAX, 0),
+        -22
+    );
+    assert_eq!(call(NR_SETHOSTNAME, b"x".as_ptr() as usize, 65, 0), -22);
+    assert_eq!(call(NR_SETHOSTNAME, usize::MAX, 4, 0), -14);
+    assert_eq!(call(NR_SETDOMAINNAME, b"x".as_ptr() as usize, 65, 0), -22);
+    assert_eq!(call(NR_SETDOMAINNAME, usize::MAX, 4, 0), -14);
+    // 恢复默认主机名/域名
+    assert_eq!(call(NR_SETHOSTNAME, b"focos".as_ptr() as usize, 5, 0), 0);
+    assert_eq!(call(NR_SETDOMAINNAME, b"".as_ptr() as usize, 0, 0), 0);
+
+    // 3. setfsuid / setfsgid 独立于 euid/egid 影响新建文件属主、/proc/self/status 第 4 列及非 root 权限边界
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(NR_SETFSUID, 1234, 0, 0), 0);
+        assert_eq!(call(NR_SETFSUID, usize::MAX, 0, 0), 1234);
+        assert_eq!(call(NR_SETFSGID, 2345, 0, 0), 0);
+        assert_eq!(call(NR_SETFSGID, usize::MAX, 0, 0), 2345);
+        // euid/egid 仍为 0，新建文件属主按 fsuid/fsgid 记为 1234:2345
+        let fd = syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/tmp/fsuid-file".as_ptr() as usize,
+                0x42,
+                0o600,
+                0,
+                0,
+            ],
+        );
+        assert!(fd >= 0);
+        let mut st = [0u8; 128];
+        assert_eq!(call(NR_FSTAT, fd as usize, st.as_mut_ptr() as usize, 0), 0);
+        let uid = u32::from_le_bytes(st[24..28].try_into().unwrap());
+        let gid = u32::from_le_bytes(st[28..32].try_into().unwrap());
+        assert_eq!((uid, gid), (1234, 2345));
+        assert_eq!(call(NR_CLOSE, fd as usize, 0, 0), 0);
+        assert_eq!(
+            call(
+                NR_UNLINKAT,
+                AT_FDCWD,
+                c"/tmp/fsuid-file".as_ptr() as usize,
+                0
+            ),
+            0
+        );
+        // 核对 /proc/self/status 第 4 列显示 fsuid/fsgid
+        let sfd = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, c"/proc/self/status".as_ptr() as usize, 0, 0, 0, 0],
+        );
+        assert!(sfd >= 0);
+        let mut sbuf = [0u8; 512];
+        let sn = read(sfd as usize, &mut sbuf);
+        assert!(sn > 0);
+        assert_eq!(call(NR_CLOSE, sfd as usize, 0, 0), 0);
+        let status = core::str::from_utf8(&sbuf[..sn as usize]).unwrap();
+        assert!(status.contains("Uid:\t0\t0\t0\t1234\n"));
+        assert!(status.contains("Gid:\t0\t0\t0\t2345\n"));
+        // 降权后：非 root setfsuid 只能切到已持有的 ID，且 sethostname/setdomainname 返回 -EPERM
+        assert_eq!(call(NR_SETRESGID, 1000, 1000, 1000), 0);
+        assert_eq!(call(NR_SETRESUID, 1000, 1000, 1000), 0);
+        assert_eq!(call(NR_SETFSUID, usize::MAX, 0, 0), 1000);
+        assert_eq!(call(NR_SETFSGID, usize::MAX, 0, 0), 1000);
+        assert_eq!(call(NR_SETFSUID, 0, 0, 0), 1000);
+        assert_eq!(call(NR_SETFSUID, usize::MAX, 0, 0), 1000);
+        assert_eq!(call(NR_SETHOSTNAME, b"denied".as_ptr() as usize, 6, 0), -1);
+        assert_eq!(
+            call(NR_SETDOMAINNAME, b"denied".as_ptr() as usize, 6, 0),
+            -1
+        );
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+
+    // 4. getpriority / setpriority / RLIMIT_NICE 与动态进程/线程 CPU 时钟 ID
+    let root_pid = call(NR_GETPID, 0, 0, 0) as usize;
+    let proc_clk = (!(root_pid as u32) << 3 | 2) as i32 as usize;
+    let thr_clk = (!(root_pid as u32) << 3 | 6) as i32 as usize;
+    let mut ts = [0i64; 2];
+    assert_eq!(
+        call(NR_CLOCK_GETTIME, proc_clk, ts.as_mut_ptr() as usize, 0),
+        0
+    );
+    assert_eq!(
+        call(NR_CLOCK_GETTIME, thr_clk, ts.as_mut_ptr() as usize, 0),
+        0
+    );
+    assert_eq!(
+        call(NR_CLOCK_GETRES, thr_clk, ts.as_mut_ptr() as usize, 0),
+        0
+    );
+    let bad_clk = (!(999_999u32) << 3 | 6) as i32 as usize;
+    assert_eq!(
+        call(NR_CLOCK_GETTIME, bad_clk, ts.as_mut_ptr() as usize, 0),
+        -22
+    );
+
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(NR_GETPRIORITY, 0, 0, 0), 20);
+        assert_eq!(call(NR_GETPRIORITY, usize::MAX, 0, 0), -22);
+        assert_eq!(call(NR_GETPRIORITY, 0, usize::MAX, 0), -3);
+        assert_eq!(call(NR_GETPRIORITY, 2, usize::MAX, 0), -3);
+        assert_eq!(call(NR_SETPRIORITY, 0, 0, 7), 0);
+        assert_eq!(call(NR_GETPRIORITY, 0, 0, 0), 13);
+        // sched_getattr 同步报告 sched_nice
+        let mut attr = [0u8; 48];
+        assert_eq!(
+            syscall(
+                NR_SCHED_GETATTR,
+                [0, attr.as_mut_ptr() as usize, 48, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(i32::from_le_bytes(attr[16..20].try_into().unwrap()), 7);
+        // sched_setattr 校验 sched_nice 范围（-20..=19）并同步更新 nice
+        attr[16..20].copy_from_slice(&20i32.to_le_bytes());
+        assert_eq!(call(NR_SCHED_SETATTR, 0, attr.as_ptr() as usize, 0), -22);
+        attr[16..20].copy_from_slice(&4i32.to_le_bytes());
+        assert_eq!(call(NR_SCHED_SETATTR, 0, attr.as_ptr() as usize, 0), 0);
+        assert_eq!(call(NR_GETPRIORITY, 0, 0, 0), 16);
+        // 设定 RLIMIT_NICE = 25（允许降到 nice = 20 - 25 = -5），随后降权检验 EACCES 与 EPERM
+        let nice_lim = [25usize, 25usize];
+        assert_eq!(
+            syscall(
+                NR_PRLIMIT64,
+                [0, RLIMIT_NICE, nice_lim.as_ptr() as usize, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(call(NR_SETRESGID, 1000, 1000, 1000), 0);
+        assert_eq!(call(NR_SETRESUID, 1000, 1000, 1000), 0);
+        assert_eq!(call(NR_SETPRIORITY, 0, 0, (-5isize) as usize), 0);
+        assert_eq!(call(NR_GETPRIORITY, 0, 0, 0), 25);
+        // 超过 RLIMIT_NICE -> -EACCES (-13)
+        assert_eq!(call(NR_SETPRIORITY, 0, 0, (-6isize) as usize), -13);
+        // 修改他人的进程优先级 -> -EPERM (-1)
+        assert_eq!(call(NR_SETPRIORITY, 0, root_pid, 0), -1);
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
 }
