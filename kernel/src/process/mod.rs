@@ -462,6 +462,7 @@ struct Zombie {
     did_exec: bool,
     exit_signal: usize,
     status: i32,
+    usage: Usage,
     total_usage: Usage,
 }
 
@@ -1470,7 +1471,8 @@ impl Scheduler {
             return None;
         }
         let dead = task.dead_threads.borrow();
-        let mut total_usage = dead.usage;
+        let usage = dead.usage;
+        let mut total_usage = usage;
         total_usage.accumulate(dead.children);
         runtime::mark_zombie(task.tgid);
         self.zombies.push(Zombie {
@@ -1481,6 +1483,7 @@ impl Scheduler {
             did_exec: task.did_exec,
             exit_signal: task.exit_signal,
             status,
+            usage,
             total_usage,
         });
         None

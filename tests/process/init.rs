@@ -9533,6 +9533,7 @@ fn check_cred_prio_uts() {
     const NR_CLOSE: usize = 57;
     const NR_UNLINKAT: usize = 35;
     const NR_FSTAT: usize = 80;
+    const NR_WAITID: usize = 95;
     const NR_CLOCK_GETTIME: usize = 113;
     const NR_CLOCK_GETRES: usize = 114;
     const NR_SETPRIORITY: usize = 140;
@@ -9679,6 +9680,64 @@ fn check_cred_prio_uts() {
         -22
     );
 
+    // 跨进程线程时钟即使 root 也返回 -EINVAL；僵尸进程仍可查进程时钟，wait 回收后返回 -EINVAL
+    let zombie_child = fork();
+    if zombie_child == 0 {
+        exit(0);
+    }
+    let child_thr_clk = (!(zombie_child as u32) << 3 | 6) as i32 as usize;
+    let child_proc_clk = (!(zombie_child as u32) << 3 | 2) as i32 as usize;
+    assert_eq!(
+        call(NR_CLOCK_GETTIME, child_thr_clk, ts.as_mut_ptr() as usize, 0),
+        -22
+    );
+    assert_eq!(
+        call(NR_CLOCK_GETRES, child_thr_clk, ts.as_mut_ptr() as usize, 0),
+        -22
+    );
+    let mut zinfo = [0i32; 32];
+    assert_eq!(
+        syscall(
+            NR_WAITID,
+            [
+                1,
+                zombie_child as usize,
+                zinfo.as_mut_ptr() as usize,
+                4 | 0x0100_0000, // WEXITED | WNOWAIT
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_CLOCK_GETTIME,
+            child_proc_clk,
+            ts.as_mut_ptr() as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(
+        call(NR_CLOCK_GETRES, child_proc_clk, ts.as_mut_ptr() as usize, 0),
+        0
+    );
+    assert_eq!(wait(zombie_child), 0);
+    assert_eq!(
+        call(
+            NR_CLOCK_GETTIME,
+            child_proc_clk,
+            ts.as_mut_ptr() as usize,
+            0
+        ),
+        -22
+    );
+    assert_eq!(
+        call(NR_CLOCK_GETRES, child_proc_clk, ts.as_mut_ptr() as usize, 0),
+        -22
+    );
+
     let child = fork();
     if child == 0 {
         assert_eq!(call(NR_GETPRIORITY, 0, 0, 0), 20);
@@ -9720,6 +9779,24 @@ fn check_cred_prio_uts() {
         assert_eq!(call(NR_SETPRIORITY, 0, 0, (-6isize) as usize), -13);
         // 修改他人的进程优先级 -> -EPERM (-1)
         assert_eq!(call(NR_SETPRIORITY, 0, root_pid, 0), -1);
+        // 非 root 仍可查询 PID 1 的进程 CPU 时钟，但不可查询跨进程线程时钟
+        let mut rts = [0i64; 2];
+        assert_eq!(
+            call(NR_CLOCK_GETTIME, proc_clk, rts.as_mut_ptr() as usize, 0),
+            0
+        );
+        assert_eq!(
+            call(NR_CLOCK_GETRES, proc_clk, rts.as_mut_ptr() as usize, 0),
+            0
+        );
+        assert_eq!(
+            call(NR_CLOCK_GETTIME, thr_clk, rts.as_mut_ptr() as usize, 0),
+            -22
+        );
+        assert_eq!(
+            call(NR_CLOCK_GETRES, thr_clk, rts.as_mut_ptr() as usize, 0),
+            -22
+        );
         exit(0);
     }
     assert_eq!(wait(child), 0);

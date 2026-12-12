@@ -2785,27 +2785,21 @@ impl Scheduler {
             return Err(EINVAL);
         }
         let usage = if per_thread {
+            // Linux check_clock: 线程 CPU 时钟仅允许查询同一线程组内的存活线程。
             let target = self.find_task(current, pid).map_err(|_| EINVAL)?;
-            if target.tgid != current.tgid
-                && current.creds.euid != 0
-                && !same_sched_owner(current, target)
-            {
+            if target.tgid != current.tgid {
                 return Err(EINVAL);
             }
             target.usage
-        } else {
-            let target = if pid == 0 || pid == current.tgid as i32 {
-                current
-            } else {
-                self.live().find(|t| t.tgid as i32 == pid).ok_or(EINVAL)?
-            };
-            if target.tgid != current.tgid
-                && current.creds.euid != 0
-                && !same_sched_owner(current, target)
-            {
-                return Err(EINVAL);
-            }
+        } else if pid == 0 || pid == current.tgid as i32 {
+            self.group_usage(current, false)
+        } else if let Some(target) = self.live().find(|t| t.tgid as i32 == pid) {
+            // Linux check_clock: 进程 CPU 时钟不限跨用户查询，且未回收的僵尸进程仍可查。
             self.group_usage(target, false)
+        } else if let Some(zombie) = self.zombies.iter().find(|z| z.pid as i32 == pid) {
+            zombie.usage
+        } else {
+            return Err(EINVAL);
         };
         Ok(if which == 1 {
             usage.user
