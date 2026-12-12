@@ -14,6 +14,7 @@ global_asm!(
 const AF_INET: usize = 2;
 const AF_INET6: usize = 10;
 const STREAM: usize = 1;
+const DGRAM: usize = 2;
 const DONTWAIT: usize = 0x40;
 const EAGAIN: isize = -11;
 const EFAULT: isize = -14;
@@ -139,6 +140,82 @@ fn check_options(sock: usize) {
     print("abi: optlen ok\n");
 }
 
+fn monotonic_ns() -> u64 {
+    let mut time = [0u64; 2];
+    assert_eq!(sys(113, 1, time.as_mut_ptr() as usize, 0), 0);
+    time[0] * 1_000_000_000 + time[1]
+}
+
+fn set_timeout(sock: usize, time: [i64; 2]) -> isize {
+    call(208, [sock, 1, 20, time.as_ptr() as usize, 16, 0])
+}
+
+fn get_timeout(sock: usize) -> [i64; 2] {
+    let mut output = [0i64; 2];
+    let mut len = 16u32;
+    assert_eq!(
+        call(
+            209,
+            [
+                sock,
+                1,
+                66,
+                output.as_mut_ptr() as usize,
+                &raw mut len as usize,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(len, 16);
+    output
+}
+
+fn check_recv_timeout() {
+    let receiver = fd(sys(198, AF_INET, DGRAM, 17));
+    let local = addr(AF_INET, 5230, false);
+    assert_eq!(sys(200, receiver, local.as_ptr() as usize, 16), 0);
+    assert_eq!(get_timeout(receiver), [0, 0]);
+    let copy = fd(sys(23, receiver, 0, 0));
+    assert_eq!(set_timeout(copy, [0, 5_000]), 0);
+    assert_eq!(call(208, [receiver, 1, 20, 0, 15, 0]), EINVAL);
+    assert_eq!(call(208, [receiver, 1, 20, 0, 16, 0]), EFAULT);
+    assert_eq!(set_timeout(receiver, [0, 1_000_000]), -33);
+    assert_eq!(set_timeout(receiver, [0, -1]), -33);
+    assert_eq!(get_timeout(receiver), [0, 5_000]);
+    let mut byte = 0u8;
+    let buf = &raw mut byte as usize;
+    for syscall in [207, 63] {
+        let start = monotonic_ns();
+        assert_eq!(sys(syscall, receiver, buf, 1), EAGAIN);
+        assert!(monotonic_ns() - start >= 5_000_000);
+    }
+    let sender = fd(sys(198, AF_INET, DGRAM, 17));
+    assert_eq!(set_timeout(receiver, [0, 1]), 0);
+    assert_eq!(
+        call(
+            206,
+            [
+                sender,
+                b"x".as_ptr() as usize,
+                1,
+                0,
+                local.as_ptr() as usize,
+                16
+            ]
+        ),
+        1
+    );
+    assert_eq!(sys(207, receiver, buf, 1), 1);
+    assert_eq!(byte, b'x');
+    assert_eq!(set_timeout(receiver, [0, 0]), 0);
+    assert_eq!(get_timeout(copy), [0, 0]);
+    for sock in [sender, copy, receiver] {
+        assert_eq!(sys(57, sock, 0, 0), 0);
+    }
+    print("abi: recv timeout ok\n");
+}
+
 #[repr(C)]
 struct Event {
     events: u32,
@@ -192,6 +269,10 @@ fn check_tcp(family: usize, port: u16) {
     assert_eq!(sys(200, client, server_addr.as_ptr() as usize, size), -98);
     assert_eq!(sys(200, client, client_addr.as_ptr() as usize, size), 0);
     assert_eq!(sys(201, server, 2, 0), 0);
+    assert_eq!(set_timeout(server, [0, 5_000]), 0);
+    let start = monotonic_ns();
+    assert_eq!(sys(202, server, 0, 0), EAGAIN);
+    assert!(monotonic_ns() - start >= 5_000_000);
     assert_eq!(sys(207, server, buf, 1), ENOTCONN);
     assert_eq!(sys(210, server, 1, 0), ENOTCONN);
     assert_eq!(sys(203, client, server_addr.as_ptr() as usize, size), 0);
@@ -202,6 +283,8 @@ fn check_tcp(family: usize, port: u16) {
     assert_eq!(call(242, [server, ptr, len_ptr, 8, 0, 0]), EINVAL);
     assert_eq!(sys(202, server, ptr, 0), EFAULT);
     let accepted = fd(sys(202, server, ptr, len_ptr));
+    assert_eq!(get_timeout(accepted), [0, 5_000]);
+    assert_eq!(set_timeout(accepted, [0, 0]), 0);
     assert_eq!(len as usize, size);
     assert_eq!(&name[..size], &client_addr[..size]);
     assert_eq!(name[size], 0xa5);
@@ -240,6 +323,7 @@ fn check_tcp(family: usize, port: u16) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn start() -> ! {
+    check_recv_timeout();
     check_tcp(AF_INET, 5210);
     print("abi: IPv4 ok\n");
     check_tcp(AF_INET6, 5220);

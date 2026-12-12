@@ -333,6 +333,10 @@ impl TaskPath {
 
 enum Wait {
     Read(usize),
+    TimedRead {
+        fd: usize,
+        deadline: u64,
+    },
     Connect(usize),
     PipeWrite(usize),
     SyslogRead(usize, usize),
@@ -360,7 +364,7 @@ impl Wait {
         match self {
             Self::Futex(f) => f.deadline.is_some(),
             Self::SemOp(s) => s.deadline.is_some(),
-            Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
+            Self::TimedRead { .. } | Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
             Self::Read(fd) | Self::Connect(fd) => {
                 fds.get(*fd).is_ok_and(|f| f.has_external_wakeup())
             }
@@ -604,6 +608,18 @@ impl Scheduler {
             } else {
                 match wait {
                     Wait::Read(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()),
+                    Wait::TimedRead { fd, deadline } => {
+                        // 数据和定时器同时就绪时先重试读取。超时直接结束系统调用，
+                        // 避免再次执行 ecall 后重新计算相对期限。
+                        if !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()) {
+                            true
+                        } else if hal::read_time() >= *deadline {
+                            task.finish(-EAGAIN);
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     Wait::Connect(fd) => !task
                         .fds
                         .get(*fd)
@@ -1469,6 +1485,7 @@ impl Scheduler {
                                     Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
                                     Wait::Futex(f) => f.deadline,
                                     Wait::SemOp(s) => s.deadline,
+                                    Wait::TimedRead { deadline, .. } => Some(*deadline),
                                     Wait::Read(fd) => task
                                         .fds
                                         .get(*fd)

@@ -30,6 +30,8 @@ use core::cell::RefCell;
 
 const SOCKET_IO_MAX: usize = 8192;
 const MSG_DONTWAIT: usize = 0x40;
+const SO_RCVTIMEO_OLD: usize = 20;
+const SO_RCVTIMEO_NEW: usize = 66;
 
 impl Scheduler {
     pub(super) fn syscall(
@@ -977,7 +979,7 @@ impl Scheduler {
                     Ok(accepted) => accepted,
                     // 队列空：非阻塞直接返回，阻塞时挂到监听 fd 上等队列非空。
                     Err(crate::net::EAGAIN) if file.flags() & NONBLOCK == 0 => {
-                        return Ok(Action::Block(Wait::Read(a)));
+                        return socket_read_wait(a, &socket);
                     }
                     Err(e) => return Err(e),
                 };
@@ -1020,7 +1022,7 @@ impl Scheduler {
                 let mut data = io_buffer(len)?;
                 let (n, from) = match socket.recv_from(&mut data) {
                     Err(EAGAIN) if file.flags() & NONBLOCK == 0 && d & MSG_DONTWAIT == 0 => {
-                        return Ok(Action::Block(Wait::Read(a)));
+                        return socket_read_wait(a, socket);
                     }
                     other => other?,
                 };
@@ -1045,8 +1047,15 @@ impl Scheduler {
             }
             nr::SETSOCKOPT => {
                 // setsockopt(fd, level, optname, optval, optlen)
-                task.fds.get(a)?.socket()?;
+                let file = task.fds.get(a)?;
+                let socket = file.socket()?;
                 match (b, c) {
+                    (1, SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW) => {
+                        let timeout =
+                            recv_timeout(&task.memory.borrow(), d, e, self.timer.frequency)?;
+                        socket.recv_timeout_ticks.set(timeout);
+                        0
+                    }
                     // SOL_SOCKET：复用地址、保活、收发缓冲都接受，缓冲大小暂不改变行为。
                     (1, 2) | (1, 15) | (1, 9) | (1, 7) | (1, 8) | (1, 13) => 0,
                     // IPPROTO_TCP 的 TCP_NODELAY：smoltcp 本来就不攒包。
@@ -1060,7 +1069,19 @@ impl Scheduler {
                 // getsockopt(fd, level, optname, optval, optlen)
                 let socket = task.fds.get(a)?.socket()?.clone();
                 let mem = task.memory.borrow();
-                let size = read_addrlen(&mem, e)?.min(size_of::<i32>());
+                let capacity = read_addrlen(&mem, e)?;
+                if b == 1 && matches!(c, SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW) {
+                    let bytes = super::signal::pair(
+                        socket.recv_timeout_ticks.get().unwrap_or(0),
+                        1_000_000,
+                        self.timer.frequency,
+                    );
+                    let size = capacity.min(bytes.len());
+                    mem.write(d, &bytes[..size])?;
+                    mem.write(e, &(size as u32).to_le_bytes())?;
+                    return Ok(Action::Return(0));
+                }
+                let size = capacity.min(size_of::<i32>());
                 // 特别是 SO_ERROR，确认能交付结果之后再清除待报告的错误。
                 mem.check(d, size, true)?;
                 let value: i32 = match (b, c) {
@@ -2817,7 +2838,7 @@ fn io(
     } else {
         let n = match file.read(&mut buf[..filled]) {
             Err(EAGAIN) if file.socket().is_ok() && file.flags() & NONBLOCK == 0 => {
-                return Ok(Action::Block(Wait::Read(fd)));
+                return socket_read_wait(fd, file.socket()?);
             }
             result => result?,
         };
@@ -3034,6 +3055,43 @@ fn sockaddr(mem: &Memory, addr: usize, len: usize) -> Result<(crate::net::IpAddr
         }
         _ => Err(EAFNOSUPPORT),
     }
+}
+
+/// RV64 上两个 SO_RCVTIMEO 选项均使用一对 64 位的秒和微秒。
+fn recv_timeout(mem: &Memory, ptr: usize, len: usize, hz: u64) -> Result<Option<u64>> {
+    let mut bytes = [0u8; 16];
+    if len < bytes.len() {
+        return Err(EINVAL);
+    }
+    mem.read(ptr, &mut bytes)?;
+    let sec = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let usec = i64::from_le_bytes(bytes[8..].try_into().unwrap());
+    if !(0..1_000_000).contains(&usec) {
+        return Err(EDOM);
+    }
+    if sec < 0 {
+        return Ok(Some(0));
+    }
+    if sec == 0 && usec == 0 {
+        return Ok(None);
+    }
+    // 超过计时范围时按无限等待处理。正的亚 tick 间隔向上取整。
+    match super::signal::duration(sec, usec, 1_000_000, hz) {
+        Ok(ticks) => Ok(Some(ticks)),
+        Err(EOVERFLOW) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn socket_read_wait(fd: usize, socket: &crate::net::Socket) -> Result<Action> {
+    Ok(Action::Block(match socket.recv_timeout_ticks.get() {
+        None => Wait::Read(fd),
+        Some(0) => return Err(EAGAIN),
+        Some(ticks) => Wait::TimedRead {
+            fd,
+            deadline: hal::read_time().saturating_add(ticks),
+        },
+    }))
 }
 
 /// socklen_t 是输入输出参数。先准备好写回页，再取走连接或待报告错误。

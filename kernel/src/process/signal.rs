@@ -349,7 +349,7 @@ impl GroupSignals {
     }
 }
 
-fn duration(sec: i64, sub: i64, scale: u64, frequency: u64) -> Result<u64> {
+pub(super) fn duration(sec: i64, sub: i64, scale: u64, frequency: u64) -> Result<u64> {
     if sec < 0 || sub < 0 || sub as u64 >= scale {
         return Err(EINVAL);
     }
@@ -369,7 +369,7 @@ pub(super) fn timespec(memory: &super::Memory, addr: usize, frequency: u64) -> R
     )
 }
 
-fn pair(ticks: u64, scale: u64, hz: u64) -> [u8; 16] {
+pub(super) fn pair(ticks: u64, scale: u64, hz: u64) -> [u8; 16] {
     let mut b = [0; 16];
     b[..8].copy_from_slice(&(ticks / hz).to_le_bytes());
     b[8..].copy_from_slice(

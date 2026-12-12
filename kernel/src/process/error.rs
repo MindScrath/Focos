@@ -28,6 +28,7 @@ pub const ENOSPC: isize = 28;
 pub const ESPIPE: isize = 29;
 pub const EROFS: isize = 30;
 pub const EPIPE: isize = 32;
+pub const EDOM: isize = 33;
 pub const ERANGE: isize = 34;
 pub const EDEADLK: isize = 35;
 pub const ENAMETOOLONG: isize = 36;

@@ -77,6 +77,8 @@ pub struct Socket {
     ipv6: bool,
     shut_read: Cell<bool>,
     shut_write: Cell<bool>,
+    /// 相对接收超时，单位为时钟 tick。None 表示无限等待，Some(0) 表示立即超时。
+    pub(crate) recv_timeout_ticks: Cell<Option<u64>>,
     last_events: Cell<Events>,
     generations: Cell<(u64, u64, u64)>,
 }
@@ -391,6 +393,7 @@ impl Socket {
             ipv6,
             shut_read: Cell::new(false),
             shut_write: Cell::new(false),
+            recv_timeout_ticks: Cell::new(None),
             last_events: Cell::new(Events::default()),
             generations: Cell::new((0, 0, 0)),
         }
@@ -1084,7 +1087,13 @@ pub fn accept(socket: &Rc<Socket>) -> Result<Rc<Socket>, isize> {
                     socket.drained();
                 }
                 // 子连接从协议栈取得实际本地地址，不继承监听者的通配地址。
-                found.map(|handle| Rc::new(Socket::tcp(handle, socket.ipv6, true)))
+                found.map(|handle| {
+                    let child = Socket::tcp(handle, socket.ipv6, true);
+                    child
+                        .recv_timeout_ticks
+                        .set(socket.recv_timeout_ticks.get());
+                    Rc::new(child)
+                })
             };
         // 已关闭的句柄在借用释放之后再回收，避免在可变借用里动网络栈。
         for handle in closing {

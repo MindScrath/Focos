@@ -11,6 +11,8 @@
 - 调度循环推进协议栈，再执行主线的等待者唤醒循环。读写等待、poll/select 和 epoll 识别 socket 唤醒源。握手中不报告 EOF 或挂断，非阻塞连接可通过 `poll(POLLOUT)` 和 `SO_ERROR` 取终态。
 - `process/syscall.rs` 处理 socket、bind、listen、connect、accept/accept4、sendto/recvfrom、getsockname/getpeername、setsockopt/getsockopt、shutdown。IPv4 / IPv6 地址按容量截断复制，返回完整长度 16 / 28。读取前检查用户缓冲区，`MSG_DONTWAIT` 仅影响当次接收。`SHUT_RD` 保留发送方向，`SHUT_WR` 和 `SHUT_RDWR` 才发送 FIN。
 
+- `SO_RCVTIMEO` 用两个 64 位整数表示秒和微秒。零值取消超时，正值按平台时钟向上取整。空队列上的阻塞 `read`、`recvfrom` 和 `accept` 到期返回 `EAGAIN`。非阻塞接收不等待。复制的 FD 共享超时设置，接受的连接继承监听者当前设置。
+
 ## 怎么验证
 
 在仓库根目录使用固定的 [2025 比赛镜像](official-test-entry.md)，解压后 SHA-256 为 `95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8`。
@@ -27,12 +29,14 @@ python3 -B scripts/net_smoke.py --image ../inputs/sdcard-rv.img
 | `net.rs` · `net.log` | 空队列 EAGAIN、两次 accept、关闭监听者后两个连接仍可用、未接受连接回收 |
 | `net_parallel.rs` · `net-parallel.log` | 三个客户端各调用一次 connect，三条连接分别接收并回显标记字节 |
 | `net_edge.rs` · `net-edge.log` | accept 前 FIN、backlog 满时阻塞与非阻塞错误、容量恢复、坏参数后重试和快速半关闭 |
-| `net_abi.rs` · `net-abi.log` | IPv4/IPv6 实际端点与长度、短缓冲区、错误地址重读、源端口、零字节写、shutdown、FD 身份与 epoll 边沿触发 |
+| `net_abi.rs` · `net-abi.log` | IPv4/IPv6 实际端点与长度、短缓冲区、错误地址重读、源端口、零字节写、shutdown、FD 身份、epoll 边沿触发及 UDP/TCP 接收超时 |
 
 每条日志记录提交、内核与输入哈希、命令和串口。脚本逐项核对标记出现次数、QEMU 返回码、`FocOS init exit=0` 与 `FOCOS_BOOT_OK`，出现 panic 则失败。宿主单测另用受控时钟与 smoltcp 测试设备验证半连接回收，用实际队列中的 Closed 项验证回收后的可读性检查。
+
+原盘回归使用项目的 `/sbin/init` 和 `/sbin/runner`，由它们为对应 libc 准备动态解释器。单组复现时在 [QEMU 启动参数](official-test-entry.md) 中设置 `-append "focos.suites=musl focos.groups=libctest"`。再将套件换为 `glibc`，分别验证 `basic`、`libctest`、`netperf`。检查 static 与 dynamic 的 `socket` 分项、五项 netperf 的实际数值和退出状态。
 
 ## 独立分支与组合验证
 
 本切片具备基础 UDP 收发。同端口并行 UDP 的接收分流单独维护。glibc 守护化会核对 `/dev/null` 的设备号，修订见 [#114](https://github.com/MindScrath/Focos/pull/114)。完整 iperf 组需在包含两项修订的组合提交上复测。结果须逐项核对，不能只看组脚本退出码。
 
-回环缓冲区有固定上限，部分 socket 选项仅做兼容处理，尚未实现完整 Linux 选项和双栈策略。netperf、真板与物理网卡不计入本切片验收。
+回环缓冲区有固定上限，部分 socket 选项仅做兼容处理，尚未实现完整 Linux 选项和双栈策略。netperf 仍可能报告 `SO_DONTROUTE` 等可选项不支持。真板与物理网卡未验证。

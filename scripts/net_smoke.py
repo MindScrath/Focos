@@ -64,6 +64,7 @@ CASES = (
     ("net_abi.rs", "socket ABI 与 epoll", {
         "abi: socket identity ok": 1,
         "abi: optlen ok": 1,
+        "abi: recv timeout ok": 1,
         "abi: epoll edges ok": 1,
         "abi: IPv4 ok": 1,
         "abi: IPv6 ok": 1,

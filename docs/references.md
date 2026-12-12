@@ -80,6 +80,8 @@
 
 RISC-V 用户信号帧的整数、浮点寄存器和信号掩码布局依据 Linux v6.12 的 [ucontext.h](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/include/uapi/asm/ucontext.h)、[sigcontext.h](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/include/uapi/asm/sigcontext.h) 和 [signal.c](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/kernel/signal.c)。内核独立实现保存和恢复逻辑。
 
+RV64 接收超时的选项编号与参数行为参考 Linux v6.18 的 [socket.h](https://github.com/torvalds/linux/blob/v6.18/include/uapi/asm-generic/socket.h) 和 [sock_set_timeout](https://github.com/torvalds/linux/blob/v6.18/net/core/sock.c#L401-L431)。内核自行完成时钟换算、读等待和到期唤醒。
+
 ## 宿主侧 Python 工具依赖
 
 以下包只在宿主上用于只读解析镜像，不进入内核构建产物。CI 不安装它们，相关脚本属于人工取证工具。
