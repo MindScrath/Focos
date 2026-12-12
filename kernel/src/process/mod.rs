@@ -22,7 +22,9 @@ use crate::{
     },
     hal::{self, Timer, UserContext, UserEvent, UserSignalAction},
     mm,
-    sched::{RunQueue, SCHED_DEADLINE, SCHED_FIFO, SCHED_NORMAL, SchedEntity, SchedRank},
+    sched::{
+        RunQueue, SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO, SCHED_NORMAL, SchedEntity, SchedRank,
+    },
 };
 use alloc::{
     collections::BTreeMap,
@@ -102,23 +104,29 @@ pub(super) struct Creds {
     pub uid: u32,
     pub euid: u32,
     pub suid: u32,
+    pub fsuid: u32,
     pub gid: u32,
     pub egid: u32,
     pub sgid: u32,
+    pub fsgid: u32,
     pub groups: Arc<[u32]>,
 }
 
 impl Creds {
     fn fs_creds(&self) -> FsCreds {
         FsCreds {
-            uid: self.euid,
-            gid: self.egid,
+            uid: self.fsuid,
+            gid: self.fsgid,
             groups: self.groups.clone(),
         }
     }
 
     fn in_group(&self, gid: u32) -> bool {
         self.egid == gid || self.groups.contains(&gid)
+    }
+
+    fn in_fs_group(&self, gid: u32) -> bool {
+        self.fsgid == gid || self.groups.contains(&gid)
     }
 
     fn exec_transition(&self, meta: &Metadata, no_new_privs: bool, nosuid: bool) -> (Self, u8) {
@@ -133,6 +141,8 @@ impl Creds {
         }
         creds.suid = creds.euid;
         creds.sgid = creds.egid;
+        creds.fsuid = creds.euid;
+        creds.fsgid = creds.egid;
         let readable = creds.fs_creds().check_access(meta, MAY_READ).is_ok();
         let dumpable = u8::from(creds.euid == creds.uid && creds.egid == creds.gid && readable);
         (creds, dumpable)
@@ -174,9 +184,10 @@ struct Task {
     altstack: [usize; 3],
     sched_policy: i32,
     sched_priority: i32,
+    nice: i8,
     sched_deadline_params: [u64; 3],
     sched_reset_on_fork: bool,
-    rr_ticks: u64,
+    rr_ticks: i64,
     comm: [u8; 16],
     exe_path: String,
     pdeathsig: i32,
@@ -236,6 +247,27 @@ impl Task {
 
     fn uses_timeslice(&self) -> bool {
         !matches!(self.sched_policy, SCHED_FIFO | SCHED_DEADLINE)
+    }
+
+    fn charge_timeslice(&mut self, elapsed: u64, base_slice: u64) {
+        if elapsed == 0 {
+            return;
+        }
+        // Linux 40 级 nice 权重表（nice -20..=19），按比例折算普通任务时间片消耗。
+        const NICE_WEIGHT: [u32; 40] = [
+            88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916, 9548, 7620, 6100,
+            4904, 3906, 3121, 2501, 1991, 1586, 1277, 1024, 820, 655, 526, 423, 335, 272, 215, 172,
+            137, 110, 87, 70, 56, 45, 36, 29, 23, 18, 15,
+        ];
+        let delta = if matches!(self.sched_policy, SCHED_NORMAL | SCHED_BATCH) {
+            let idx = (i32::from(self.nice) + 20).clamp(0, 39) as usize;
+            ((u128::from(elapsed) * 1024) / u128::from(NICE_WEIGHT[idx])).clamp(1, i64::MAX as u128)
+                as i64
+        } else {
+            i64::try_from(elapsed).unwrap_or(i64::MAX)
+        };
+        let floor = -(base_slice as i64).saturating_mul(16);
+        self.rr_ticks = self.rr_ticks.saturating_sub(delta).max(floor);
     }
 
     fn signal_action(&self, signal: usize) -> UserSignalAction {
@@ -434,6 +466,8 @@ struct Scheduler {
     preemptions: usize,
     trace: bool,
     sysv: sysv_ipc::SysvIpcTable,
+    uts_nodename: [u8; 65],
+    uts_domainname: [u8; 65],
 }
 
 #[derive(Clone, Copy)]
@@ -807,7 +841,7 @@ impl Scheduler {
     }
 
     fn enqueue_woken(&mut self, mut task: Task) {
-        task.rr_ticks = self.timer.slice();
+        task.rr_ticks = self.timer.slice() as i64;
         runtime::set_task_state(&task, runtime::RUNNING);
         self.ready.push_back(task);
     }
@@ -824,12 +858,13 @@ impl Scheduler {
     }
 
     fn fork(&mut self, task: &Task, args: [usize; 6]) -> Result<Action> {
-        let (policy, priority, deadline_params) = if task.sched_reset_on_fork {
-            (SCHED_NORMAL, 0, [0; 3])
+        let (policy, priority, nice, deadline_params) = if task.sched_reset_on_fork {
+            (SCHED_NORMAL, 0, task.nice.max(0), [0; 3])
         } else {
             (
                 task.sched_policy,
                 task.sched_priority,
+                task.nice,
                 task.sched_deadline_params,
             )
         };
@@ -1008,9 +1043,10 @@ impl Scheduler {
             altstack: if vm && !vf { [0, 2, 0] } else { task.altstack },
             sched_policy: policy,
             sched_priority: priority,
+            nice,
             sched_deadline_params: deadline_params,
             sched_reset_on_fork: false,
-            rr_ticks: self.timer.slice(),
+            rr_ticks: self.timer.slice() as i64,
             comm: task.comm,
             exe_path: task.exe_path.clone(),
             pdeathsig: 0,
@@ -1483,6 +1519,14 @@ impl Scheduler {
                 self.timer.idle_until(alarm.unwrap_or(next).min(next));
                 continue;
             };
+            if matches!(task.sched_policy, SCHED_NORMAL | SCHED_BATCH)
+                && task.rr_ticks <= 0
+                && self.ready.has_at_or_above(task.sched_class())
+            {
+                task.rr_ticks = task.rr_ticks.saturating_add(self.timer.slice() as i64);
+                self.ready.push_back(task);
+                continue;
+            }
             loop {
                 task.sync_memory_limits();
                 let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
@@ -1519,7 +1563,7 @@ impl Scheduler {
                 task.usage.user = task.usage.user.saturating_add(elapsed);
                 // RR 也会频繁进入系统调用。累计这些用户态片段，避免只记最后一段。
                 if task.uses_timeslice() && !matches!(event, UserEvent::Timer) {
-                    task.rr_ticks = task.rr_ticks.saturating_sub(elapsed);
+                    task.charge_timeslice(elapsed, self.timer.slice());
                 }
                 match event {
                     UserEvent::Timer => {
@@ -1533,15 +1577,21 @@ impl Scheduler {
                             break;
                         }
                         if task.uses_timeslice() {
-                            task.rr_ticks = task.rr_ticks.saturating_sub(elapsed.max(1));
-                            if task.rr_ticks == 0 {
-                                task.rr_ticks = self.timer.slice();
+                            let slice = self.timer.slice();
+                            task.charge_timeslice(elapsed.max(1), slice);
+                            if task.rr_ticks <= 0 {
                                 if self.ready.has_at_or_above(rank) {
+                                    if matches!(task.sched_policy, SCHED_NORMAL | SCHED_BATCH) {
+                                        task.rr_ticks = task.rr_ticks.saturating_add(slice as i64);
+                                    } else {
+                                        task.rr_ticks = slice as i64;
+                                    }
                                     self.preemptions += 1;
                                     task.usage.involuntary += 1;
                                     self.ready.push_back(task);
                                     break;
                                 }
+                                task.rr_ticks = slice as i64;
                             }
                         }
                     }
@@ -1654,7 +1704,7 @@ impl Scheduler {
                             }
                             Ok(Action::Yield) => {
                                 task.finish(0);
-                                task.rr_ticks = self.timer.slice();
+                                task.rr_ticks = self.timer.slice() as i64;
                                 self.wake(Some(&mut task));
                                 task.usage.voluntary +=
                                     u64::from(self.ready.has_at_or_above(task.sched_class()));
@@ -1824,6 +1874,7 @@ pub unsafe fn run(
     let mut limits = [[usize::MAX; 2]; 16];
     limits[abi::RLIMIT_STACK] = [memory::STACK_CAPACITY; 2];
     limits[abi::RLIMIT_NOFILE] = [fd::FD_LIMIT; 2];
+    limits[abi::RLIMIT_NICE] = [0; 2];
     limits[abi::RLIMIT_RTPRIO] = [0; 2];
     let init_rlimits = Rc::new(RefCell::new(limits));
     memory.set_rlimits(init_rlimits.clone());
@@ -1833,6 +1884,8 @@ pub unsafe fn run(
     let cwd = volume.open(cwd, OpenFlags::DIRECTORY, 0)?;
     drop(volume);
     runtime::clear_tgids();
+    let mut uts_nodename = [0u8; 65];
+    uts_nodename[..5].copy_from_slice(b"focos");
     let mut sched = Scheduler {
         timer: Timer::start(frequency),
         ready: RunQueue::new(),
@@ -1842,6 +1895,8 @@ pub unsafe fn run(
         preemptions: 0,
         trace,
         sysv: sysv_ipc::SysvIpcTable::default(),
+        uts_nodename,
+        uts_domainname: [0u8; 65],
     };
     let init = Task {
         pid: 1,
@@ -1871,9 +1926,10 @@ pub unsafe fn run(
         altstack: [0, 2, 0],
         sched_policy: SCHED_NORMAL,
         sched_priority: 0,
+        nice: 0,
         sched_deadline_params: [0; 3],
         sched_reset_on_fork: false,
-        rr_ticks: sched.timer.slice(),
+        rr_ticks: sched.timer.slice() as i64,
         comm,
         exe_path,
         pdeathsig: 0,
