@@ -305,6 +305,76 @@ fn vfs_mount_on_case_insensitive_fat32_matches_host_inode_for_all_aliases() {
     root_fs.unmount().unwrap();
 }
 
+fn check_random_node(name: &str, path: &str) {
+    use crate::fs::vfs::Filesystem;
+
+    let (vfs, root_fs) = make_ext4_vfs();
+    let seeded = Arc::new(DevFs::new(Arc::new(NullConsole)).with_rng(|buf| {
+        buf.fill(0x5a);
+        true
+    }));
+    let ino = seeded
+        .lookup(seeded.root_inode(), name)
+        .unwrap()
+        .unwrap()
+        .ino;
+    let mut buf = [0u8; 4];
+
+    // 未注册时路径不可见，直接使用已知 inode 也不能绕过检查。
+    let hidden = Arc::new(DevFs::new(Arc::new(NullConsole)));
+    vfs.mount("/dev", hidden.clone()).unwrap();
+    assert_eq!(
+        vfs.open("/", path, OpenFlags::RDONLY, 0).err(),
+        Some(FsError::NotFound)
+    );
+    assert!(
+        !vfs.read_dir("/", "/dev")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == name)
+    );
+    assert_eq!(hidden.stat(ino).err(), Some(FsError::NotFound));
+    assert_eq!(hidden.read_at(ino, 0, &mut buf), Err(FsError::NotFound));
+    assert_eq!(hidden.write_at(ino, 0, &buf), Err(FsError::NotFound));
+    assert_eq!(hidden.truncate(ino, 0), Err(FsError::NotFound));
+    vfs.umount("/dev").unwrap();
+
+    vfs.mount("/dev", seeded.clone()).unwrap();
+    assert!(
+        vfs.read_dir("/", "/dev")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == name)
+    );
+    let file = vfs.open("/", path, OpenFlags::RDONLY, 0).unwrap();
+    assert_eq!(file.read(&mut buf), Ok(4));
+    assert_eq!(buf, [0x5a; 4]);
+    assert_eq!(seeded.write_at(ino, 0, &buf), Ok(4));
+    assert_eq!(seeded.truncate(ino, 0), Err(FsError::InvalidInput));
+    drop(file);
+    vfs.umount("/dev").unwrap();
+
+    // 已注册的源取数失败，向调用者返回 EIO。
+    let failed = DevFs::new(Arc::new(NullConsole)).with_rng(|_| false);
+    vfs.mount("/dev", Arc::new(failed)).unwrap();
+    let file = vfs.open("/", path, OpenFlags::RDONLY, 0).unwrap();
+    assert_eq!(file.read(&mut buf), Err(FsError::Io));
+    drop(file);
+    vfs.umount("/dev").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}
+
+#[test]
+fn devfs_urandom_requires_trusted_source() {
+    check_random_node("urandom", "/dev/urandom");
+}
+
+#[test]
+fn devfs_random_follows_same_gating() {
+    check_random_node("random", "/dev/random");
+}
+
 #[test]
 fn devfs_block_device_sync_and_truncate_semantics() {
     use crate::block::SharedBlockDevice;
@@ -1685,96 +1755,4 @@ fn non_bind_remount_to_read_only_syncs_backend_and_preserves_flags_on_error() {
     vfs.remount_mount_as("/", "/mnt", false, false, &root)
         .unwrap();
     assert_eq!(fs.syncs.load(Ordering::SeqCst), 2);
-}
-
-/// 有可信随机源时 urandom 可读；没有源时节点根本不存在。
-fn good_rng(buf: &mut [u8]) -> bool {
-    buf.fill(0x5a);
-    true
-}
-
-fn dead_rng(_buf: &mut [u8]) -> bool {
-    false
-}
-
-#[test]
-fn devfs_urandom_requires_trusted_source() {
-    let (vfs, root_fs) = make_ext4_vfs();
-    vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
-        .unwrap();
-    assert_eq!(
-        vfs.open("/", "/dev/urandom", OpenFlags::RDONLY, 0).err(),
-        Some(FsError::NotFound)
-    );
-    assert!(
-        !vfs.read_dir("/", "/dev")
-            .unwrap()
-            .iter()
-            .any(|entry| entry.name == "urandom")
-    );
-    vfs.umount("/dev").unwrap();
-
-    let dev_fs = Arc::new(DevFs::new(Arc::new(NullConsole)).with_rng(good_rng));
-    vfs.mount("/dev", dev_fs).unwrap();
-    let file = vfs.open("/", "/dev/urandom", OpenFlags::RDONLY, 0).unwrap();
-    let mut buf = [0u8; 4];
-    assert_eq!(file.read(&mut buf), Ok(4));
-    assert_eq!(buf, [0x5a; 4]);
-    drop(file);
-    vfs.umount("/dev").unwrap();
-
-    // 熵池不可用：节点在，但读取必须失败。
-    let dev_fs = Arc::new(DevFs::new(Arc::new(NullConsole)).with_rng(dead_rng));
-    vfs.mount("/dev", dev_fs).unwrap();
-    let file = vfs.open("/", "/dev/urandom", OpenFlags::RDONLY, 0).unwrap();
-    assert_eq!(file.read(&mut buf), Err(FsError::Io));
-    drop(file);
-
-    vfs.umount("/dev").unwrap();
-    vfs.sync_all().unwrap();
-    root_fs.unmount().unwrap();
-}
-
-/// `/dev/random` 与 `/dev/urandom` 共用同一套门控：无源不存在、有源可读、
-/// 熵池空了读取报错。
-#[test]
-fn devfs_random_follows_same_gating() {
-    let (vfs, root_fs) = make_ext4_vfs();
-    vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
-        .unwrap();
-    assert_eq!(
-        vfs.open("/", "/dev/random", OpenFlags::RDONLY, 0).err(),
-        Some(FsError::NotFound)
-    );
-    assert!(
-        !vfs.read_dir("/", "/dev")
-            .unwrap()
-            .iter()
-            .any(|entry| entry.name == "random")
-    );
-    // 没有源时 stat 也要一致，不能摸到看不见的节点。
-    assert_eq!(
-        vfs.stat("/", "/dev/random", false).err(),
-        Some(FsError::NotFound)
-    );
-    vfs.umount("/dev").unwrap();
-
-    let dev_fs = Arc::new(DevFs::new(Arc::new(NullConsole)).with_rng(good_rng));
-    vfs.mount("/dev", dev_fs).unwrap();
-    let file = vfs.open("/", "/dev/random", OpenFlags::RDONLY, 0).unwrap();
-    let mut buf = [0u8; 4];
-    assert_eq!(file.read(&mut buf), Ok(4));
-    assert_eq!(buf, [0x5a; 4]);
-    drop(file);
-    vfs.umount("/dev").unwrap();
-
-    let dev_fs = Arc::new(DevFs::new(Arc::new(NullConsole)).with_rng(dead_rng));
-    vfs.mount("/dev", dev_fs).unwrap();
-    let file = vfs.open("/", "/dev/random", OpenFlags::RDONLY, 0).unwrap();
-    assert_eq!(file.read(&mut buf), Err(FsError::Io));
-    drop(file);
-
-    vfs.umount("/dev").unwrap();
-    vfs.sync_all().unwrap();
-    root_fs.unmount().unwrap();
 }

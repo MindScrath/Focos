@@ -85,6 +85,14 @@ impl DevFs {
         self
     }
 
+    // 直接按 inode 操作也必须遵守 lookup/read_dir 的可见性。
+    fn check_random_node(&self, ino: u64) -> Result<(), FsError> {
+        if matches!(ino, DEV_URANDOM_INO | DEV_RANDOM_INO) && self.rng.is_none() {
+            return Err(FsError::NotFound);
+        }
+        Ok(())
+    }
+
     pub fn loop_ino(nr: u32) -> u64 {
         DEV_LOOP_INO_BASE + u64::from(nr)
     }
@@ -159,15 +167,12 @@ impl Filesystem for DevFs {
     }
 
     fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
+        self.check_random_node(ino)?;
         match ino {
             DEV_ROOT_INO | DEV_MISC_INO => Ok(Self::dev_meta(ino, NodeKind::Directory, 0o040755)),
-            DEV_NULL_INO | DEV_ZERO_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666)),
-            // 没有可信随机源时 lookup/read_dir 已经隐藏了这两个节点，
-            // stat 也要一致，否则 fstatat 能摸到看不见的节点。
-            DEV_URANDOM_INO | DEV_RANDOM_INO if self.rng.is_some() => {
+            DEV_NULL_INO | DEV_ZERO_INO | DEV_URANDOM_INO | DEV_RANDOM_INO => {
                 Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666))
             }
-            DEV_URANDOM_INO | DEV_RANDOM_INO => Err(FsError::NotFound),
             DEV_CONSOLE_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020620)),
             DEV_RTC_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020644)),
             DEV_LOOP_CTL_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020660)),
@@ -334,9 +339,8 @@ impl Filesystem for DevFs {
             DEV_CONSOLE_INO => self.console.read(buf),
             DEV_RTC_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_URANDOM_INO | DEV_RANDOM_INO => {
-                // 没有可信随机源时这个节点根本不会出现（`with_rng` 没被调用），
-                // 万一出现而熵池为空，就如实返回 EIO，绝不发可预测字节。
-                let fill = self.rng.ok_or(FsError::Io)?;
+                // 未注册时节点不存在，已注册的源无法取数时才返回 EIO。
+                let fill = self.rng.ok_or(FsError::NotFound)?;
                 if !fill(buf) {
                     return Err(FsError::Io);
                 }
@@ -367,9 +371,9 @@ impl Filesystem for DevFs {
     }
 
     fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.check_random_node(ino)?;
         match ino {
-            DEV_NULL_INO | DEV_ZERO_INO => Ok(data.len()),
-            DEV_URANDOM_INO | DEV_RANDOM_INO if self.rng.is_some() => Ok(data.len()),
+            DEV_NULL_INO | DEV_ZERO_INO | DEV_URANDOM_INO | DEV_RANDOM_INO => Ok(data.len()),
             DEV_CONSOLE_INO => self.console.write(data),
             DEV_RTC_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
@@ -406,11 +410,10 @@ impl Filesystem for DevFs {
     }
 
     fn truncate(&self, ino: u64, _size: u64) -> Result<(), FsError> {
+        self.check_random_node(ino)?;
         match ino {
-            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO | DEV_RTC_INO | DEV_LOOP_CTL_INO => {
-                Err(FsError::InvalidInput)
-            }
-            DEV_URANDOM_INO | DEV_RANDOM_INO if self.rng.is_some() => Err(FsError::InvalidInput),
+            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO | DEV_RTC_INO | DEV_URANDOM_INO
+            | DEV_RANDOM_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
             _ if self.block_device(ino).is_some() => Err(FsError::InvalidInput),
             _ => Err(FsError::NotFound),
