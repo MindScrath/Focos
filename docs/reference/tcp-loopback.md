@@ -1,162 +1,38 @@
-# 双进程 TCP 回环（2026-12-01）
+# TCP 回环与用户态 socket
 
-[#24](https://github.com/MindScrath/Focos/issues/24) 的第二个切片：两个独立的用户进程通过 `127.0.0.1` 建立真实 TCP，核对双向载荷、阻塞唤醒、关闭和资源回收。协议栈用 `smoltcp`，载体是它的 `phy::Loopback`，因此不需要物理网卡。
+[#24](https://github.com/MindScrath/Focos/issues/24) 的 TCP 切片。两个用户进程可以通过回环建立连接，重复 accept、并发请求、半关闭和错误返回都由用户程序验证。真板和物理网卡未验证。
 
-## 选型与锁定
+## 实现范围
 
-| 项 | 值 |
-|---|---|
-| crate | `smoltcp` |
-| 版本 | `0.14.0`（`Cargo.lock` 锁定） |
-| 许可 | 0BSD（[smoltcp-rs/smoltcp](https://github.com/smoltcp-rs/smoltcp)） |
-| MSRV | 1.91，仓库锁 1.99.0 |
-| 启用 feature | `medium-ip`、`proto-ipv4`、`proto-ipv6`、`socket-tcp`、`socket-udp`、`alloc` |
-| 目标 | `riscv64gc-unknown-none-elf` 可编译 |
+- `kernel/src/net.rs` 使用 [smoltcp 0.14.0](https://github.com/smoltcp-rs/smoltcp) 的 `phy::Loopback`，许可 0BSD，最低 Rust 1.91。关闭默认特性，启用 `medium-ip`、`proto-ipv4`、`proto-ipv6`、`socket-tcp`、`socket-udp`、`alloc`。依赖见[来源记录](../references.md)。
+- `bind` 保留本地端点，主动连接复用端口。调用 `listen` 后才接收 SYN。每处理一个入站包就检查监听槽，离开 LISTEN 时将原连接移入待接受队列，并立即补上新槽。队列上限按 backlog 限制在 1 到 8，满时回 RST。握手超过 20 秒仍未完成的连接会回收。
+- 监听就绪在轮询和回收之后读取当前队列。已收到 FIN 的 CloseWait 连接仍可被接受，接收方能先读完数据再得到 EOF。关闭监听者仅回收监听槽与队列中尚未交付的连接。关闭时只排出站包，避免从监听维护中再次进入收包。
+- `process/fd.rs` 在安装 socket 时一次性分配 inode，设备号与 socketpair 同为 7。`dup`、`fork` 和 `/proc/self/fd` 共享身份。`O_PATH` 可查看元数据，普通重开返回 `ENXIO`。
+- 调度循环推进协议栈，再执行主线的等待者唤醒循环。读写等待、poll/select 和 epoll 识别 socket 唤醒源。握手中不报告 EOF 或挂断，非阻塞连接可通过 `poll(POLLOUT)` 和 `SO_ERROR` 取终态。
+- `process/syscall.rs` 处理 socket、bind、listen、connect、accept/accept4、sendto/recvfrom、getsockname/getpeername、setsockopt/getsockopt、shutdown。IPv4 / IPv6 地址按容量截断复制，返回完整长度 16 / 28。读取前检查用户缓冲区，`MSG_DONTWAIT` 仅影响当次接收。`SHUT_RD` 保留发送方向，`SHUT_WR` 和 `SHUT_RDWR` 才发送 FIN。
 
-`medium-ip` 而不是 `medium-ethernet`：回环只需要 IP 报文，省掉 ARP 和以太网头。接真板时把 `Device` 实现换成网卡驱动即可，协议栈和 socket 表都不动。
+## 怎么验证
 
-## 代码落在哪
-
-| 位置 | 内容 |
-|---|---|
-| `kernel/src/net.rs` | 整个协议栈：`Interface` + `Loopback` + `SocketSet`，以及 socket 生命周期 |
-| `kernel/src/process/fd.rs` | `Kind::Socket`，读、写、就绪、`poll_events`、`stat` |
-| `kernel/src/process/syscall.rs` | `socket`、`bind`、`listen`、`connect`、`accept`/`accept4`、`sendto`、`recvfrom`、`getsockname`、`getpeername`、`setsockopt`、`shutdown` |
-| `kernel/src/process/mod.rs` | 调度循环每轮推进协议栈；socket 等待算作有效唤醒源 |
-| `tests/process/net.rs` | 用户态测试程序：父进程客户端、子进程服务端 |
-| `scripts/net_smoke.py` | 把测试程序送进镜像并跑完整个验收 |
-
-`net.rs` 只在时钟入口区分目标架构，宿主单测没有平台时钟，返回 0。
-
-## 三个必须这么做的点
-
-**调度循环要泵协议栈。** 回环没有中断，`iface.poll()` 没人调用就既收不到也发不出去。调度器每轮循环先 `net::poll()`，空闲等到下个 tick 再看一次，所以收发最迟晚一个 tick。
-
-**socket 必须算作唤醒源。** 原来的 `Wait::external_wakeup` 只认控制台输入，其他阻塞任务被判定成"没有唤醒源"会直接打印 `FOCOS deadlock`。现在 socket 等待也算，阻塞的 `recvfrom` 才能靠 tick 重试醒来。
-
-**关闭前要排空发送队列。** 直接 `SocketSet::remove` 会把还没发的字节和 FIN 一起丢掉。最后一个引用消失时先 `close()` 再空转几轮，然后才摘掉 socket——这一点是实测踩出来的：服务端 `send` 返回 4 之后进程立刻退出，客户端永远等不到数据。
-
-## 怎么复现
+在仓库根目录使用固定的 [2025 比赛镜像](official-test-entry.md)，解压后 SHA-256 为 `95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8`。
 
 ```bash
-make build
-python scripts/net_smoke.py --image ../inputs/sdcard-rv.img
+make check
+python3 -B scripts/net_smoke.py --image ../inputs/sdcard-rv.img
 ```
 
-比赛盘是 ext4，宿主没有写入口，所以脚本用一个临时的原始块设备当搬运工：把 ELF 补零到 4 KiB 整块，挂成第二块 virtio-blk；客体里 `dd` 覆盖一个已有的 `0755` 文件（覆盖保留原 inode 权限位，新建文件是 `0644`，`execve` 会拒绝），然后 `exec` 它。整个过程 `-snapshot`，原镜像一个字节都不改。
+第二条命令独立执行下列四个 QEMU 用例。宿主用 rustc 编译用户程序，把补齐至 4 KiB 的 ELF 作为第一块 virtio-blk 设备挂载，第二块设备挂比赛盘。当前 QEMU virt 的探测顺序让比赛盘成为 `/dev/vda`，ELF 成为 `/dev/vdb`。客体在快照中把 ELF 写入已有可执行文件并启动，改动随快照丢弃。
 
-注意两块盘的顺序：后创建的那块拿到更低的 virtio-mmio 地址，所以先挂载搬运盘、后挂根盘；反了的话内核会把搬运盘当根盘。
-
-验收断言（任一条不满足即失败）：`net: server listening`、`client connected`、`server accepted`、`server got ping`、`server done`、`client got pong through dup`、`net: PASS` 各出现一次，而且 `FocOS init exit=0`、`FOCOS_BOOT_OK` 都在。
-
-## 实测
-
-内核 `release` 构建，QEMU 9.2.4，`-m 1G -smp 1`，镜像 `95973543…`。串口原文在 `target/evidence/net-tcp-loopback.log`。
-
-```text
-net: server listening
-net: client connected
-net: client closed original fd
-net: server accepted
-net: server got ping
-net: server done
-net: client got pong through dup
-net: PASS
-FocOS init exit=0
-FOCOS_BOOT_OK
-```
-
-测试程序覆盖的路径：
-
-1. 子进程 `socket`/`bind`/`listen`/`accept`，父进程 `socket`/`connect`，握手在回环上完成。
-2. 客户端发 `ping`，服务端 `recv` 到完整 4 字节后回 `pong`。
-3. 客户端 `dup` 之后关掉原 fd，用剩下的引用读回复——验证多 FD 共享同一连接、最后一个引用才拆栈。
-4. 双方都正常退出，`wait4` 拿到服务端状态 0，没有卡住也没有死锁。
-
-## 监听生命周期（2026-12-05 修订）
-
-`accept` 以前每次都在 Established 状态克隆同一个 socket，没有消费标记，连续调用会把同一条连接交付多次。现在：
-
-- 监听 FD 持有监听槽、端口和待接受队列。监听槽一旦建立连接，整体移交给队列，再用一个新的 TCP socket 在同一端口补位，所以每条连接只会出队一次。
-- 队列长度由 `listen` 的 backlog 决定（上限 8）。队列满时新连接直接关闭，不让对端干等。
-- 空队列时非阻塞 `accept` 返回 `EAGAIN`；阻塞 `accept` 挂在监听 fd 上，队列非空或监听槽建立连接时被唤醒。
-- 监听 fd 的 `poll` 读事件随队列变化。关监听时，队列里没人取走的连接被关闭，已经 `accept` 出去的连接照常收发。
-- 已接受的 FD 和监听 FD 各自管理句柄，关监听不影响已交出去的连接。
-
-## 还没做到的部分
-
-- **并行连接已修（2026-12-07）。** 根因是原来一次性跑完整个入站队列：第一条 SYN 落下后监听槽变成 SYN-RECEIVED，同批的第二、三条 SYN 没有监听者就被 RST。现在 `poll` 改用 `poll_ingress_single` 逐包处理，每处理一个包就检查一次监听槽；监听槽一旦离开 LISTEN 就移交 `pending` 并立刻在同端口补位。三客户端无重试用例 `tests/process/net_parallel.rs` 三条 `connect` 全返回 0，各自独立收发；iperf3 `-P 5` 也跑通（21.5 MBytes，退出 0）。
-- 旧的定位记录（保留作对照）： 用 `tests/process/net_parallel.rs` 让三个客户端在同一毫秒连同一个监听 FD：三个里有两个第一次 `connect` 直接返回 `ECONNREFUSED`（-111），重试第二、三次才成功；服务端随后三条都 accept 到，双向收发正常。所以不是"建连后的等待或就绪问题"，而是**第一批 SYN 里只有一条被接住，其余在监听槽换成 Established 之后到达、没有监听者，被 RST 掉了**。iperf3 不重试，于是直接失败或卡住。试过同端口开多个监听槽，smoltcp 的派发会先命中已建立的 socket，反而整体卡死，已回退。真要解决得在协议栈里加 SYN/半连接队列。
-- **UDP 单流通了，并行流卡在连接阶段。** `-u -P 2` 起不来，单流 `-u` 正常（`BASIC_UDP` 已 success）。
-- **UDP 只做了最小通路**（bind/connect/sendto/recvfrom），没有测过。
-- **阻塞语义只覆盖读。** 写满缓冲返回 `EAGAIN`，不阻塞；`SO_RCVTIMEO` 这类超时选项没有实现。
-- **`connect` 是有界轮询**，回环上够用；换成真网络需要靠阻塞等待加超时。
-- **`kill(2)`、`setsid` 仍然没有**，netperf 的服务端回收和 iperf 服务端的 `-D` 还要等它们的归属确定。
-
-## 真实 iperf3 结果（2026-12-05）
-
-用镜像自带的 `iperf3`（静态，musl/glibc 各一份）在 QEMU 里跑。
-
-单流（服务端 `./iperf3 -s -p 5001`，客户端 `./iperf3 -c 127.0.0.1 -p 5001 -t 2`）：
-
-| 项 | 结果 |
+| 用例和串口日志（`target/evidence/`） | 验收重点 |
 |---|---|
-| TCP 单流 | 23.4 MBytes，`iperf Done.`，退出 0 |
-| UDP 单流（`-u -b 1000G`） | success，退出 0 |
-| 反向 TCP（`-R`） | 17.1 MBytes，success |
-| 并行 TCP（`-P 5`） | 卡住，见上一节 |
-| 并行 UDP（`-u -P 2`） | 卡住，见上一节 |
+| `net.rs` · `net.log` | 空队列 EAGAIN、两次 accept、关闭监听者后两个连接仍可用、未接受连接回收 |
+| `net_parallel.rs` · `net-parallel.log` | 三个客户端各调用一次 connect，三条连接分别接收并回显标记字节 |
+| `net_edge.rs` · `net-edge.log` | accept 前 FIN、backlog 满时阻塞与非阻塞错误、容量恢复、坏参数后重试和快速半关闭 |
+| `net_abi.rs` · `net-abi.log` | IPv4/IPv6 实际端点与长度、短缓冲区、错误地址重读、源端口、零字节写、shutdown、FD 身份与 epoll 边沿触发 |
 
-原脚本 `iperf_testcode.sh`（musl）跑到 `PARALLEL_UDP` 就停住，前三项里 `BASIC_UDP`、`BASIC_TCP` 已 `success`。串口原文在 `work/net-tcp/iperf-group-musl4.log`。
+每条日志记录提交、内核与输入哈希、命令和串口。脚本逐项核对标记出现次数、QEMU 返回码、`FocOS init exit=0` 与 `FOCOS_BOOT_OK`，出现 panic 则失败。宿主单测另用受控时钟与 smoltcp 测试设备验证半连接回收，用实际队列中的 Closed 项验证回收后的可读性检查。
 
-两个绕不开的细节：
+## 独立分支与组合验证
 
-1. **iperf3 服务端在通配地址上强制 `AF_INET6`**（`net/src/net.c` 的 `netannounce`：`if (domain == AF_UNSPEC && !local) hints.ai_family = AF_INET6`），所以回环必须有 `::1` 并且接受 `AF_INET6` 的 `bind`，否则报 `unable to start listener ... Not supported`。加了 `::1/128` 之后，`IPV6_V6ONLY=0` 的通配监听能接住 IPv4 客户端，因为监听槽的本地地址是 `None`，smoltcp 按端口匹配。
-2. **`SO_SNDBUF`/`SO_RCVBUF`/`TCP_NODELAY` 必须接受**，否则 iperf3 直接报 `Protocol not available` 退出。这些选项目前只接受、不改变行为，收发缓冲固定 8 KiB。
+本切片具备基础 UDP 收发。同端口并行 UDP 的接收分流单独维护。glibc 守护化会核对 `/dev/null` 的设备号，修订见 [#114](https://github.com/MindScrath/Focos/pull/114)。完整 iperf 组需在包含两项修订的组合提交上复测。结果须逐项核对，不能只看组脚本退出码。
 
-还剩 `getsockopt(TCP_INFO)` 没实现，iperf3 会打几行 `getsockopt - Protocol not available`，`Cwnd` 显示 0，但不影响收发和退出码。
-
-## 并行 UDP 和 glibc 守护化（2026-12-07 未解决）
-
-**并行 UDP 卡在 "Connecting to host" 之后、测试开始之前**，单流 UDP 正常。最可能的原因：smoltcp 0.14 的 `udp::Socket` 没有 `connect()`，入站数据报只按本地端口匹配，iperf3 服务端为每条流各绑一个同一端口（5001）的 UDP socket，数据报会全投给第一个，其余流永远等不到。要解决需要按四元组分流，属于 smoltcp 接口缺口，要先定位确认再决定是否做窄补丁。
-
-**glibc 组全部失败在 `-D` 守护化**：`iperf3: error - unable to become a daemon: No such device`，之后 6 项都是 `Connection refused`。前台模式（不加 `-D`）同一份二进制能跑通（11.7 MBytes，`iperf Done.`），所以 TCP 通路没问题，问题只在守护化路径。内核侧加临时跟踪后没有任何 syscall 返回 `-ENODEV`，这个 errno 应该是 glibc 守护化内部留下的陈旧值，还需要进一步定位。musl 的 `-D` 是正常的（`BASIC_UDP`/`BASIC_TCP` 都 success）。
-
-## 清理路径与待接受判定（2026-12-07 修订）
-
-两个 P0：
-
-1. **清理会重入轮询。** `close_and_remove` 原来调 `poll_locked` 排空，而 `poll_locked` 的入站循环会调 `replenish_listeners`，后者正持有 `LISTENERS` 锁——backlog 满时直接自旋卡死。现在关闭只走 `poll_egress` 推 FIN，补位和回收拆成两阶段：先持锁改句柄归属，释放锁和借用后再关。`accept` 回收 Closed 句柄同样放到借用释放之后。
-2. **accept 前收到 FIN 的连接会被误判。** 原来只认 Established，`reap_pending` 还会把超时的 CloseWait 当半连接回收。现在统一用 `is_acceptable`：除 `Listen`/`SynReceived`/`Closed` 外都算建好，CloseWait 照常交付；超时只回收还停在 `SynReceived` 的半连接，时长按 `TIMEBASE_HZ` 换算成 tick。
-
-### 监听就绪与 connect 阻塞（2026-12-07 第三轮）
-
-`read_ready` 之前只认 Established，客户端已经发完 FIN 的 CloseWait 连接不会让监听 FD 报可读，阻塞的 `accept` 就醒不过来。现在它和 `accept` 共用 `is_acceptable`。
-
-`connect` 也接进了调度：只有第一次调用真正发起握手，之后只推进结果；回到 `Closed` 判为拒绝。阻塞 socket 没定下来时返回 `Block(Wait::Connect)`，握手定下后再重入拿到成功或 `ECONNREFUSED`，不再直接把 `EINPROGRESS` 抛给用户态。非阻塞 socket 仍然先拿到 `EINPROGRESS`，由调用方跟到终态。
-
-边界用例 `tests/process/net_edge.rs`：
-
-- 客户端建连、发 `hello`、立刻 `shutdown(SHUT_WR)`；服务端 300 ms 后才 accept，仍读到 `hello` 和 EOF。
-- 收到 FIN 后先对监听 FD 做 `poll`，确认报 `POLLIN`，再 `accept`。
-- `listen(1)` 下：第一条正常接受并核对标记 `A`；阻塞的第二条 `connect` 得到 `ECONNREFUSED`；非阻塞的第四条先 `EINPROGRESS`、跟到终态同样是 `-111`；第一条取走后第三条（非阻塞）能建连、入队并完成收发。
-
-### connect 生命周期（2026-12-07 第四轮）
-
-`connecting` 原来在调用 smoltcp 之前就置位、之后从不清除：第一次参数错误（比如连 `0.0.0.0`）会让这个 FD 永久停在"在途"，后续合法 `connect` 直接返回 `ECONNREFUSED`。现在只有握手**真的发起成功**才标记在途，成功、失败、参数错误都会清掉；内部区分首次/等待/成功/失败四态。
-
-非阻塞终态的常规路径也补上了：握手中只有定下来（成功或失败）才报可写，`getsockopt(SO_ERROR)` 返回并清掉 connect 错误，调用方用 `poll(POLLOUT)` + `SO_ERROR` 就够了，不需要反复调 `connect`。队列满时对不打算交付的连接直接回 RST，客户端立刻拿到明确失败。
-
-边界用例新增：先 `connect(0.0.0.0)` 拿到 `EINVAL`，再用同一个 FD 连 `127.0.0.1` 并能收发（`edge: same fd connected after bad parameter`）。
-
-### 连接完成的统一判定（2026-12-07 第五轮）
-
-对端可能在建连之后、调用方还没读结果之前就发 FIN，本地直接进 CloseWait。原来普通 connect、阻塞唤醒、SO_ERROR 三处都只认 Established：connect 会一直等到超时，阻塞唤醒不触发，SO_ERROR 返回 EINPROGRESS，可 `poll` 已经报可写了。
-
-现在统一成 `connect_completed`：除 `Closed`/`Listen`/`SynSent`/`SynReceived` 外都算握手完成。CloseWait 算成功，调用方接着读就能拿到数据和 EOF。边界用例加了"服务端一接受就发数据并半关闭"：客户端 `connect` 返回 0，读到 `hi`，再读到 EOF。
-
-### 半连接回收的设备级证据（2026-12-07 第五轮）
-
-回收路径拆出了 `reap_entries`，宿主测试可以直接驱动它：用自建的 smoltcp 测试设备喂一条构造好的 SYN，让监听槽停在 `SynReceived`；确认未超时时不动，推进受控时钟超过超时后，走真实回收路径把句柄移除、队列清空，`admits` 确认 backlog 恢复。这就是之前缺的那块设备级证据，不需要生产环境注入接口。
-
-旧的纯函数测试保留作补充：要在 `SynReceived` 停住，得从用户态发一个不回 ACK 的 SYN，现在没有 raw socket，loopback 上握手又总是同步完成。现在是三组宿主单测：`handshake_timeout_ticks` 按 `TIMEBASE_HZ` 换算、`reap_decision` 在受控时钟下"未超时不回收 / 超时回收 / 已建好的永不回收"、`admits` 验证回收后容量恢复。这些都是纯函数级验证，没有经过 smoltcp 设备；要做端到端得构造一个不回 ACK 的 SYN 报文，需要测试设备或生产 raw socket，暂未做。
+回环缓冲区有固定上限，部分 socket 选项仅做兼容处理，尚未实现完整 Linux 选项和双栈策略。netperf、真板与物理网卡不计入本切片验收。

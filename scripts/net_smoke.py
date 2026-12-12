@@ -11,6 +11,7 @@
 import argparse
 import hashlib
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -59,6 +60,14 @@ CASES = (
         "edge: quick payload ok": 1,
         "edge: quick EOF ok": 1,
         "edge: PASS": 1,
+    }),
+    ("net_abi.rs", "socket ABI 与 epoll", {
+        "abi: socket identity ok": 1,
+        "abi: optlen ok": 1,
+        "abi: epoll edges ok": 1,
+        "abi: IPv4 ok": 1,
+        "abi: IPv6 ok": 1,
+        "abi: PASS": 1,
     }),
 )
 # 被覆盖的文件必须在镜像里是 0755，否则 execve 的权限检查会拒绝。
@@ -122,6 +131,11 @@ def verify(output, markers):
         raise ValueError(f"init 没有正常退出：exit={exits} boot={len(boots)}")
 
 
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=pathlib.Path, required=True)
@@ -140,20 +154,24 @@ def main():
     work = pathlib.Path(tempfile.mkdtemp(prefix="focos-net-"))
     try:
         EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
+            revision += " (dirty)"
+        kernel_hash, image_hash = digest(KERNEL), digest(image)
         for source, label, markers in CASES:
             payload = build_test(source, work / source.replace(".rs", ""))
             command, result = run(image, payload, args.timeout)
-            verify(result.stdout, markers)
             name = source.replace("_", "-").replace(".rs", "")
-            log = EVIDENCE_DIR / f"net-{name}.log"
+            log = EVIDENCE_DIR / f"{name}.log"
             log.write_text(
-                f"Source: {subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()}\n"
-                f"Kernel SHA256: {hashlib.sha256(KERNEL.read_bytes()).hexdigest()}\n"
-                f"Image SHA256: {hashlib.sha256(image.read_bytes()).hexdigest()}\n"
-                f"Payload SHA256: {hashlib.sha256(payload.read_bytes()).hexdigest()}\n"
-                f"Command: {shlex_join(command)}\n\n{result.stdout}",
+                f"Source: {revision}\nKernel SHA256: {kernel_hash}\nImage SHA256: {image_hash}\n"
+                f"Payload SHA256: {digest(payload)}\nCommand: {shlex.join(command)}\n"
+                f"QEMU exit: {result.returncode}\n\n{result.stdout}\n{result.stderr}",
                 encoding="utf-8",
             )
+            if result.returncode != 0:
+                raise ValueError(f"QEMU 退出 {result.returncode}，日志 {log}")
+            verify(result.stdout, markers)
             print(f"PASS: {label}，日志 {log}")
         return 0
     except (ValueError, subprocess.CalledProcessError) as error:
@@ -162,10 +180,6 @@ def main():
     finally:
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)
-
-
-def shlex_join(command):
-    return " ".join(part if " " not in part else f'"{part}"' for part in command)
 
 
 if __name__ == "__main__":

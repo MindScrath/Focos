@@ -29,6 +29,7 @@ use alloc::{borrow::Cow, rc::Rc, sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
 const SOCKET_IO_MAX: usize = 8192;
+const MSG_DONTWAIT: usize = 0x40;
 
 impl Scheduler {
     pub(super) fn syscall(
@@ -927,9 +928,10 @@ impl Scheduler {
             nr::SOCKET => {
                 // socket(domain, type, protocol)：SOCK_CLOEXEC/SOCK_NONBLOCK 在 type 里。
                 let flags = b & !0xf;
-                if flags & !(NONBLOCK | 0x80000) != 0 {
+                if flags & !(NONBLOCK | super::fd::CLOEXEC) != 0 {
                     return Err(EINVAL);
                 }
+                task.fds.check_free_slot()?;
                 let socket = crate::net::socket(a, b & 0xf, c)?;
                 task.fds.socket(socket, flags)?
             }
@@ -964,6 +966,13 @@ impl Scheduler {
             nr::ACCEPT | nr::ACCEPT4 => {
                 let file = task.fds.get(a)?;
                 let socket = file.socket()?.clone();
+                let flags = if number == nr::ACCEPT4 { d } else { 0 };
+                if flags & !(NONBLOCK | super::fd::CLOEXEC) != 0 {
+                    return Err(EINVAL);
+                }
+                task.fds.check_free_slot()?;
+                let mem = task.memory.borrow();
+                let out = sockaddr_output(&mem, b, c, &socket)?;
                 let accepted = match crate::net::accept(&socket) {
                     Ok(accepted) => accepted,
                     // 队列空：非阻塞直接返回，阻塞时挂到监听 fd 上等队列非空。
@@ -972,27 +981,11 @@ impl Scheduler {
                     }
                     Err(e) => return Err(e),
                 };
-                let flags = if number == nr::ACCEPT4 { d } else { 0 };
-                if flags & !(NONBLOCK | 0x80000) != 0 {
-                    return Err(EINVAL);
+                if let Some(len) = out {
+                    let endpoint = accepted.peer_endpoint().ok_or(crate::net::ENOTCONN)?;
+                    write_sockaddr(&mem, b, len, c, endpoint)?;
                 }
-                let fd = task.fds.socket(accepted, flags)?;
-                if b != 0 && c != 0 {
-                    let result = (|| -> Result<()> {
-                        let mem = task.memory.borrow();
-                        let len = read_addrlen(&mem, c)?;
-                        if let Some(peer) = task.fds.get(fd)?.socket()?.peer_endpoint() {
-                            write_sockaddr(&mem, b, len, peer.addr, peer.port)?;
-                        }
-                        write_addrlen(&mem, c, 16)
-                    })();
-                    // 写回用户内存失败时不能把刚装好的 fd 泄漏出去。
-                    if let Err(error) = result {
-                        task.fds.close(fd)?;
-                        return Err(error);
-                    }
-                }
-                fd
+                task.fds.socket(accepted, flags)?
             }
             nr::SENDTO => {
                 // sendto(fd, buf, len, flags, dest_addr, addrlen)
@@ -1007,9 +1000,7 @@ impl Scheduler {
                 } else {
                     None
                 };
-                let mut data = Vec::new();
-                data.try_reserve_exact(len).map_err(|_| ENOMEM)?;
-                data.resize(len, 0);
+                let mut data = io_buffer(len)?;
                 mem.read(b, &mut data)?;
                 drop(mem);
                 socket.write(&data, dest)?
@@ -1018,26 +1009,24 @@ impl Scheduler {
                 // recvfrom(fd, buf, len, flags, src_addr, addrlen)
                 let file = task.fds.get(a)?;
                 let socket = file.socket()?;
-                if !socket.read_ready() {
-                    if file.flags() & NONBLOCK != 0 {
-                        return Err(EAGAIN);
-                    }
-                    return Ok(Action::Block(Wait::Read(a)));
+                if socket.is_listener() {
+                    return Err(crate::net::ENOTCONN);
                 }
                 let len = c.min(SOCKET_IO_MAX);
-                let mut data = Vec::new();
-                data.try_reserve_exact(len).map_err(|_| ENOMEM)?;
-                data.resize(len, 0);
-                let (n, from) = socket.recv_from(&mut data)?;
                 let mem = task.memory.borrow();
-                mem.check(b, n, true)?;
-                mem.write(b, &data[..n])?;
-                if e != 0 && f != 0 {
-                    let len = read_addrlen(&mem, f)?;
-                    if let Some(from) = from {
-                        write_sockaddr(&mem, e, len, from.addr, from.port)?;
+                // 确保数据区和可选的地址输出都可写，再从协议栈消费。
+                mem.check(b, len, true)?;
+                let out = sockaddr_output(&mem, e, f, socket)?;
+                let mut data = io_buffer(len)?;
+                let (n, from) = match socket.recv_from(&mut data) {
+                    Err(EAGAIN) if file.flags() & NONBLOCK == 0 && d & MSG_DONTWAIT == 0 => {
+                        return Ok(Action::Block(Wait::Read(a)));
                     }
-                    write_addrlen(&mem, f, 16)?;
+                    other => other?,
+                };
+                mem.write(b, &data[..n])?;
+                if let (Some(len), Some(endpoint)) = (out, from) {
+                    write_sockaddr(&mem, e, len, f, endpoint)?;
                 }
                 n
             }
@@ -1051,8 +1040,7 @@ impl Scheduler {
                 };
                 let mem = task.memory.borrow();
                 let len = read_addrlen(&mem, c)?;
-                write_sockaddr(&mem, b, len, endpoint.addr, endpoint.port)?;
-                write_addrlen(&mem, c, 16)?;
+                write_sockaddr(&mem, b, len, c, endpoint)?;
                 0
             }
             nr::SETSOCKOPT => {
@@ -1071,6 +1059,10 @@ impl Scheduler {
             nr::GETSOCKOPT => {
                 // getsockopt(fd, level, optname, optval, optlen)
                 let socket = task.fds.get(a)?.socket()?.clone();
+                let mem = task.memory.borrow();
+                let size = read_addrlen(&mem, e)?.min(size_of::<i32>());
+                // 特别是 SO_ERROR，确认能交付结果之后再清除待报告的错误。
+                mem.check(d, size, true)?;
                 let value: i32 = match (b, c) {
                     (1, 3) => {
                         if socket.is_tcp() {
@@ -1085,16 +1077,12 @@ impl Scheduler {
                     (1, 7) | (1, 8) => SOCKET_IO_MAX as i32,
                     _ => return Err(ENOPROTOOPT),
                 };
-                let mem = task.memory.borrow();
-                mem.check(d, 4, true)?;
-                mem.write(d, &value.to_le_bytes())?;
-                if e != 0 {
-                    write_addrlen(&mem, e, 4)?;
-                }
+                mem.write(d, &value.to_le_bytes()[..size])?;
+                mem.write(e, &(size as u32).to_le_bytes())?;
                 0
             }
             nr::SHUTDOWN => {
-                task.fds.get(a)?.socket()?.shutdown()?;
+                task.fds.get(a)?.socket()?.shutdown(b)?;
                 0
             }
             nr::GETDENTS64 => self.with_proc_view(task, || getdents(task, a, b, c))?,
@@ -2817,7 +2805,7 @@ fn io(
             break;
         }
     }
-    if !write && len != 0 && !file.read_ready() {
+    if !write && len != 0 && file.socket().is_err() && !file.read_ready() {
         return if file.flags() & NONBLOCK != 0 {
             Err(EAGAIN)
         } else {
@@ -2827,7 +2815,12 @@ fn io(
     let n = if write {
         file.write(&buf[..filled])?
     } else {
-        let n = file.read(&mut buf[..filled])?;
+        let n = match file.read(&mut buf[..filled]) {
+            Err(EAGAIN) if file.socket().is_ok() && file.flags() & NONBLOCK == 0 => {
+                return Ok(Action::Block(Wait::Read(fd)));
+            }
+            result => result?,
+        };
         let mut copied = 0;
         for &(addr, size) in vectors.iter() {
             if copied == n {
@@ -3043,50 +3036,55 @@ fn sockaddr(mem: &Memory, addr: usize, len: usize) -> Result<(crate::net::IpAddr
     }
 }
 
-/// 读用户传进来的 `socklen_t *addrlen`。0 指针或长度不足都按 0 处理。
+/// socklen_t 是输入输出参数。先准备好写回页，再取走连接或待报告错误。
 fn read_addrlen(mem: &Memory, addr: usize) -> Result<usize> {
     if addr == 0 {
-        return Ok(0);
+        return Err(EFAULT);
     }
     let mut buf = [0u8; 4];
     mem.read(addr, &mut buf)?;
-    Ok(u32::from_le_bytes(buf) as usize)
+    mem.check(addr, buf.len(), true)?;
+    usize::try_from(i32::from_le_bytes(buf)).map_err(|_| EINVAL)
 }
 
-/// 写回 `sockaddr_in`。只写用户缓冲区容得下的部分，不能越过 `len`。
+fn sockaddr_output(
+    mem: &Memory,
+    addr: usize,
+    addrlen: usize,
+    socket: &crate::net::Socket,
+) -> Result<Option<usize>> {
+    if addr == 0 {
+        return Ok(None);
+    }
+    let len = read_addrlen(mem, addrlen)?;
+    mem.check(addr, len.min(socket.address_capacity()), true)?;
+    Ok(Some(len))
+}
+
+/// 只复制用户缓冲区能容纳的前缀，addrlen 始终写回实际协议地址长度。
 fn write_sockaddr(
     mem: &Memory,
     addr: usize,
     len: usize,
-    address: crate::net::IpAddress,
-    port: u16,
+    addrlen: usize,
+    endpoint: crate::net::IpEndpoint,
 ) -> Result<()> {
-    if addr == 0 || len == 0 {
-        return Ok(());
-    }
-    match address {
+    let mut buf = [0u8; 28];
+    buf[2..4].copy_from_slice(&endpoint.port.to_be_bytes());
+    let size = match endpoint.addr {
         crate::net::IpAddress::Ipv4(v4) => {
-            let mut buf = [0u8; 16];
             buf[..2].copy_from_slice(&2u16.to_le_bytes());
-            buf[2..4].copy_from_slice(&port.to_be_bytes());
             buf[4..8].copy_from_slice(&v4.octets());
-            mem.write(addr, &buf[..len.min(16)])
+            16
         }
         crate::net::IpAddress::Ipv6(v6) => {
-            let mut buf = [0u8; 28];
             buf[..2].copy_from_slice(&10u16.to_le_bytes());
-            buf[2..4].copy_from_slice(&port.to_be_bytes());
             buf[8..24].copy_from_slice(&v6.octets());
-            mem.write(addr, &buf[..len.min(28)])
+            28
         }
-    }
-}
-
-fn write_addrlen(mem: &Memory, addr: usize, len: u32) -> Result<()> {
-    if addr == 0 {
-        return Ok(());
-    }
-    mem.write(addr, &len.to_le_bytes())
+    };
+    mem.write(addr, &buf[..len.min(size)])?;
+    mem.write(addrlen, &(size as u32).to_le_bytes())
 }
 
 fn io_buffer(len: usize) -> Result<Vec<u8>> {

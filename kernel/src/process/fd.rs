@@ -969,6 +969,7 @@ impl OpenFile {
     fn epoll_hup_err_gen(&self) -> u64 {
         match &self.kind {
             Kind::ReadPipe(p) | Kind::WritePipe(p) => p.borrow().hup_err_gen,
+            Kind::Socket { socket, .. } => socket.event_generations().2,
             Kind::SocketPair { rx, tx } => rx
                 .borrow()
                 .hup_err_gen
@@ -982,6 +983,10 @@ impl OpenFile {
             return (0, 0);
         }
         match &self.kind {
+            Kind::Socket { socket, .. } => {
+                let (read, write, _) = socket.event_generations();
+                (read, write)
+            }
             Kind::ReadPipe(p) => (p.borrow().read_gen, 0),
             Kind::WritePipe(p) => (0, p.borrow().write_gen),
             Kind::SocketPair { rx, tx } => (rx.borrow().read_gen, tx.borrow().write_gen),
@@ -1007,15 +1012,19 @@ impl OpenFile {
         let (read, write) = (IN | RDNORM, OUT | WRNORM);
         let available = match &self.kind {
             Kind::Socket { socket, .. } => {
+                let ready = socket.events();
                 let mut events = 0;
-                if socket.read_ready() {
+                if ready.readable {
                     events |= read;
                 }
-                if socket.write_ready() {
+                if ready.writable {
                     events |= write;
                 }
-                if socket.hangup() {
+                if ready.hangup {
                     events |= HUP;
+                }
+                if ready.error {
+                    events |= ERR;
                 }
                 events
             }
@@ -1430,6 +1439,14 @@ impl Fds {
         self.table.borrow_mut().install(fd, file, cloexec);
         Ok(fd)
     }
+    pub fn check_free_slot(&self) -> Result<()> {
+        self.table
+            .borrow()
+            .free_from(0, self.soft_limit())
+            .map(|_| ())
+            .ok_or(EMFILE)
+    }
+
     pub fn socket(&mut self, socket: Rc<crate::net::Socket>, flags: usize) -> Result<usize> {
         // 与 socketpair 共用编号空间。在安装时分配一次，dup/fork 共享同一个 OpenFile。
         let ino = NEXT_PIPE.fetch_add(1, Ordering::Relaxed);

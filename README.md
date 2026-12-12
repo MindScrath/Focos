@@ -54,7 +54,7 @@ Focos/
 ├── rust-toolchain.toml                # 固定 Rust 版本、组件与目标
 ├── kernel/                            # Rust no_std 内核
 │   ├── Cargo.toml / build.rs          # 内核构建与平台配置
-│   └── src/                           # arch / platform / drivers / mm / block / fs / hal / sched / process（用户进程、管道与 I/O 等待）
+│   └── src/                           # arch / platform / drivers / mm / block / fs / hal / sched / net（回环）/ process（用户进程、管道与 I/O 等待）
 ├── user/                              # 静态用户态入口 init、runner、fatbench 与共用 Linux ABI
 ├── scripts/                           # 官方测试入口（official_test.py）、FAT32 缓存实验/绘图与 QEMU 冒烟脚本
 ├── specs/                             # 用户进程 CORE-001、测试入口 TEST-001 与区域赛范围 REGION-001 等
