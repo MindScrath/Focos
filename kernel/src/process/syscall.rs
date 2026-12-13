@@ -2510,7 +2510,9 @@ impl Scheduler {
                 let Ok(node) = file.node() else {
                     return Err(EINVAL);
                 };
-                if !matches!(node.kind(), NodeKind::RegularFile | NodeKind::BlockDevice) {
+                if !matches!(node.kind(), NodeKind::RegularFile | NodeKind::BlockDevice)
+                    || (b as i64) < 0
+                {
                     return Err(EINVAL);
                 }
                 0

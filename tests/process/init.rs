@@ -9993,8 +9993,9 @@ fn check_io_flock_persona() {
         -95
     );
 
-    // 3. readahead: 普通可读文件成功，只写/O_PATH/无效 fd 返 -EBADF，管道/目录返 -EINVAL
+    // 3. readahead: 普通可读文件成功，负偏移返 -EINVAL，只写/O_PATH/无效 fd 返 -EBADF，管道/目录返 -EINVAL
     assert_eq!(call(NR_READAHEAD, f2 as usize, 0, 10), 0);
+    assert_eq!(call(NR_READAHEAD, f2 as usize, (-1isize) as usize, 10), -22);
     assert_eq!(call(NR_READAHEAD, usize::MAX, 0, 10), -9);
     let wronly = syscall(NR_OPENAT, [AT_FDCWD, path, O_WRONLY, 0, 0, 0]);
     assert!(wronly >= 0);
@@ -10328,6 +10329,51 @@ fn check_signalfd_vm_pipe_ioprio_prctl() {
         assert_eq!(infos[0].ssi_pid, me as u32);
         assert_eq!(infos[1].ssi_signo, SIGUSR2 as u32);
         assert_eq!(infos[1].ssi_pid, me as u32);
+        // 非 root 子进程退出投递 SIGCHLD 时，signalfd 必须保留子进程真实 UID
+        let chld_mask = 1u64 << (17 - 1); // SIGCHLD
+        assert_eq!(
+            syscall(
+                NR_RT_SIGPROCMASK,
+                [0, (&chld_mask as *const u64) as usize, 0, 8, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            syscall(
+                NR_SIGNALFD4,
+                [
+                    sfd as usize,
+                    (&chld_mask as *const u64) as usize,
+                    8,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            sfd
+        );
+        let uid_child = fork();
+        if uid_child == 0 {
+            assert_eq!(call(NR_SETRESGID, 1000, 1000, 1000), 0);
+            assert_eq!(call(NR_SETRESUID, 1000, 1000, 1000), 0);
+            exit(9);
+        }
+        assert!(uid_child > 0);
+        assert_eq!(wait(uid_child), 9 << 8);
+        let mut chld_info = SignalfdSiginfo::default();
+        assert_eq!(
+            call(
+                NR_READ,
+                sfd as usize,
+                (&mut chld_info as *mut SignalfdSiginfo) as usize,
+                128
+            ),
+            128
+        );
+        assert_eq!(chld_info.ssi_signo, 17);
+        assert_eq!(chld_info.ssi_pid, uid_child as u32);
+        assert_eq!(chld_info.ssi_uid, 1000);
+        assert_eq!(chld_info.ssi_status, 9);
         assert_eq!(call(NR_CLOSE, ep as usize, 0, 0), 0);
         assert_eq!(call(NR_CLOSE, sfd as usize, 0, 0), 0);
         exit(0);
@@ -10585,6 +10631,56 @@ fn check_signalfd_vm_pipe_ioprio_prctl() {
     assert_eq!(call(NR_MUNMAP, big_out as usize, 8192, 0), 0);
     assert_eq!(call(NR_CLOSE, dp[0] as usize, 0, 0), 0);
     assert_eq!(call(NR_CLOSE, dp[1] as usize, 0, 0), 0);
+    // 单端 F_SETFL 切换 O_DIRECT：读端行为严格按写入时的包标记，不以读端 O_DIRECT 为准
+    let mut mp = [0i32; 2];
+    assert_eq!(
+        call(
+            NR_PIPE2,
+            mp.as_mut_ptr() as usize,
+            O_NONBLOCK | O_CLOEXEC,
+            0
+        ),
+        0
+    );
+    // 仅写端开启 O_DIRECT，读端保持普通流模式：仍按包边界读出并截断丢弃短读尾部
+    assert_eq!(call(NR_FCNTL, mp[1] as usize, 4, O_NONBLOCK | O_DIRECT), 0);
+    assert_eq!(
+        call(NR_WRITE, mp[1] as usize, b"hello".as_ptr() as usize, 5),
+        5
+    );
+    assert_eq!(
+        call(NR_WRITE, mp[1] as usize, b"world".as_ptr() as usize, 5),
+        5
+    );
+    assert_eq!(
+        call(NR_READ, mp[0] as usize, dbuf.as_mut_ptr() as usize, 2),
+        2
+    );
+    assert_eq!(&dbuf[..2], b"he");
+    assert_eq!(
+        call(NR_READ, mp[0] as usize, dbuf.as_mut_ptr() as usize, 16),
+        5
+    );
+    assert_eq!(&dbuf[..5], b"world");
+    // 写端关闭 O_DIRECT、仅读端开启 O_DIRECT：普通流写入不被截断丢弃
+    assert_eq!(call(NR_FCNTL, mp[1] as usize, 4, O_NONBLOCK), 0);
+    assert_eq!(call(NR_FCNTL, mp[0] as usize, 4, O_NONBLOCK | O_DIRECT), 0);
+    assert_eq!(
+        call(NR_WRITE, mp[1] as usize, b"abcdef".as_ptr() as usize, 6),
+        6
+    );
+    assert_eq!(
+        call(NR_READ, mp[0] as usize, dbuf.as_mut_ptr() as usize, 2),
+        2
+    );
+    assert_eq!(&dbuf[..2], b"ab");
+    assert_eq!(
+        call(NR_READ, mp[0] as usize, dbuf.as_mut_ptr() as usize, 16),
+        4
+    );
+    assert_eq!(&dbuf[..4], b"cdef");
+    assert_eq!(call(NR_CLOSE, mp[0] as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, mp[1] as usize, 0, 0), 0);
 
     // 4. ioprio_get / ioprio_set: 单进程、PGRP 合并（NONE+IDLE -> BE:4）与权限边界
     let child_io = fork();

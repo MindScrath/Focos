@@ -36,7 +36,8 @@ pub const PIPE_MAX_SZ: usize = 1024 * 1024;
 struct Pipe {
     ino: u64,
     bytes: VecDeque<u8>,
-    packets: VecDeque<usize>,
+    /// 按写入时刻记录的分块边界 `(len, is_packet)`，总长度始终等于 `bytes.len()`。
+    chunks: VecDeque<(usize, bool)>,
     capacity: usize,
     readers: usize,
     writers: usize,
@@ -46,16 +47,41 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn consume_packet_bytes(&mut self, mut n: usize) {
+    fn push_chunk(&mut self, len: usize, packet: bool) {
+        if len == 0 {
+            return;
+        }
+        if !packet && let Some((back_len, false)) = self.chunks.back_mut() {
+            *back_len += len;
+        } else {
+            self.chunks.push_back((len, packet));
+        }
+    }
+
+    fn next_read_limit(&self) -> usize {
+        match self.chunks.front() {
+            Some(&(len, true)) => len.min(self.bytes.len()),
+            Some(&(_, false)) => self
+                .chunks
+                .iter()
+                .take_while(|&&(_, pkt)| !pkt)
+                .map(|&(len, _)| len)
+                .sum::<usize>()
+                .min(self.bytes.len()),
+            None => self.bytes.len(),
+        }
+    }
+
+    fn consume_chunk_bytes(&mut self, mut n: usize) {
         while n > 0 {
-            let Some(front) = self.packets.front_mut() else {
+            let Some((front_len, _)) = self.chunks.front_mut() else {
                 break;
             };
-            if *front <= n {
-                n -= *front;
-                self.packets.pop_front();
+            if *front_len <= n {
+                n -= *front_len;
+                self.chunks.pop_front();
             } else {
-                *front -= n;
+                *front_len -= n;
                 break;
             }
         }
@@ -1192,8 +1218,8 @@ impl OpenFile {
             _ => return None,
         };
         let p = pipe.borrow();
-        if self.is_pipe() && self.flags() & DIRECT != 0 {
-            Some(p.packets.front().copied().unwrap_or(p.bytes.len()))
+        if matches!(self.kind, Kind::ReadPipe(_)) {
+            Some(p.next_read_limit())
         } else {
             Some(p.bytes.len())
         }
@@ -1241,6 +1267,18 @@ impl OpenFile {
             out.bytes.push_back(b);
         }
         if n > 0 {
+            let mut rem = n;
+            for &(clen, is_pkt) in &src.chunks {
+                if rem == 0 {
+                    break;
+                }
+                let take = clen.min(rem);
+                out.push_chunk(take, is_pkt);
+                rem -= take;
+            }
+            if rem > 0 {
+                out.push_chunk(rem, false);
+            }
             out.read_gen = out.read_gen.wrapping_add(1);
         }
         Ok(n)
@@ -1273,7 +1311,7 @@ impl OpenFile {
         let mut p = pipe.borrow_mut();
         let n = count.min(p.bytes.len());
         p.bytes.drain(..n);
-        p.consume_packet_bytes(n);
+        p.consume_chunk_bytes(n);
         if n > 0 {
             p.write_gen = p.write_gen.wrapping_add(1);
         }
@@ -1307,12 +1345,11 @@ impl OpenFile {
                 if dst.is_empty() {
                     return Ok(0);
                 }
-                if matches!(self.kind, Kind::ReadPipe(_)) && self.flags() & DIRECT != 0 {
-                    let pkt = p
-                        .packets
-                        .pop_front()
-                        .unwrap_or(p.bytes.len())
-                        .min(p.bytes.len());
+                if matches!(self.kind, Kind::ReadPipe(_))
+                    && let Some(&(pkt, true)) = p.chunks.front()
+                {
+                    p.chunks.pop_front();
+                    let pkt = pkt.min(p.bytes.len());
                     let n = dst.len().min(pkt);
                     for (out, byte) in dst[..n].iter_mut().zip(p.bytes.drain(..n)) {
                         *out = byte;
@@ -1325,11 +1362,16 @@ impl OpenFile {
                     }
                     return Ok(n);
                 }
-                let n = dst.len().min(p.bytes.len());
+                let limit = if matches!(self.kind, Kind::ReadPipe(_)) {
+                    p.next_read_limit()
+                } else {
+                    p.bytes.len()
+                };
+                let n = dst.len().min(limit);
                 for (out, byte) in dst[..n].iter_mut().zip(p.bytes.drain(..n)) {
                     *out = byte;
                 }
-                p.consume_packet_bytes(n);
+                p.consume_chunk_bytes(n);
                 if n > 0 {
                     p.write_gen = p.write_gen.wrapping_add(1);
                 }
@@ -1391,16 +1433,11 @@ impl OpenFile {
                 if n == 0 && !data.is_empty() {
                     return Err(EAGAIN);
                 }
-                let prev = p.bytes.len();
                 p.bytes.extend(&data[..n]);
                 if n > 0 {
-                    if matches!(self.kind, Kind::WritePipe(_)) && self.flags() & DIRECT != 0 {
-                        let tracked: usize = p.packets.iter().sum();
-                        if prev > tracked {
-                            p.packets.push_back(prev - tracked);
-                        }
-                        p.packets.push_back(n);
-                    }
+                    let is_packet =
+                        matches!(self.kind, Kind::WritePipe(_)) && self.flags() & DIRECT != 0;
+                    p.push_chunk(n, is_packet);
                     p.read_gen = p.read_gen.wrapping_add(1);
                 }
                 Ok(n)
@@ -1849,7 +1886,7 @@ impl Fds {
         let shared = Rc::new(RefCell::new(Pipe {
             ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
             bytes,
-            packets: VecDeque::new(),
+            chunks: VecDeque::new(),
             capacity: PIPE_BUF,
             readers: 1,
             writers: 1,
@@ -1885,7 +1922,7 @@ impl Fds {
             Ok(Rc::new(RefCell::new(Pipe {
                 ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
                 bytes,
-                packets: VecDeque::new(),
+                chunks: VecDeque::new(),
                 capacity: PIPE_BUF,
                 readers: 1,
                 writers: 1,

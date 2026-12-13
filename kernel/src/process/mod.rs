@@ -602,15 +602,15 @@ impl Scheduler {
                     .borrow_mut()
                     .parent_notice
                     .take()
-                    .map(|status| (t.parent, t.tgid, status))
+                    .map(|status| (t.parent, t.tgid, t.creds.uid, status))
             })
             .collect();
-        for &(parent_pid, child_pid, status) in &notices {
+        for &(parent_pid, child_pid, child_uid, status) in &notices {
             if let Some(parent) = self.live().chain(running).find(|t| t.tgid == parent_pid)
                 && parent.signal_action(SIGCHLD).flags & abi::SA_NOCLDSTOP == 0
             {
                 parent
-                    .queue_group_signal(signal::Info::child(child_pid, status))
+                    .queue_group_signal(signal::Info::child(child_pid, child_uid, status))
                     .expect("standard SIGCHLD");
             }
         }
@@ -1507,22 +1507,22 @@ impl Scheduler {
                     return false;
                 }
                 runtime::reparent(z.pid, reaper);
-                reparented_zombies.push((z.pid, z.status));
+                reparented_zombies.push((z.pid, z.uid, z.status));
             }
             true
         });
         if !reparented_zombies.is_empty()
             && let Some(r) = self.live().find(|t| t.tgid == reaper)
         {
-            for (zpid, zstatus) in reparented_zombies {
-                let _ = r.queue_group_signal(signal::Info::child(zpid, zstatus));
+            for (zpid, zuid, zstatus) in reparented_zombies {
+                let _ = r.queue_group_signal(signal::Info::child(zpid, zuid, zstatus));
             }
         }
         if task.exit_signal == SIGCHLD
             && let Some(parent) = self.live().find(|t| t.tgid == task.parent)
         {
             parent
-                .queue_group_signal(signal::Info::child(task.tgid, status))
+                .queue_group_signal(signal::Info::child(task.tgid, task.creds.uid, status))
                 .expect("standard SIGCHLD");
         }
         if task.exit_signal == SIGCHLD

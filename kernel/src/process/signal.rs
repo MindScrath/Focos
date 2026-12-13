@@ -45,7 +45,7 @@ impl Info {
             value,
         }
     }
-    pub fn child(pid: usize, status: i32) -> Self {
+    pub fn child(pid: usize, uid: u32, status: i32) -> Self {
         let (code, value) = if status == 0xffff {
             (6, 18) // CLD_CONTINUED, SIGCONT
         } else if status & 0xff == 0x7f {
@@ -59,7 +59,7 @@ impl Info {
             sig: super::SIGCHLD,
             code,
             sender: pid,
-            uid: 0,
+            uid,
             timer_id: None,
             overrun: 0,
             value: value as usize,
@@ -114,6 +114,7 @@ impl Info {
             buf[16..24].copy_from_slice(&self.value.to_le_bytes());
         } else {
             buf[16..20].copy_from_slice(&(self.sender as i32).to_le_bytes());
+            buf[20..24].copy_from_slice(&self.uid.to_le_bytes());
             buf[24..32].copy_from_slice(&self.value.to_le_bytes());
         }
         buf
