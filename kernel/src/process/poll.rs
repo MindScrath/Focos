@@ -173,7 +173,17 @@ impl WaitSet {
             .chain(self.deadline())
             .min()
     }
-    fn write_timeout(&self, mem: &Memory, now: u64, frequency: u64) -> Result<()> {
+    fn write_timeout(
+        &self,
+        personality: u32,
+        mem: &Memory,
+        now: u64,
+        frequency: u64,
+    ) -> Result<()> {
+        const STICKY_TIMEOUTS: u32 = 0x0400_0000;
+        if personality & STICKY_TIMEOUTS != 0 {
+            return Ok(());
+        }
         if let Some((addr, deadline)) = self.timeout {
             let left = deadline.saturating_sub(now);
             let ns = u128::from(left % frequency) * 1_000_000_000 / u128::from(frequency);
@@ -188,21 +198,26 @@ impl WaitSet {
 
     pub(super) fn interrupt(&mut self, task: &mut Task, frequency: u64) -> Result<()> {
         task.restore_mask = self.saved_mask.take();
-        self.write_timeout(&task.memory.borrow(), hal::read_time(), frequency)
+        self.write_timeout(
+            task.personality,
+            &task.memory.borrow(),
+            hal::read_time(),
+            frequency,
+        )
     }
 
     pub(super) fn deadline(&self) -> Option<u64> {
         self.timeout.map(|(_, d)| d)
     }
 
-    fn scan(&mut self, fds: &Fds) -> Result<usize> {
+    fn scan(&mut self, fds: &Fds, sig: (u64, u64)) -> Result<usize> {
         let mut count = 0;
         for entry in &mut self.entries {
             let ready = if entry.fd < 0 {
                 0
             } else {
                 fds.get(entry.fd as usize)
-                    .map_or(NVAL, |f| f.poll_events(entry.events))
+                    .map_or(NVAL, |f| f.poll_events(entry.events, sig))
             };
             match self.output {
                 Output::Poll(_) => {
@@ -256,7 +271,7 @@ impl WaitSet {
     }
 
     pub(super) fn advance(&mut self, task: &mut Task, frequency: u64) -> Result<Option<usize>> {
-        let count = self.scan(&task.fds);
+        let count = self.scan(&task.fds, task.signal_poll_state());
         let now = hal::read_time();
         if count == Ok(0) && self.deadline().is_none_or(|d| now < d) {
             return Ok(None);
@@ -265,7 +280,7 @@ impl WaitSet {
             task.signal_mask = mask;
         }
         let mem = task.memory.borrow();
-        self.write_timeout(&mem, now, frequency)?;
+        self.write_timeout(task.personality, &mem, now, frequency)?;
         let count = count?;
         self.copy_result(&mem)?;
         Ok(Some(count))
@@ -377,12 +392,13 @@ impl EpollWait {
     }
 
     pub(super) fn advance(&mut self, task: &mut Task) -> Result<Option<usize>> {
+        let sig = task.signal_poll_state();
         let mem = task.memory.borrow();
         let events_ptr = self.events_ptr;
         let ready = match self
             .epoll
             .borrow_mut()
-            .collect_checked(self.maxevents, 0, |count| {
+            .collect_checked(self.maxevents, 0, sig, |count| {
                 mem.check(events_ptr, count * EpollEvent::SIZE, true)
             }) {
             Ok(ready) => ready,

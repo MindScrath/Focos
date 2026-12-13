@@ -134,6 +134,69 @@ impl FileLocks {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FlockKey {
+    Vfs(usize, u64),
+    NonVfs(u8, u64),
+}
+
+#[derive(Clone, Copy)]
+struct FlockEntry {
+    ofd_id: u64,
+    exclusive: bool,
+}
+
+/// 跨进程共享的 BSD 文件描述锁（`flock(2)`），按打开文件描述（OFD）持有并在最后引用释放时自动解锁。
+#[derive(Default)]
+pub(super) struct FlockTable {
+    entries: RefCell<BTreeMap<FlockKey, Vec<FlockEntry>>>,
+}
+
+impl FlockTable {
+    pub fn try_lock(&self, key: FlockKey, ofd_id: u64, exclusive: bool) -> Result<()> {
+        let mut map = self.entries.borrow_mut();
+        let list = map.entry(key).or_default();
+        if let Some(existing) = list.iter().find(|e| e.ofd_id == ofd_id)
+            && existing.exclusive == exclusive
+        {
+            return Ok(());
+        }
+        let conflict = if exclusive {
+            list.iter().any(|e| e.ofd_id != ofd_id)
+        } else {
+            list.iter().any(|e| e.ofd_id != ofd_id && e.exclusive)
+        };
+        if conflict {
+            // 对齐 Linux flock_lock_inode：共享锁升级互斥锁遇冲突时先释放原共享锁。
+            list.retain(|e| e.ofd_id != ofd_id);
+            if list.is_empty() {
+                map.remove(&key);
+            }
+            return Err(EAGAIN);
+        }
+        if let Some(existing) = list.iter_mut().find(|e| e.ofd_id == ofd_id) {
+            existing.exclusive = exclusive;
+        } else {
+            list.push(FlockEntry { ofd_id, exclusive });
+        }
+        Ok(())
+    }
+
+    pub fn unlock(&self, key: FlockKey, ofd_id: u64) {
+        let mut map = self.entries.borrow_mut();
+        if let Some(list) = map.get_mut(&key) {
+            list.retain(|e| e.ofd_id != ofd_id);
+            if list.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+
+    pub fn clear_all(&self) {
+        self.entries.borrow_mut().clear();
+    }
+}
+
 pub(super) struct BootVolume {
     pub(super) vfs: Vfs,
     pub(super) files: Rc<ProcessFiles>,
@@ -144,6 +207,7 @@ pub(super) struct ProcessFiles {
     pub(super) mappings: Rc<FileMappings>,
     pub(super) shm: Rc<ShmTable>,
     pub(super) locks: Rc<FileLocks>,
+    pub(super) flocks: Rc<FlockTable>,
 }
 
 impl BootVolume {

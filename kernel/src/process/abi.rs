@@ -9,6 +9,8 @@ pub mod nr {
     pub const DUP3: usize = 24;
     pub const FCNTL: usize = 25;
     pub const IOCTL: usize = 29;
+    pub const IOPRIO_SET: usize = 30;
+    pub const IOPRIO_GET: usize = 31;
     pub const FLOCK: usize = 32;
     pub const MKNODAT: usize = 33;
     pub const MKDIRAT: usize = 34;
@@ -46,6 +48,7 @@ pub mod nr {
     pub const SENDFILE: usize = 71;
     pub const PSELECT6: usize = 72;
     pub const PPOLL: usize = 73;
+    pub const SIGNALFD4: usize = 74;
     pub const VMSPLICE: usize = 75;
     pub const SPLICE: usize = 76;
     pub const TEE: usize = 77;
@@ -59,6 +62,7 @@ pub mod nr {
     pub const TIMERFD_SETTIME: usize = 86;
     pub const TIMERFD_GETTIME: usize = 87;
     pub const UTIMENSAT: usize = 88;
+    pub const PERSONALITY: usize = 92;
     pub const EXIT: usize = 93;
     pub const EXIT_GROUP: usize = 94;
     pub const WAITID: usize = 95;
@@ -163,6 +167,7 @@ pub mod nr {
     pub const SETSOCKOPT: usize = 208;
     pub const GETSOCKOPT: usize = 209;
     pub const SHUTDOWN: usize = 210;
+    pub const READAHEAD: usize = 213;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
     pub const MREMAP: usize = 216;
@@ -180,6 +185,8 @@ pub mod nr {
     pub const MADVISE: usize = 233;
     pub const ACCEPT4: usize = 242;
     pub const WAIT4: usize = 260;
+    pub const PROCESS_VM_READV: usize = 270;
+    pub const PROCESS_VM_WRITEV: usize = 271;
     pub const SCHED_SETATTR: usize = 274;
     pub const SCHED_GETATTR: usize = 275;
     pub const RENAMEAT2: usize = 276;
@@ -187,6 +194,8 @@ pub mod nr {
     pub const MEMFD_CREATE: usize = 279;
     pub const MLOCK2: usize = 284;
     pub const COPY_FILE_RANGE: usize = 285;
+    pub const PREADV2: usize = 286;
+    pub const PWRITEV2: usize = 287;
     pub const STATX: usize = 291;
     pub const CLOSE_RANGE: usize = 436;
     pub const FACCESSAT2: usize = 439;
@@ -403,5 +412,76 @@ impl Sigevent {
             sigev_notify_tid: i32::from_le_bytes(raw[16..20].try_into().unwrap()),
             _pad: pad,
         }
+    }
+}
+
+/// RV64 Linux `struct signalfd_siginfo`（`include/uapi/linux/signalfd.h`，128 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct SignalfdSiginfo {
+    pub ssi_signo: u32,
+    pub ssi_errno: i32,
+    pub ssi_code: i32,
+    pub ssi_pid: u32,
+    pub ssi_uid: u32,
+    pub ssi_fd: i32,
+    pub ssi_tid: u32,
+    pub ssi_band: u32,
+    pub ssi_overrun: u32,
+    pub ssi_trapno: u32,
+    pub ssi_status: i32,
+    pub ssi_int: i32,
+    pub ssi_ptr: u64,
+    pub ssi_utime: u64,
+    pub ssi_stime: u64,
+    pub ssi_addr: u64,
+    pub ssi_addr_lsb: u16,
+    pub __pad2: u16,
+    pub ssi_syscall: i32,
+    pub ssi_call_addr: u64,
+    pub ssi_arch: u32,
+    pub __pad: [u8; 28],
+}
+const _: () = assert!(core::mem::size_of::<SignalfdSiginfo>() == 128);
+const _: () = assert!(core::mem::offset_of!(SignalfdSiginfo, ssi_signo) == 0x00);
+const _: () = assert!(core::mem::offset_of!(SignalfdSiginfo, ssi_code) == 0x08);
+const _: () = assert!(core::mem::offset_of!(SignalfdSiginfo, ssi_pid) == 0x0c);
+const _: () = assert!(core::mem::offset_of!(SignalfdSiginfo, ssi_uid) == 0x10);
+const _: () = assert!(core::mem::offset_of!(SignalfdSiginfo, ssi_tid) == 0x18);
+const _: () = assert!(core::mem::offset_of!(SignalfdSiginfo, ssi_overrun) == 0x20);
+const _: () = assert!(core::mem::offset_of!(SignalfdSiginfo, ssi_status) == 0x28);
+const _: () = assert!(core::mem::offset_of!(SignalfdSiginfo, ssi_int) == 0x2c);
+const _: () = assert!(core::mem::offset_of!(SignalfdSiginfo, ssi_ptr) == 0x30);
+const _: () = assert!(core::mem::offset_of!(SignalfdSiginfo, ssi_addr) == 0x48);
+const _: () = assert!(core::mem::offset_of!(SignalfdSiginfo, ssi_arch) == 0x60);
+
+impl SignalfdSiginfo {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0x00..0x04].copy_from_slice(&self.ssi_signo.to_le_bytes());
+        out[0x04..0x08].copy_from_slice(&self.ssi_errno.to_le_bytes());
+        out[0x08..0x0c].copy_from_slice(&self.ssi_code.to_le_bytes());
+        out[0x0c..0x10].copy_from_slice(&self.ssi_pid.to_le_bytes());
+        out[0x10..0x14].copy_from_slice(&self.ssi_uid.to_le_bytes());
+        out[0x14..0x18].copy_from_slice(&self.ssi_fd.to_le_bytes());
+        out[0x18..0x1c].copy_from_slice(&self.ssi_tid.to_le_bytes());
+        out[0x1c..0x20].copy_from_slice(&self.ssi_band.to_le_bytes());
+        out[0x20..0x24].copy_from_slice(&self.ssi_overrun.to_le_bytes());
+        out[0x24..0x28].copy_from_slice(&self.ssi_trapno.to_le_bytes());
+        out[0x28..0x2c].copy_from_slice(&self.ssi_status.to_le_bytes());
+        out[0x2c..0x30].copy_from_slice(&self.ssi_int.to_le_bytes());
+        out[0x30..0x38].copy_from_slice(&self.ssi_ptr.to_le_bytes());
+        out[0x38..0x40].copy_from_slice(&self.ssi_utime.to_le_bytes());
+        out[0x40..0x48].copy_from_slice(&self.ssi_stime.to_le_bytes());
+        out[0x48..0x50].copy_from_slice(&self.ssi_addr.to_le_bytes());
+        out[0x50..0x52].copy_from_slice(&self.ssi_addr_lsb.to_le_bytes());
+        out[0x52..0x54].copy_from_slice(&self.__pad2.to_le_bytes());
+        out[0x54..0x58].copy_from_slice(&self.ssi_syscall.to_le_bytes());
+        out[0x58..0x60].copy_from_slice(&self.ssi_call_addr.to_le_bytes());
+        out[0x60..0x64].copy_from_slice(&self.ssi_arch.to_le_bytes());
+        out[0x64..0x80].copy_from_slice(&self.__pad);
+        out
     }
 }

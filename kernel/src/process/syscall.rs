@@ -88,7 +88,9 @@ impl Scheduler {
                     let ev = abi::EpollEvent::from_bytes(&raw);
                     (ev.events, ev.data)
                 };
-                ep.borrow_mut().ctl(&ep_file, b, c, &target, events, data)?;
+                let sig = task.signal_poll_state();
+                ep.borrow_mut()
+                    .ctl(&ep_file, b, c, &target, (events, data), sig)?;
                 0
             }
             nr::EPOLL_PWAIT | nr::EPOLL_PWAIT2 => {
@@ -119,16 +121,49 @@ impl Scheduler {
                 }
             }
             nr::IOCTL => handle_ioctl(task, a, b as u32, c)?,
-            nr::FLOCK => {
-                let file = task.fds.get(a)?;
-                if file.is_path_only() {
-                    return Err(EBADF);
-                }
-                let op = b & !4; // 去掉 LOCK_NB
-                if !matches!(op, 1 | 2 | 8) {
-                    return Err(EINVAL);
-                }
+            nr::IOPRIO_SET => {
+                self.ioprio_set(task, a as i32, b as i32, c as i32)?;
                 0
+            }
+            nr::IOPRIO_GET => self.ioprio_get(task, a as i32, b as i32)?,
+            nr::FLOCK => {
+                const LOCK_SH: usize = 1;
+                const LOCK_EX: usize = 2;
+                const LOCK_NB: usize = 4;
+                const LOCK_UN: usize = 8;
+                let file = task.fds.get(a)?;
+                let key = file.flock_key()?;
+                let nonblock = b & LOCK_NB != 0;
+                let op = b & !LOCK_NB;
+                match op {
+                    LOCK_UN => {
+                        task.files.flocks.unlock(key, file.ofd_id());
+                        file.set_flock_owner(None);
+                        0
+                    }
+                    LOCK_SH | LOCK_EX => {
+                        let exclusive = op == LOCK_EX;
+                        match task.files.flocks.try_lock(key, file.ofd_id(), exclusive) {
+                            Ok(()) => {
+                                file.set_flock_owner(Some((task.files.flocks.clone(), key)));
+                                0
+                            }
+                            Err(EAGAIN) => {
+                                file.set_flock_owner(None);
+                                if nonblock {
+                                    return Err(EAGAIN);
+                                }
+                                return Ok(Action::Block(Wait::Flock {
+                                    key,
+                                    file,
+                                    exclusive,
+                                }));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    _ => return Err(EINVAL),
+                }
             }
             nr::MKNODAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
@@ -758,6 +793,27 @@ impl Scheduler {
                     task.memory.borrow().write(b, &task.comm)?;
                     0
                 }
+                29 => {
+                    // PR_SET_TIMERSLACK
+                    task.timer_slack_ns = if b == 0 {
+                        task.default_timer_slack_ns
+                    } else {
+                        b as u64
+                    };
+                    0
+                }
+                30 => task.timer_slack_ns as usize, // PR_GET_TIMERSLACK
+                36 => {
+                    // PR_SET_CHILD_SUBREAPER
+                    task.group_signals.borrow_mut().is_child_subreaper = b != 0;
+                    0
+                }
+                37 => {
+                    // PR_GET_CHILD_SUBREAPER
+                    let val = i32::from(task.group_signals.borrow().is_child_subreaper);
+                    task.memory.borrow().write(b, &val.to_le_bytes())?;
+                    0
+                }
                 38 => {
                     // PR_SET_NO_NEW_PRIVS
                     if b != 1 || c != 0 || d != 0 || e != 0 {
@@ -767,6 +823,13 @@ impl Scheduler {
                     0
                 }
                 39 => usize::from(task.no_new_privs), // PR_GET_NO_NEW_PRIVS
+                40 => {
+                    // PR_GET_TID_ADDRESS
+                    task.memory
+                        .borrow()
+                        .write(b, &task.clear_tid.to_le_bytes())?;
+                    0
+                }
                 _ => return Err(EINVAL),
             },
             nr::SYSINFO => {
@@ -1132,9 +1195,11 @@ impl Scheduler {
                     task,
                     a,
                     Cow::Borrowed(&[(b, c)]),
-                    number == nr::WRITE,
-                    false,
-                    self.timer.frequency,
+                    IoOpts {
+                        write: number == nr::WRITE,
+                        vectored: false,
+                        append: false,
+                    },
                 );
             }
             nr::READV | nr::WRITEV => {
@@ -1145,24 +1210,142 @@ impl Scheduler {
                     task,
                     a,
                     Cow::Owned(vectors),
-                    number == nr::WRITEV,
-                    true,
-                    self.timer.frequency,
+                    IoOpts {
+                        write: number == nr::WRITEV,
+                        vectored: true,
+                        append: false,
+                    },
                 );
             }
             nr::PREAD64 | nr::PWRITE64 => {
                 let file = task.fds.get(a)?;
                 let offset = u64::try_from(d as i64).map_err(|_| EINVAL)?;
-                return pio(self, task, &file, &[(b, c)], offset, number == nr::PWRITE64);
+                return pio(
+                    self,
+                    task,
+                    &file,
+                    &[(b, c)],
+                    offset,
+                    IoOpts {
+                        write: number == nr::PWRITE64,
+                        vectored: false,
+                        append: false,
+                    },
+                );
             }
             nr::PREADV | nr::PWRITEV => {
                 let file = task.fds.get(a)?;
                 let offset = u64::try_from(d as i64).map_err(|_| EINVAL)?;
                 let vectors = read_iovecs(&task.memory.borrow(), b, c)?;
-                return pio(self, task, &file, &vectors, offset, number == nr::PWRITEV);
+                return pio(
+                    self,
+                    task,
+                    &file,
+                    &vectors,
+                    offset,
+                    IoOpts {
+                        write: number == nr::PWRITEV,
+                        vectored: true,
+                        append: false,
+                    },
+                );
+            }
+            nr::PREADV2 | nr::PWRITEV2 => {
+                const RWF_HIPRI: u32 = 0x01;
+                const RWF_DSYNC: u32 = 0x02;
+                const RWF_SYNC: u32 = 0x04;
+                const RWF_NOWAIT: u32 = 0x08;
+                const RWF_APPEND: u32 = 0x10;
+                const RWF_SUPPORTED: u32 =
+                    RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND;
+                let write = number == nr::PWRITEV2;
+                let file = task.fds.get(a)?;
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let offset = d as i64;
+                if offset < -1 {
+                    return Err(EINVAL);
+                }
+                if offset >= 0 {
+                    if file.is_anon_fd() {
+                        return Err(ESPIPE);
+                    }
+                    let node = file.node().map_err(|_| ESPIPE)?;
+                    if !matches!(
+                        node.kind(),
+                        NodeKind::RegularFile
+                            | NodeKind::Directory
+                            | NodeKind::BlockDevice
+                            | NodeKind::CharDevice
+                    ) || node.console_io().is_some()
+                    {
+                        return Err(ESPIPE);
+                    }
+                }
+                if (write && !file.can_write()) || (!write && !file.can_read()) {
+                    return Err(EBADF);
+                }
+                if offset >= 0
+                    && file
+                        .node()
+                        .is_ok_and(|node| node.kind() == NodeKind::Directory)
+                {
+                    return Err(EISDIR);
+                }
+                let vectors = read_iovecs(&task.memory.borrow(), b, c)?;
+                let flags = args[5] as u32;
+                if flags & !RWF_SUPPORTED != 0 {
+                    return Err(EOPNOTSUPP);
+                }
+                if flags & RWF_NOWAIT != 0 {
+                    let Ok(node) = file.node() else {
+                        return Err(EOPNOTSUPP);
+                    };
+                    if !matches!(node.kind(), NodeKind::RegularFile | NodeKind::BlockDevice) {
+                        return Err(EOPNOTSUPP);
+                    }
+                }
+                let opts = IoOpts {
+                    write,
+                    vectored: true,
+                    append: write && flags & RWF_APPEND != 0,
+                };
+                let action = if offset == -1 {
+                    io(self, task, a, Cow::Owned(vectors), opts)?
+                } else {
+                    pio(self, task, &file, &vectors, offset as u64, opts)?
+                };
+                if write
+                    && flags & (RWF_DSYNC | RWF_SYNC) != 0
+                    && matches!(action, Action::Return(n) if n > 0)
+                    && let Ok(node) = file.node()
+                    && matches!(node.kind(), NodeKind::RegularFile | NodeKind::BlockDevice)
+                {
+                    node.sync().map_err(FsError::to_errno)?;
+                }
+                return Ok(action);
             }
             nr::PSELECT6 | nr::PPOLL => {
                 return super::poll::start(task, number, args, self.timer.frequency);
+            }
+            nr::SIGNALFD4 => {
+                if d & !(NONBLOCK | super::fd::CLOEXEC) != 0 || c != 8 {
+                    return Err(EINVAL);
+                }
+                let mut raw = [0u8; 8];
+                task.memory.borrow().read(b, &mut raw)?;
+                let mask = u64::from_le_bytes(raw) & !abi::UNMASKABLE_SIGNALS;
+                if a as i32 == -1 {
+                    task.fds.signalfd(mask, d)?
+                } else {
+                    let file = task.fds.get(a)?;
+                    if file.is_path_only() {
+                        return Err(EBADF);
+                    }
+                    file.signalfd()?.borrow_mut().mask = mask;
+                    a
+                }
             }
             nr::NEWFSTATAT => {
                 let info = self.info_at(task, a, b, d)?;
@@ -1612,12 +1795,26 @@ impl Scheduler {
                 }
                 tgid
             }
+            nr::PERSONALITY => {
+                let old = task.personality;
+                let persona = a as u32;
+                if persona != u32::MAX {
+                    task.personality = persona;
+                }
+                old as usize
+            }
             nr::UNAME => {
+                const UNAME26: u32 = 0x0002_0000;
+                let release = if task.personality & UNAME26 != 0 {
+                    "2.6.75.0-focos"
+                } else {
+                    "4.15.0-focos"
+                };
                 let mut data = [0u8; 65 * 6];
                 // release 表示 RISC-V Linux 用户 ABI 目标，version 保留 FocOS 自身版本。
                 for (i, text) in [
                     (0, "FocOS"),
-                    (2, "4.15.0-focos"),
+                    (2, release),
                     (3, "FocOS 0.1"),
                     (4, hal::MACHINE_NAME),
                 ] {
@@ -2244,6 +2441,10 @@ impl Scheduler {
                 task.context = program.context;
                 task.exe_path = program.exe_path;
                 task.comm = program.comm;
+                if program.creds.euid != task.creds.euid || program.creds.egid != task.creds.egid {
+                    const PER_CLEAR_ON_SETID: u32 = 0x0074_0000;
+                    task.personality &= !PER_CLEAR_ON_SETID;
+                }
                 task.creds = program.creds;
                 task.dumpable = program.dumpable;
                 runtime::register_task(task);
@@ -2298,6 +2499,19 @@ impl Scheduler {
                 task.memory.borrow().sync_range(a, b, false)?;
                 if c & 4 != 0 {
                     volume.vfs.sync_all().map_err(FsError::to_errno)?;
+                }
+                0
+            }
+            nr::READAHEAD => {
+                let file = task.fds.get(a)?;
+                if file.is_path_only() || !file.can_read() {
+                    return Err(EBADF);
+                }
+                let Ok(node) = file.node() else {
+                    return Err(EINVAL);
+                };
+                if !matches!(node.kind(), NodeKind::RegularFile | NodeKind::BlockDevice) {
+                    return Err(EINVAL);
                 }
                 0
             }
@@ -2363,6 +2577,9 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 copy_between_fds(self, task, a, c, b, d, e, FileCopy::CopyFileRange)?
+            }
+            nr::PROCESS_VM_READV | nr::PROCESS_VM_WRITEV => {
+                self.process_vm_rw(task, args, number == nr::PROCESS_VM_WRITEV)?
             }
             nr::MPROTECT => {
                 task.memory.borrow_mut().protect(a, b, c)?;
@@ -2816,6 +3033,266 @@ impl Scheduler {
         data[8..].copy_from_slice(&frac.to_le_bytes());
         task.memory.borrow().write(address, &data)
     }
+
+    fn ioprio_set(&mut self, current: &mut Task, which: i32, who: i32, raw: i32) -> Result<()> {
+        if !matches!(which, 1..=3) {
+            return Err(EINVAL);
+        }
+        if who < 0 {
+            return Err(ESRCH);
+        }
+        let class = raw >> 13;
+        let data = raw & 0x1fff;
+        match class {
+            0 => {
+                if data != 0 {
+                    return Err(EINVAL);
+                }
+            }
+            1 => {
+                if current.creds.euid != 0 {
+                    return Err(EPERM);
+                }
+                if !(0..=7).contains(&data) {
+                    return Err(EINVAL);
+                }
+            }
+            2 => {
+                if !(0..=7).contains(&data) {
+                    return Err(EINVAL);
+                }
+            }
+            3 => {}
+            _ => return Err(EINVAL),
+        }
+        let prio = raw as u16;
+        let caller_euid = current.creds.euid;
+        let caller_uid = current.creds.uid;
+        let caller_group = current.group;
+        let mut err = ESRCH;
+        let mut apply = |target: &mut Task| {
+            if err == ESRCH {
+                err = 0;
+            }
+            if caller_euid != 0 && target.creds.uid != caller_euid && target.creds.uid != caller_uid
+            {
+                err = EPERM;
+                return;
+            }
+            target.ioprio = prio;
+        };
+        match which {
+            1 => {
+                if who == 0 || who == current.pid as i32 {
+                    apply(current);
+                } else {
+                    for t in self
+                        .ready
+                        .iter_mut()
+                        .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                    {
+                        if t.pid as i32 == who {
+                            apply(t);
+                            break;
+                        }
+                    }
+                }
+            }
+            2 => {
+                let pgrp = if who == 0 { caller_group } else { who as usize };
+                if current.group == pgrp {
+                    apply(current);
+                }
+                for t in self
+                    .ready
+                    .iter_mut()
+                    .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                {
+                    if t.group == pgrp {
+                        apply(t);
+                    }
+                }
+            }
+            3 => {
+                let uid = if who == 0 { caller_uid } else { who as u32 };
+                if current.creds.uid == uid {
+                    apply(current);
+                }
+                for t in self
+                    .ready
+                    .iter_mut()
+                    .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                {
+                    if t.creds.uid == uid {
+                        apply(t);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        if err == 0 { Ok(()) } else { Err(err) }
+    }
+
+    fn ioprio_get(&self, current: &Task, which: i32, who: i32) -> Result<usize> {
+        const IOPRIO_DEFAULT: u16 = (2 << 13) | 4;
+        if !matches!(which, 1..=3) {
+            return Err(EINVAL);
+        }
+        if who < 0 {
+            return Err(ESRCH);
+        }
+        let norm = |p: u16| if (p >> 13) == 0 { IOPRIO_DEFAULT } else { p };
+        let mut best: Option<u16> = None;
+        let mut consider = |t: &Task| {
+            best = Some(match best {
+                None => t.ioprio,
+                Some(prev) => norm(prev).min(norm(t.ioprio)),
+            });
+        };
+        match which {
+            1 => {
+                let target = self.find_task(current, who)?;
+                consider(target);
+            }
+            2 => {
+                let pgrp = if who == 0 {
+                    current.group
+                } else {
+                    who as usize
+                };
+                if current.group == pgrp {
+                    consider(current);
+                }
+                for t in self.live() {
+                    if t.group == pgrp {
+                        consider(t);
+                    }
+                }
+            }
+            3 => {
+                let uid = if who == 0 {
+                    current.creds.uid
+                } else {
+                    who as u32
+                };
+                if current.creds.uid == uid {
+                    consider(current);
+                }
+                for t in self.live() {
+                    if t.creds.uid == uid {
+                        consider(t);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        best.map(usize::from).ok_or(ESRCH)
+    }
+
+    fn process_vm_rw(&self, task: &Task, args: [usize; 6], write: bool) -> Result<usize> {
+        let [pid_raw, local_ptr, liovcnt, remote_ptr, riovcnt, flags] = args;
+        if flags != 0 {
+            return Err(EINVAL);
+        }
+        let (local_vecs, remote_vecs) = {
+            let mem = task.memory.borrow();
+            let l = read_iovecs(&mem, local_ptr, liovcnt)?;
+            let r = read_iovecs(&mem, remote_ptr, riovcnt)?;
+            (l, r)
+        };
+        let total = |vecs: &[(usize, usize)]| {
+            vecs.iter().try_fold(0usize, |n, &(_, size)| {
+                n.checked_add(size)
+                    .filter(|v| *v <= isize::MAX as usize)
+                    .ok_or(EINVAL)
+            })
+        };
+        let local_total = total(&local_vecs)?;
+        let remote_total = total(&remote_vecs)?;
+        let limit = local_total.min(remote_total);
+        if limit == 0 {
+            return Ok(0);
+        }
+        let pid = pid_raw as i32;
+        if pid <= 0 {
+            return Err(ESRCH);
+        }
+        let target = if pid == task.pid as i32 {
+            task
+        } else {
+            self.live().find(|t| t.pid as i32 == pid).ok_or(ESRCH)?
+        };
+        if target.tgid != task.tgid && task.creds.euid != 0 {
+            let tc = &target.creds;
+            let same_real = target.dumpable == 1
+                && [tc.uid, tc.euid, tc.suid] == [task.creds.uid; 3]
+                && [tc.gid, tc.egid, tc.sgid] == [task.creds.gid; 3];
+            if !same_real {
+                return Err(EPERM);
+            }
+        }
+        let mut buf = io_buffer(limit.min(PIPE_BUF))?;
+        let local_mem = task.memory.borrow();
+        let remote_mem = if Rc::ptr_eq(&task.memory, &target.memory) {
+            None
+        } else {
+            Some(target.memory.borrow())
+        };
+        let rmem: &Memory = remote_mem.as_deref().unwrap_or(&local_mem);
+        let (mut li, mut lo) = (0usize, 0usize);
+        let (mut ri, mut ro) = (0usize, 0usize);
+        let mut done = 0usize;
+        while done < limit {
+            while li < local_vecs.len() && lo == local_vecs[li].1 {
+                li += 1;
+                lo = 0;
+            }
+            while ri < remote_vecs.len() && ro == remote_vecs[ri].1 {
+                ri += 1;
+                ro = 0;
+            }
+            if li >= local_vecs.len() || ri >= remote_vecs.len() {
+                break;
+            }
+            let l_addr = match local_vecs[li].0.checked_add(lo) {
+                Some(a) => a,
+                None if done > 0 => return Ok(done),
+                None => return Err(EFAULT),
+            };
+            let r_addr = match remote_vecs[ri].0.checked_add(ro) {
+                Some(a) => a,
+                None if done > 0 => return Ok(done),
+                None => return Err(EFAULT),
+            };
+            let page_rem = |addr: usize| crate::mm::PAGE_SIZE - (addr & (crate::mm::PAGE_SIZE - 1));
+            let n = (local_vecs[li].1 - lo)
+                .min(remote_vecs[ri].1 - ro)
+                .min(buf.len())
+                .min(limit - done)
+                .min(page_rem(l_addr))
+                .min(page_rem(r_addr));
+            let step = (|| {
+                if write {
+                    local_mem.read(l_addr, &mut buf[..n])?;
+                    rmem.write(r_addr, &buf[..n])?;
+                } else {
+                    rmem.read(r_addr, &mut buf[..n])?;
+                    local_mem.write(l_addr, &buf[..n])?;
+                }
+                Ok(())
+            })();
+            match step {
+                Ok(()) => {
+                    done += n;
+                    lo += n;
+                    ro += n;
+                }
+                Err(_) if done > 0 => return Ok(done),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
 }
 
 struct SchedUpdate {
@@ -2920,8 +3397,19 @@ fn check_fsize_truncate(
     Ok(())
 }
 
-fn write_offset(file: &OpenFile, node: &crate::fs::OpenFileDescription) -> Result<u64> {
-    if file.flags() & 0x400 != 0 {
+#[derive(Clone, Copy)]
+struct IoOpts {
+    write: bool,
+    vectored: bool,
+    append: bool,
+}
+
+fn write_offset(
+    file: &OpenFile,
+    node: &crate::fs::OpenFileDescription,
+    append: bool,
+) -> Result<u64> {
+    if append || file.flags() & 0x400 != 0 {
         Ok(node.stat().map_err(FsError::to_errno)?.size)
     } else {
         Ok(node.offset())
@@ -2934,8 +3422,9 @@ fn pio(
     file: &Rc<OpenFile>,
     vectors: &[(usize, usize)],
     mut offset: u64,
-    write: bool,
+    opts: IoOpts,
 ) -> Result<Action> {
+    let write = opts.write;
     if file.is_eventfd() && ((write && !file.can_write()) || (!write && !file.can_read())) {
         return Err(EBADF);
     }
@@ -2962,7 +3451,7 @@ fn pio(
             .filter(|v| *v <= isize::MAX as usize)
             .ok_or(EINVAL)
     })?;
-    if write && mapped_file && file.flags() & 0x400 != 0 {
+    if write && mapped_file && (opts.append || file.flags() & 0x400 != 0) {
         offset = node.stat().map_err(FsError::to_errno)?.size;
     }
     let max_len = if write && mapped_file {
@@ -3028,10 +3517,11 @@ fn io(
     task: &mut Task,
     fd: usize,
     vectors: Cow<'_, [(usize, usize)]>,
-    write: bool,
-    vectored: bool,
-    frequency: u64,
+    opts: IoOpts,
 ) -> Result<Action> {
+    let write = opts.write;
+    let vectored = opts.vectored;
+    let frequency = scheduler.timer.frequency;
     let file = task.fds.get(fd)?;
     let len = vectors.iter().try_fold(0usize, |n, &(_, size)| {
         n.checked_add(size)
@@ -3048,7 +3538,7 @@ fn io(
             return Err(EBADF);
         }
         let max_len = if write && mapped_file && len != 0 {
-            clamp_fsize_write(task, write_offset(&file, node)?, len)?
+            clamp_fsize_write(task, write_offset(&file, node, opts.append)?, len)?
         } else {
             len
         };
@@ -3063,7 +3553,7 @@ fn io(
                     let at = base.checked_add(pos).ok_or(EFAULT)?;
                     if write {
                         mem.read(at, &mut buf[..n])?;
-                        let got = file.write(&buf[..n])?;
+                        let got = file.write_with_append(&buf[..n], opts.append)?;
                         if mapped_file {
                             task.files.mappings.wrote(
                                 node,
@@ -3114,12 +3604,12 @@ fn io(
         };
         return Pending::Write(op).start(task, frequency);
     }
-    if file.is_eventfd() || file.is_timerfd() {
+    if file.is_eventfd() || file.is_timerfd() || file.is_signalfd() {
         if file.is_eventfd() && ((write && !file.can_write()) || (!write && !file.can_read())) {
             return Err(EBADF);
         }
         if write {
-            if file.is_timerfd() {
+            if file.is_timerfd() || file.is_signalfd() {
                 return Err(EINVAL);
             }
             let op = EventFdWrite {
@@ -3223,6 +3713,9 @@ impl FdRead {
         if self.vectored && self.total == 0 {
             return Ok(Some(0));
         }
+        if self.file.is_signalfd() {
+            return self.advance_signalfd(task, nonblocking);
+        }
         if self.total < 8 {
             return Err(EINVAL);
         }
@@ -3270,6 +3763,84 @@ impl FdRead {
         }
         Ok(Some(copied))
     }
+
+    fn advance_signalfd(&mut self, task: &mut Task, nonblocking: bool) -> Result<Option<usize>> {
+        const ENTRY: usize = abi::SignalfdSiginfo::SIZE;
+        if self.total < ENTRY {
+            return Err(EINVAL);
+        }
+        let mask = self.file.signalfd()?.borrow().mask;
+        let mut done = 0usize;
+        while self.total - done >= ENTRY {
+            if task.pending_mask() & mask == 0 {
+                break;
+            }
+            if let Err(e) = check_iovecs_slice(&task.memory.borrow(), &self.vectors, done, ENTRY) {
+                return if done > 0 { Ok(Some(done)) } else { Err(e) };
+            }
+            let Some(info) = task.take_matching(mask) else {
+                break;
+            };
+            let raw = info.to_signalfd_siginfo().to_bytes();
+            write_iovecs_slice(&task.memory.borrow(), &self.vectors, done, &raw)?;
+            done += ENTRY;
+            self.progress += ENTRY;
+        }
+        if done > 0 {
+            Ok(Some(done))
+        } else if nonblocking {
+            Err(EAGAIN)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn check_iovecs_slice(
+    mem: &Memory,
+    vectors: &[(usize, usize)],
+    mut skip: usize,
+    mut need: usize,
+) -> Result<()> {
+    for &(addr, size) in vectors {
+        if need == 0 {
+            break;
+        }
+        if skip >= size {
+            skip -= size;
+            continue;
+        }
+        let take = (size - skip).min(need);
+        let at = addr.checked_add(skip).ok_or(EFAULT)?;
+        mem.check(at, take, true)?;
+        skip = 0;
+        need -= take;
+    }
+    Ok(())
+}
+
+fn write_iovecs_slice(
+    mem: &Memory,
+    vectors: &[(usize, usize)],
+    mut skip: usize,
+    data: &[u8],
+) -> Result<()> {
+    let mut off = 0usize;
+    for &(addr, size) in vectors {
+        if off == data.len() {
+            break;
+        }
+        if skip >= size {
+            skip -= size;
+            continue;
+        }
+        let take = (size - skip).min(data.len() - off);
+        let at = addr.checked_add(skip).ok_or(EFAULT)?;
+        mem.write(at, &data[off..off + take])?;
+        skip = 0;
+        off += take;
+    }
+    Ok(())
 }
 
 /// eventfd 逐段 8 字节写入（对齐 Linux `do_loop_readv_writev` + `eventfd_write`），
@@ -3498,6 +4069,61 @@ impl PipeWrite {
         if self.total == 0 {
             return Ok(Some(0));
         }
+        let nonblocking = self.file.flags() & NONBLOCK != 0;
+        if self.file.flags() & super::fd::DIRECT != 0 {
+            while self.written < self.total {
+                let space = match self.file.pipe_space().expect("pipe writer") {
+                    Ok(n) => n,
+                    Err(e) => {
+                        task.queue_thread_signal(super::signal::Info::kernel(
+                            super::SIGPIPE as usize,
+                        ))?;
+                        return self.partial_or_error(e);
+                    }
+                };
+                let target = (self.total - self.written).min(PIPE_BUF);
+                if space < target {
+                    return if nonblocking {
+                        self.partial_or_error(EAGAIN)
+                    } else {
+                        Ok(None)
+                    };
+                }
+                let mut buf = match io_buffer(target) {
+                    Ok(buf) => buf,
+                    Err(e) => return self.partial_or_error(e),
+                };
+                let mut n = 0;
+                let mem = task.memory.borrow();
+                while n < target {
+                    let (base, len) = self.vectors[self.index];
+                    if self.offset == len {
+                        self.index += 1;
+                        self.offset = 0;
+                        continue;
+                    }
+                    let copied = base
+                        .checked_add(self.offset)
+                        .ok_or(EFAULT)
+                        .and_then(|addr| {
+                            let size = (len - self.offset)
+                                .min(target - n)
+                                .min(crate::mm::PAGE_SIZE - addr % crate::mm::PAGE_SIZE);
+                            mem.read(addr, &mut buf[n..n + size])?;
+                            Ok(size)
+                        });
+                    match copied {
+                        Ok(size) => {
+                            n += size;
+                            self.offset += size;
+                        }
+                        Err(e) => return self.partial_or_error(e),
+                    }
+                }
+                self.written += self.file.write(&buf[..n])?;
+            }
+            return Ok(Some(self.written));
+        }
         let space = match self.file.pipe_space().expect("pipe writer") {
             Ok(n) => n,
             Err(e) => {
@@ -3505,7 +4131,6 @@ impl PipeWrite {
                 return self.partial_or_error(e);
             }
         };
-        let nonblocking = self.file.flags() & NONBLOCK != 0;
         let atomic = self.total <= PIPE_BUF;
         if space == 0 || (atomic && space < self.total) {
             return if nonblocking {
@@ -4513,7 +5138,7 @@ fn copy_between_fds(
         {
             let offset = match off_out {
                 Some(offset) => offset,
-                None => write_offset(&dst, node)?,
+                None => write_offset(&dst, node, false)?,
             };
             if total > 0 && offset >= fsize_limit(task) {
                 if operation == FileCopy::Sendfile {
@@ -4902,7 +5527,7 @@ fn handle_splice(
         {
             let offset = match off_out {
                 Some(offset) => offset,
-                None => write_offset(&dst, dst_node)?,
+                None => write_offset(&dst, dst_node, false)?,
             };
             if total > 0 && offset >= fsize_limit(task) {
                 if !src.is_pipe() && off_in.is_none() {
