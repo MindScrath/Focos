@@ -103,10 +103,25 @@ impl FileLocks {
                 end,
             });
         }
-        if next.is_empty() {
+        // 合并同一进程、同类型的相邻/重叠锁区间，并按起始偏移升序排列以对齐 Linux F_GETLK 语义。
+        next.sort_by_key(|l| (l.pid, l.start, l.end, l.write));
+        let mut merged: Vec<RecordLock> = Vec::with_capacity(next.len());
+        for l in next {
+            if let Some(last) = merged.last_mut()
+                && last.pid == l.pid
+                && last.write == l.write
+                && last.end.saturating_add(1) >= l.start
+            {
+                last.end = last.end.max(l.end);
+            } else {
+                merged.push(l);
+            }
+        }
+        merged.sort_by_key(|l| (l.start, l.end, l.pid, l.write));
+        if merged.is_empty() {
             map.remove(&key);
         } else {
-            *list = next;
+            *list = merged;
         }
         Ok(())
     }

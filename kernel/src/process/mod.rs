@@ -99,7 +99,7 @@ struct FsContext {
     umask: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Creds {
     pub uid: u32,
     pub euid: u32,
@@ -110,9 +110,49 @@ pub(super) struct Creds {
     pub sgid: u32,
     pub fsgid: u32,
     pub groups: Arc<[u32]>,
+    pub cap_effective: u64,
+    pub cap_permitted: u64,
+    pub cap_inheritable: u64,
+    pub cap_bset: u64,
+    pub securebits: u32,
+}
+
+impl Default for Creds {
+    fn default() -> Self {
+        Self {
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            fsuid: 0,
+            gid: 0,
+            egid: 0,
+            sgid: 0,
+            fsgid: 0,
+            groups: Arc::default(),
+            cap_effective: abi::CAP_FULL_SET,
+            cap_permitted: abi::CAP_FULL_SET,
+            cap_inheritable: 0,
+            cap_bset: abi::CAP_FULL_SET,
+            securebits: 0,
+        }
+    }
 }
 
 impl Creds {
+    pub(super) fn on_uid_change(&mut self, old_uid: u32, old_euid: u32, old_suid: u32) {
+        if (old_uid == 0 || old_euid == 0 || old_suid == 0)
+            && self.uid != 0
+            && self.euid != 0
+            && self.suid != 0
+        {
+            self.cap_permitted = 0;
+            self.cap_effective = 0;
+        } else if old_euid == 0 && self.euid != 0 {
+            self.cap_effective = 0;
+        } else if old_euid != 0 && self.euid == 0 {
+            self.cap_effective = self.cap_permitted;
+        }
+    }
     fn fs_creds(&self) -> FsCreds {
         FsCreds {
             uid: self.fsuid,
@@ -143,6 +183,13 @@ impl Creds {
         creds.sgid = creds.egid;
         creds.fsuid = creds.euid;
         creds.fsgid = creds.egid;
+        if creds.euid == 0 {
+            creds.cap_permitted = abi::CAP_FULL_SET & creds.cap_bset;
+            creds.cap_effective = creds.cap_permitted;
+        } else if creds.uid != 0 {
+            creds.cap_permitted = 0;
+            creds.cap_effective = 0;
+        }
         let readable = creds.fs_creds().check_access(meta, MAY_READ).is_ok();
         let dumpable = u8::from(creds.euid == creds.uid && creds.egid == creds.gid && readable);
         (creds, dumpable)
@@ -193,6 +240,7 @@ struct Task {
     pdeathsig: i32,
     dumpable: u8,
     no_new_privs: bool,
+    io_context: Rc<()>,
     sem_undo_id: Rc<usize>,
     usage: Usage,
     children_usage: Usage,
@@ -615,6 +663,26 @@ impl Scheduler {
         while i < self.blocked.len() {
             let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&self.blocked[i].0);
             let group_mask = self.group_blocked_mask(self.blocked[i].0.tgid, running.as_deref());
+            let child_ready = if let Wait::Child(wanted) = self.blocked[i].1 {
+                let (parent_pid, parent_group) = (self.blocked[i].0.tgid, self.blocked[i].0.group);
+                let matches = |parent, pid, group, signal| {
+                    parent == parent_pid && wanted.matches(pid, group, signal, parent_group)
+                };
+                let mut children = self
+                    .live()
+                    .chain(running.as_deref())
+                    .filter(|t| matches(t.parent, t.tgid, t.group, t.exit_signal))
+                    .peekable();
+                (wanted.exited
+                    && self
+                        .zombies
+                        .iter()
+                        .any(|z| matches(z.parent, z.pid, z.group, z.exit_signal)))
+                    || children.peek().is_none()
+                    || children.any(|t| wanted.job_status(t).is_some())
+            } else {
+                false
+            };
             let (task, wait) = &mut self.blocked[i];
             task.sync_memory_limits();
             let more = task.update_timer(proc_ns, thread_ns, group_mask);
@@ -633,10 +701,13 @@ impl Scheduler {
             let stopped = task.group_signals.borrow().stopped;
             let interrupt = !stopped
                 && !wanted_signal
+                && !child_ready
                 && !matches!(wait, Wait::Vfork(_) | Wait::Stopped)
                 && task.next_signal().is_some();
             let ready = if stopped {
                 false
+            } else if child_ready {
+                true
             } else if interrupt {
                 task.claim_interrupt();
                 task.interrupt_wait(wait, self.timer.frequency);
@@ -828,24 +899,7 @@ impl Scheduler {
                             }
                         }
                     }
-                    Wait::Child(wanted) => {
-                        let (parent_pid, parent_group, wanted) = (task.tgid, task.group, *wanted);
-                        let matches = |parent, pid, group, signal| {
-                            parent == parent_pid && wanted.matches(pid, group, signal, parent_group)
-                        };
-                        let mut children = self
-                            .live()
-                            .chain(running.as_deref())
-                            .filter(|t| matches(t.parent, t.tgid, t.group, t.exit_signal))
-                            .peekable();
-                        (wanted.exited
-                            && self
-                                .zombies
-                                .iter()
-                                .any(|z| matches(z.parent, z.pid, z.group, z.exit_signal)))
-                            || children.peek().is_none()
-                            || children.any(|t| wanted.job_status(t).is_some())
-                    }
+                    Wait::Child(_) => child_ready,
                     Wait::Vfork(_) => false,
                 }
             };
@@ -897,7 +951,8 @@ impl Scheduler {
                 task.sched_deadline_params,
             )
         };
-        let [flags, sp, parent_tid, tls, child_tid, _] = args;
+        let [raw_flags, sp, parent_tid, tls, child_tid, _] = args;
+        let flags = raw_flags as u32 as usize;
         const VFORK_VM: usize = abi::CLONE_VFORK | abi::CLONE_VM;
         const SETTLS: usize = 0x0008_0000;
         const PARENT_SETTID: usize = 0x0010_0000;
@@ -924,6 +979,7 @@ impl Scheduler {
                 | abi::CLONE_FS
                 | abi::CLONE_FILES
                 | abi::CLONE_NEWNS
+                | abi::CLONE_IO
                 | SIGHAND
                 | THREAD
                 | SYSVSEM
@@ -932,7 +988,7 @@ impl Scheduler {
             || new_mount_ns && flags & abi::CLONE_FS != 0
             || (vf || sighand) && !vm
             || thread && (!sighand || vf || exit_signal != 0)
-            || !matches!(exit_signal, 0 | SIGCHLD)
+            || exit_signal > 64
         {
             return Err(EINVAL);
         }
@@ -1081,6 +1137,11 @@ impl Scheduler {
             pdeathsig: 0,
             dumpable: task.dumpable,
             no_new_privs: task.no_new_privs,
+            io_context: if flags & abi::CLONE_IO != 0 {
+                task.io_context.clone()
+            } else {
+                Rc::new(())
+            },
             sem_undo_id: if flags & SYSVSEM != 0 {
                 task.sem_undo_id.clone()
             } else {
@@ -1455,12 +1516,15 @@ impl Scheduler {
             }
             true
         });
-        if task.exit_signal == SIGCHLD
+        if task.exit_signal != 0
             && let Some(parent) = self.live().find(|t| t.tgid == task.parent)
         {
-            parent
-                .queue_group_signal(signal::Info::child(task.tgid, status))
-                .expect("standard SIGCHLD");
+            let info = if task.exit_signal == SIGCHLD {
+                signal::Info::child(task.tgid, status)
+            } else {
+                signal::Info::kernel(task.exit_signal)
+            };
+            let _ = parent.queue_group_signal(info);
         }
         if task.exit_signal == SIGCHLD
             && self
@@ -1968,6 +2032,7 @@ pub unsafe fn run(
         pdeathsig: 0,
         dumpable,
         no_new_privs: false,
+        io_context: Rc::new(()),
         sem_undo_id: Rc::new(1),
         usage: Usage::default(),
         children_usage: Usage::default(),

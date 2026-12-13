@@ -238,8 +238,8 @@ impl FileMappings {
             }
             if let Err(e) = p.flush() {
                 result = Err(e);
-                return true;
             }
+            // 无任何映射引用时必须释放该页，避免回写失败（如 ENOSPC）导致永久页帧/堆泄漏并连坐后续进程。
             false
         });
         result

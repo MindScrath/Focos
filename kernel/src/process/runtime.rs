@@ -7,10 +7,10 @@ use rand_chacha::{
     ChaCha20Rng,
     rand_core::{RngCore, SeedableRng},
 };
-use spin::{Mutex, Once};
+use spin::Mutex;
 
 static ENTROPY: Mutex<Option<ChaCha20Rng>> = Mutex::new(None);
-static WALL_CLOCK: Once<(u64, u64, u64)> = Once::new();
+static WALL_CLOCK: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
 pub(super) const RUNNING: &str = "R (running)";
 pub(super) const SLEEPING: &str = "S (sleeping)";
 pub(super) const STOPPED: &str = "T (stopped)";
@@ -412,7 +412,10 @@ pub fn init(seed: Option<[u8; 32]>, realtime: Option<(u64, u64)>, frequency: u64
     CLOCK_FREQ.store(frequency.max(1), Ordering::Relaxed);
     *ENTROPY.lock() = seed.map(ChaCha20Rng::from_seed);
     if let Some((epoch, ticks)) = realtime {
-        WALL_CLOCK.call_once(|| (epoch, ticks, frequency));
+        let mut guard = WALL_CLOCK.lock();
+        if guard.is_none() {
+            *guard = Some((epoch, ticks, frequency));
+        }
     }
 }
 
@@ -458,8 +461,14 @@ pub fn startup_bytes() -> [u8; 16] {
 }
 
 pub fn realtime_ns() -> Option<u64> {
-    let &(epoch, start, freq) = WALL_CLOCK.get()?;
+    let (epoch, start, freq) = (*WALL_CLOCK.lock())?;
     let elapsed = u128::from(crate::hal::read_time().saturating_sub(start)) * 1_000_000_000
         / u128::from(freq);
     epoch.checked_add(u64::try_from(elapsed).ok()?)
+}
+
+pub fn set_realtime_ns(ns: u64) {
+    let ticks = crate::hal::read_time();
+    let freq = timer_freq();
+    *WALL_CLOCK.lock() = Some((ns, ticks, freq));
 }

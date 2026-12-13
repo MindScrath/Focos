@@ -484,6 +484,14 @@ impl Epoll {
         Ok(out)
     }
 
+    pub fn find_target_ptr(&self, tfd: usize, toff: usize) -> Option<usize> {
+        self.entries
+            .iter()
+            .filter(|&(&(_, fd), entry)| fd == tfd && entry.target.strong_count() > 0)
+            .nth(toff)
+            .map(|(&(ptr, _), _)| ptr)
+    }
+
     pub fn has_ready(&self, depth: usize) -> bool {
         if depth >= EPOLL_MAX_DEPTH {
             return false;
@@ -722,6 +730,7 @@ impl OpenFile {
     pub fn socket(&self) -> Result<&Rc<crate::net::Socket>> {
         match &self.kind {
             Kind::Socket { socket, .. } => Ok(socket),
+            Kind::PathOnly(_) | Kind::NonVfsPath(_) => Err(EBADF),
             _ => Err(ENOTSOCK),
         }
     }
@@ -1416,6 +1425,9 @@ impl Fds {
             table: Rc::new(RefCell::new(self.table.borrow().clone())),
             nofile: Rc::new(Cell::new(self.nofile.get())),
         }
+    }
+    pub fn table_ptr(&self) -> usize {
+        Rc::as_ptr(&self.table) as usize
     }
     pub fn nofile_limit(&self) -> &Cell<[usize; 2]> {
         &self.nofile

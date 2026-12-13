@@ -758,6 +758,41 @@ impl Scheduler {
                     task.memory.borrow().write(b, &task.comm)?;
                     0
                 }
+                23 => {
+                    // PR_CAPBSET_READ
+                    if b > 40 {
+                        return Err(EINVAL);
+                    }
+                    usize::from((task.creds.cap_bset >> b) & 1 != 0)
+                }
+                24 => {
+                    // PR_CAPBSET_DROP
+                    if task.creds.cap_effective & abi::CAP_SETPCAP == 0 {
+                        return Err(EPERM);
+                    }
+                    if b > 40 {
+                        return Err(EINVAL);
+                    }
+                    task.creds.cap_bset &= !(1u64 << b);
+                    0
+                }
+                27 => task.creds.securebits as usize, // PR_GET_SECUREBITS
+                28 => {
+                    // PR_SET_SECUREBITS
+                    if task.creds.cap_effective & abi::CAP_SETPCAP == 0 {
+                        return Err(EPERM);
+                    }
+                    if b & !0x3ff != 0 {
+                        return Err(EINVAL);
+                    }
+                    let locked_mask = (task.creds.securebits & 0x2aa) >> 1;
+                    let locked_bits = (task.creds.securebits & 0x2aa) | locked_mask;
+                    if (b as u32 ^ task.creds.securebits) & locked_bits != 0 {
+                        return Err(EPERM);
+                    }
+                    task.creds.securebits = b as u32;
+                    0
+                }
                 38 => {
                     // PR_SET_NO_NEW_PRIVS
                     if b != 1 || c != 0 || d != 0 || e != 0 {
@@ -766,7 +801,13 @@ impl Scheduler {
                     task.no_new_privs = true;
                     0
                 }
-                39 => usize::from(task.no_new_privs), // PR_GET_NO_NEW_PRIVS
+                39 => {
+                    // PR_GET_NO_NEW_PRIVS
+                    if b != 0 || c != 0 || d != 0 || e != 0 {
+                        return Err(EINVAL);
+                    }
+                    usize::from(task.no_new_privs)
+                }
                 _ => return Err(EINVAL),
             },
             nr::SYSINFO => {
@@ -1176,6 +1217,14 @@ impl Scheduler {
             }
             nr::EXIT => return Ok(Action::ExitThread(((a as i32) & 255) << 8)),
             nr::EXIT_GROUP => return Ok(Action::Exit(((a as i32) & 255) << 8)),
+            nr::CAPGET => {
+                self.capget(task, a, b)?;
+                0
+            }
+            nr::CAPSET => {
+                self.capset(task, a, b)?;
+                0
+            }
             nr::SET_TID_ADDRESS => {
                 task.clear_tid = a;
                 task.pid
@@ -1194,6 +1243,21 @@ impl Scheduler {
                 let until =
                     hal::read_time().saturating_add(u64::try_from(ticks).map_err(|_| EINVAL)?);
                 return Ok(Action::Block(Wait::Until(until, b)));
+            }
+            nr::CLOCK_SETTIME => {
+                let clk = a as i32;
+                if clk != 0 {
+                    return Err(EINVAL);
+                }
+                let mut raw = [0u8; abi::Timespec::SIZE];
+                task.memory.borrow().read(b, &mut raw)?;
+                let ts = abi::Timespec::from_bytes(&raw);
+                let ns = ts.checked_nonneg_ns().ok_or(EINVAL)?;
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
+                super::runtime::set_realtime_ns(ns);
+                0
             }
             nr::CLOCK_GETTIME => {
                 let clk = a as i32;
@@ -1755,6 +1819,7 @@ impl Scheduler {
                 if id == u32::MAX {
                     return Err(EINVAL);
                 }
+                let (ou, oe, os) = (task.creds.uid, task.creds.euid, task.creds.suid);
                 if task.creds.euid == 0 {
                     task.creds.uid = id;
                     task.creds.euid = id;
@@ -1765,6 +1830,7 @@ impl Scheduler {
                     return Err(EPERM);
                 }
                 task.creds.fsuid = task.creds.euid;
+                task.creds.on_uid_change(ou, oe, os);
                 0
             }
             nr::SETGID => {
@@ -1805,6 +1871,7 @@ impl Scheduler {
                     task.creds.suid = task.creds.euid;
                 }
                 task.creds.fsuid = task.creds.euid;
+                task.creds.on_uid_change(old_uid, old_euid, old_suid);
                 0
             }
             nr::SETREGID => {
@@ -1847,6 +1914,7 @@ impl Scheduler {
                     task.creds.suid = suid;
                 }
                 task.creds.fsuid = task.creds.euid;
+                task.creds.on_uid_change(ou, oe, os);
                 0
             }
             nr::SETRESGID => {
@@ -2149,7 +2217,7 @@ impl Scheduler {
                     mem.take_detached_shm()
                 };
                 task.files.shm.release_ids(&detached, task.tgid);
-                task.files.mappings.reap()?;
+                let _ = task.files.mappings.reap();
                 0
             }
             nr::MREMAP => {
@@ -2193,6 +2261,9 @@ impl Scheduler {
                 0
             }
             nr::CLONE => return self.fork(task, args),
+            nr::CLONE3 => return self.clone3(task, a, b),
+            nr::KCMP => self.kcmp(task, args)?,
+            nr::MEMBARRIER => self.membarrier(task, a as i32, b as u32)?,
             nr::EXECVE => {
                 let mem = task.memory.borrow();
                 let mut path = task.path((-100isize) as usize, &mem.string(a, 4096)?)?;
@@ -2815,6 +2886,297 @@ impl Scheduler {
         let frac = (u128::from(ticks % freq) * u128::from(unit) / u128::from(freq)) as u64;
         data[8..].copy_from_slice(&frac.to_le_bytes());
         task.memory.borrow().write(address, &data)
+    }
+
+    fn capget(&self, task: &Task, hdr_ptr: usize, data_ptr: usize) -> Result<()> {
+        let mem = task.memory.borrow();
+        let mut raw_hdr = [0u8; abi::CapUserHeader::SIZE];
+        mem.read(hdr_ptr, &mut raw_hdr)?;
+        let hdr = abi::CapUserHeader::from_bytes(&raw_hdr);
+        let tocopy = match hdr.version {
+            abi::LINUX_CAPABILITY_VERSION_1 => 1usize,
+            abi::LINUX_CAPABILITY_VERSION_2 | abi::LINUX_CAPABILITY_VERSION_3 => 2usize,
+            _ => {
+                mem.write(hdr_ptr, &abi::LINUX_CAPABILITY_VERSION_3.to_le_bytes())?;
+                return if data_ptr == 0 { Ok(()) } else { Err(EINVAL) };
+            }
+        };
+        if data_ptr == 0 {
+            return Ok(());
+        }
+        if hdr.pid < 0 {
+            return Err(EINVAL);
+        }
+        let target = if hdr.pid == 0 || hdr.pid == task.pid as i32 {
+            task
+        } else {
+            self.live().find(|t| t.pid as i32 == hdr.pid).ok_or(ESRCH)?
+        };
+        let words = [
+            abi::CapUserData {
+                effective: target.creds.cap_effective as u32,
+                permitted: target.creds.cap_permitted as u32,
+                inheritable: target.creds.cap_inheritable as u32,
+            },
+            abi::CapUserData {
+                effective: (target.creds.cap_effective >> 32) as u32,
+                permitted: (target.creds.cap_permitted >> 32) as u32,
+                inheritable: (target.creds.cap_inheritable >> 32) as u32,
+            },
+        ];
+        for (i, item) in words.iter().take(tocopy).enumerate() {
+            let at = data_ptr
+                .checked_add(i * abi::CapUserData::SIZE)
+                .ok_or(EFAULT)?;
+            mem.write(at, &item.to_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn capset(&self, task: &mut Task, hdr_ptr: usize, data_ptr: usize) -> Result<()> {
+        let mem = task.memory.borrow();
+        let mut raw_hdr = [0u8; abi::CapUserHeader::SIZE];
+        mem.read(hdr_ptr, &mut raw_hdr)?;
+        let hdr = abi::CapUserHeader::from_bytes(&raw_hdr);
+        let tocopy = match hdr.version {
+            abi::LINUX_CAPABILITY_VERSION_1 => 1usize,
+            abi::LINUX_CAPABILITY_VERSION_2 | abi::LINUX_CAPABILITY_VERSION_3 => 2usize,
+            _ => {
+                mem.write(hdr_ptr, &abi::LINUX_CAPABILITY_VERSION_3.to_le_bytes())?;
+                return Err(EINVAL);
+            }
+        };
+        if hdr.pid != 0 && hdr.pid != task.pid as i32 {
+            return Err(EPERM);
+        }
+        if data_ptr == 0 {
+            return Err(EFAULT);
+        }
+        let mut words = [abi::CapUserData::default(); 2];
+        for (i, slot) in words.iter_mut().take(tocopy).enumerate() {
+            let mut raw = [0u8; abi::CapUserData::SIZE];
+            let at = data_ptr
+                .checked_add(i * abi::CapUserData::SIZE)
+                .ok_or(EFAULT)?;
+            mem.read(at, &mut raw)?;
+            *slot = abi::CapUserData::from_bytes(&raw);
+        }
+        let combine =
+            |lo: u32, hi: u32| (u64::from(lo) | (u64::from(hi) << 32)) & abi::CAP_FULL_SET;
+        let new_eff = combine(words[0].effective, words[1].effective);
+        let new_prm = combine(words[0].permitted, words[1].permitted);
+        let new_inh = combine(words[0].inheritable, words[1].inheritable);
+        let old_eff = task.creds.cap_effective;
+        let old_prm = task.creds.cap_permitted;
+        let old_inh = task.creds.cap_inheritable;
+        let old_bset = task.creds.cap_bset;
+        // 对齐 Linux cap_capset：无 CAP_SETPCAP 时 pI 不可超出 old_pI | old_pP；始终不可超出 old_pI | bset；pP 不可超出 old_pP；pE 不可超出 new_pP。
+        if old_eff & abi::CAP_SETPCAP == 0 && new_inh & !(old_inh | old_prm) != 0 {
+            return Err(EPERM);
+        }
+        if new_inh & !(old_inh | old_bset) != 0 {
+            return Err(EPERM);
+        }
+        if new_prm & !old_prm != 0 || new_eff & !new_prm != 0 {
+            return Err(EPERM);
+        }
+        task.creds.cap_effective = new_eff;
+        task.creds.cap_permitted = new_prm;
+        task.creds.cap_inheritable = new_inh;
+        Ok(())
+    }
+
+    fn kcmp(&self, task: &Task, args: [usize; 6]) -> Result<usize> {
+        let [pid1_raw, pid2_raw, kind, idx1, idx2, _] = args;
+        let find = |raw: usize| -> Result<&Task> {
+            let pid = raw as i32;
+            if pid <= 0 {
+                return Err(ESRCH);
+            }
+            let target = if pid == task.pid as i32 {
+                task
+            } else {
+                self.live().find(|t| t.pid as i32 == pid).ok_or(ESRCH)?
+            };
+            if target.tgid != task.tgid && task.creds.euid != 0 {
+                let tc = &target.creds;
+                let ok = target.dumpable == 1
+                    && [tc.uid, tc.euid, tc.suid] == [task.creds.uid; 3]
+                    && [tc.gid, tc.egid, tc.sgid] == [task.creds.gid; 3];
+                if !ok {
+                    return Err(EACCES);
+                }
+            }
+            Ok(target)
+        };
+        let t1 = find(pid1_raw)?;
+        let t2 = find(pid2_raw)?;
+        let cmp = |a: usize, b: usize| match a.cmp(&b) {
+            core::cmp::Ordering::Equal => 0,
+            core::cmp::Ordering::Less => 1,
+            core::cmp::Ordering::Greater => 2,
+        };
+        match kind {
+            0 => {
+                // KCMP_FILE
+                let f1 = t1.fds.get(idx1)?;
+                let f2 = t2.fds.get(idx2)?;
+                Ok(cmp(Rc::as_ptr(&f1) as usize, Rc::as_ptr(&f2) as usize))
+            }
+            1 => Ok(cmp(
+                Rc::as_ptr(&t1.memory) as usize,
+                Rc::as_ptr(&t2.memory) as usize,
+            )),
+            2 => Ok(cmp(t1.fds.table_ptr(), t2.fds.table_ptr())),
+            3 => Ok(cmp(
+                Rc::as_ptr(&t1.fs_context) as usize,
+                Rc::as_ptr(&t2.fs_context) as usize,
+            )),
+            4 => Ok(cmp(
+                Rc::as_ptr(&t1.signal_actions) as usize,
+                Rc::as_ptr(&t2.signal_actions) as usize,
+            )),
+            5 => Ok(cmp(
+                Rc::as_ptr(&t1.io_context) as usize,
+                Rc::as_ptr(&t2.io_context) as usize,
+            )),
+            6 => Ok(cmp(
+                Rc::as_ptr(&t1.sem_undo_id) as usize,
+                Rc::as_ptr(&t2.sem_undo_id) as usize,
+            )),
+            7 => {
+                // KCMP_EPOLL_TFD
+                let mut raw = [0u8; abi::KcmpEpollSlot::SIZE];
+                task.memory.borrow().read(idx2, &mut raw)?;
+                let slot = abi::KcmpEpollSlot::from_bytes(&raw);
+                let f1 = t1.fds.get(idx1)?;
+                let ep_file = t2.fds.get(slot.efd as usize)?;
+                let ep = ep_file.epoll()?;
+                let ptr2 = ep
+                    .borrow()
+                    .find_target_ptr(slot.tfd as usize, slot.toff as usize)
+                    .ok_or(ENOENT)?;
+                Ok(cmp(Rc::as_ptr(&f1) as usize, ptr2))
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn membarrier(&self, task: &Task, cmd: i32, flags: u32) -> Result<usize> {
+        const CMD_QUERY: i32 = 0;
+        const CMD_GLOBAL: i32 = 1 << 0;
+        const CMD_GLOBAL_EXPEDITED: i32 = 1 << 1;
+        const CMD_REGISTER_GLOBAL_EXPEDITED: i32 = 1 << 2;
+        const CMD_PRIVATE_EXPEDITED: i32 = 1 << 3;
+        const CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
+        const CMD_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 5;
+        const CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
+        const SUPPORTED: usize = (CMD_GLOBAL
+            | CMD_GLOBAL_EXPEDITED
+            | CMD_REGISTER_GLOBAL_EXPEDITED
+            | CMD_PRIVATE_EXPEDITED
+            | CMD_REGISTER_PRIVATE_EXPEDITED
+            | CMD_PRIVATE_EXPEDITED_SYNC_CORE
+            | CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) as usize;
+        if flags != 0 {
+            return Err(EINVAL);
+        }
+        let mem = task.memory.borrow();
+        match cmd {
+            CMD_QUERY => Ok(SUPPORTED),
+            CMD_GLOBAL | CMD_GLOBAL_EXPEDITED => {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                Ok(0)
+            }
+            CMD_REGISTER_GLOBAL_EXPEDITED => {
+                mem.register_membarrier(CMD_REGISTER_GLOBAL_EXPEDITED as u32);
+                Ok(0)
+            }
+            CMD_REGISTER_PRIVATE_EXPEDITED => {
+                mem.register_membarrier(CMD_REGISTER_PRIVATE_EXPEDITED as u32);
+                Ok(0)
+            }
+            CMD_PRIVATE_EXPEDITED => {
+                if mem.membarrier_state() & (CMD_REGISTER_PRIVATE_EXPEDITED as u32) == 0 {
+                    return Err(EPERM);
+                }
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                Ok(0)
+            }
+            CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
+                mem.register_membarrier(CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE as u32);
+                Ok(0)
+            }
+            CMD_PRIVATE_EXPEDITED_SYNC_CORE => {
+                if mem.membarrier_state() & (CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE as u32) == 0 {
+                    return Err(EPERM);
+                }
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                hal::sync_instruction_cache();
+                Ok(0)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn clone3(&mut self, task: &mut Task, uargs: usize, size: usize) -> Result<Action> {
+        if size < abi::CloneArgs::SIZE_VER0 {
+            return Err(EINVAL);
+        }
+        if size > crate::mm::PAGE_SIZE {
+            return Err(E2BIG);
+        }
+        let copy_len = size.min(abi::CloneArgs::SIZE);
+        let mut raw = [0u8; abi::CloneArgs::SIZE];
+        {
+            let mem = task.memory.borrow();
+            mem.read(uargs, &mut raw[..copy_len])?;
+            if size > abi::CloneArgs::SIZE {
+                let extra = size - abi::CloneArgs::SIZE;
+                let mut tail = io_buffer(extra)?;
+                let at = uargs.checked_add(abi::CloneArgs::SIZE).ok_or(EFAULT)?;
+                mem.read(at, &mut tail)?;
+                if tail.iter().any(|&b| b != 0) {
+                    return Err(E2BIG);
+                }
+            }
+        }
+        let ca = abi::CloneArgs::from_bytes(&raw);
+        // clone3 禁止在 flags 低 8 位传入 CSIGNAL 或高 32 位保留位；退出信号由 exit_signal 独立提供。
+        if ca.flags > u32::MAX as u64 || (ca.flags as usize) & abi::CSIGNAL != 0 {
+            return Err(EINVAL);
+        }
+        if ca.exit_signal > 64 {
+            return Err(EINVAL);
+        }
+        if ca.set_tid_size != 0 || ca.set_tid != 0 {
+            return Err(EINVAL);
+        }
+        if (ca.stack != 0) != (ca.stack_size != 0) {
+            return Err(EINVAL);
+        }
+        if (ca.flags as usize) & abi::CLONE_PIDFD != 0 {
+            let pidfd_ptr = usize::try_from(ca.pidfd).map_err(|_| EFAULT)?;
+            task.memory.borrow().check(pidfd_ptr, 4, true)?;
+            return Err(EINVAL);
+        }
+        let sp = if ca.stack != 0 {
+            usize::try_from(ca.stack)
+                .ok()
+                .and_then(|base| {
+                    usize::try_from(ca.stack_size)
+                        .ok()
+                        .and_then(|sz| base.checked_add(sz))
+                })
+                .ok_or(EINVAL)?
+        } else {
+            0
+        };
+        let combined = (ca.flags as usize) | (ca.exit_signal as usize);
+        let parent_tid = usize::try_from(ca.parent_tid).map_err(|_| EINVAL)?;
+        let child_tid = usize::try_from(ca.child_tid).map_err(|_| EINVAL)?;
+        let tls = usize::try_from(ca.tls).map_err(|_| EINVAL)?;
+        self.fork(task, [combined, sp, parent_tid, tls, child_tid, 0])
     }
 }
 

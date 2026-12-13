@@ -207,6 +207,7 @@ pub struct Memory {
     locked_bytes: Arc<AtomicU64>,
     def_locked: bool,
     def_lock_onfault: bool,
+    membarrier_state: Cell<u32>,
     shm_attachments: Vec<ShmAttachment>,
     detached_shm: Vec<i32>,
 }
@@ -223,6 +224,7 @@ impl Memory {
             locked_bytes: Arc::new(AtomicU64::new(0)),
             def_locked: false,
             def_lock_onfault: false,
+            membarrier_state: Cell::new(0),
             table: RefCell::new(PageTable::new_user(mm::kernel_root_ppn()).ok_or(ENOMEM)?),
             pages: RefCell::new(BTreeMap::new()),
             lazy_anon: RefCell::new(Vec::new()),
@@ -245,6 +247,14 @@ impl Memory {
 
     pub fn set_privileged(&self, privileged: bool) {
         self.privileged.set(privileged);
+    }
+
+    pub fn membarrier_state(&self) -> u32 {
+        self.membarrier_state.get()
+    }
+
+    pub fn register_membarrier(&self, bit: u32) {
+        self.membarrier_state.set(self.membarrier_state.get() | bit);
     }
 
     fn rlimit_cur(&self, res: usize) -> usize {
@@ -1842,18 +1852,31 @@ impl Memory {
     ) -> Result<usize> {
         use super::abi::*;
         let [hint, len, prot, options, _, offset] = args;
-        let shared = options & MAP_TYPE == MAP_SHARED;
-        if (!shared && options & MAP_TYPE != MAP_PRIVATE)
-            || options
-                & !(MAP_TYPE
-                    | MAP_FIXED
-                    | MAP_FIXED_NOREPLACE
-                    | MAP_DENYWRITE
-                    | MAP_ANONYMOUS
-                    | MAP_STACK
-                    | MAP_NORESERVE)
-                != 0
-        {
+        let map_type = options & MAP_TYPE;
+        let known_flags = MAP_TYPE
+            | MAP_FIXED
+            | MAP_FIXED_NOREPLACE
+            | MAP_DENYWRITE
+            | MAP_EXECUTABLE
+            | MAP_ANONYMOUS
+            | MAP_GROWSDOWN
+            | MAP_LOCKED
+            | MAP_POPULATE
+            | MAP_NONBLOCK
+            | MAP_STACK
+            | MAP_NORESERVE;
+        let shared = match map_type {
+            MAP_SHARED => true,
+            MAP_PRIVATE => false,
+            MAP_SHARED_VALIDATE => {
+                if options & !known_flags != 0 {
+                    return Err(EOPNOTSUPP);
+                }
+                true
+            }
+            _ => return Err(EINVAL),
+        };
+        if options & !known_flags != 0 {
             return Err(EOPNOTSUPP);
         }
         let (range, flags) = self.mapping_range(hint, len, prot, options)?;
@@ -1887,15 +1910,24 @@ impl Memory {
                 return Err(ENOMEM);
             }
         }
-        if self.def_locked && !privileged {
+        let map_locked = options & MAP_LOCKED != 0;
+        let locked = self.def_locked || map_locked;
+        if locked && !privileged {
+            let limit = self.rlimit_cur(RLIMIT_MEMLOCK);
+            if map_locked && limit == 0 {
+                return Err(EPERM);
+            }
             let next_locked = self.locked_bytes_usize() - replaced.2 + range.len();
-            if next_locked > self.rlimit_cur(RLIMIT_MEMLOCK) {
+            if next_locked > limit {
                 return Err(EAGAIN);
             }
         }
         let start = range.start;
+        let eager = self.eager_lock(self.def_locked, flags)
+            || (map_locked && !flags.is_empty())
+            || (options & MAP_POPULATE != 0 && !flags.is_empty());
         // 私有匿名映射采用按需缺页分配：仅登记区间元数据，首次触碰时逐页分配零页。
-        if file.is_none() && !shared && !self.eager_lock(self.def_locked, flags) {
+        if file.is_none() && !shared && !eager {
             self.lazy_anon
                 .get_mut()
                 .try_reserve(2)
@@ -1906,7 +1938,7 @@ impl Memory {
             self.insert_anon_area_reserved(AnonArea {
                 range: range.clone(),
                 flags,
-                locked: self.def_locked,
+                locked,
                 is_stack: false,
             });
             self.apply_accounting_delta((0, 0, 0), self.range_accounting(range));
@@ -1951,7 +1983,7 @@ impl Memory {
                     frame,
                     text_reloc: false,
                     relocation_pending: false,
-                    locked: self.def_locked,
+                    locked,
                     is_stack: false,
                 },
             ));
@@ -2258,7 +2290,8 @@ impl Memory {
             .get_mut()
             .try_reserve(1)
             .map_err(|_| ENOMEM)?;
-        self.sync_range(addr, len, true)?;
+        // 对齐 Linux munmap(2)：先尽力写回脏页，即使底层遇到 ENOSPC/EIO 也必须释放 VMA 与页表。
+        let _ = self.sync_range(addr, len, true);
         self.release(addr..end);
         self.prune_range(addr..end);
         Ok(())

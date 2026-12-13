@@ -5800,6 +5800,10 @@ extern "C" fn start(stack: *const usize) -> ! {
         probe(b"user: loop block device", check_loop_device),
         probe(b"user: procfs sys maps and fd", check_procfs_unify),
         probe(b"user: fsuid priority uts and getcpu", check_cred_prio_uts),
+        probe(
+            b"user: munmap cap fcntl-merge kcmp membarrier clone3",
+            check_oom_cap_mm_fixes,
+        ),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
@@ -9800,4 +9804,499 @@ fn check_cred_prio_uts() {
         exit(0);
     }
     assert_eq!(wait(child), 0);
+}
+
+fn check_oom_cap_mm_fixes() {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapUserHeader {
+        version: u32,
+        pid: i32,
+    }
+    const _: () = assert!(core::mem::size_of::<CapUserHeader>() == 8);
+    const _: () = assert!(core::mem::offset_of!(CapUserHeader, version) == 0);
+    const _: () = assert!(core::mem::offset_of!(CapUserHeader, pid) == 4);
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const _: () = assert!(core::mem::size_of::<CapUserData>() == 12);
+    const _: () = assert!(core::mem::offset_of!(CapUserData, effective) == 0);
+    const _: () = assert!(core::mem::offset_of!(CapUserData, permitted) == 4);
+    const _: () = assert!(core::mem::offset_of!(CapUserData, inheritable) == 8);
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Flock64 {
+        l_type: i16,
+        l_whence: i16,
+        _pad: [u8; 4],
+        l_start: i64,
+        l_len: i64,
+        l_pid: i32,
+        _pad2: [u8; 4],
+    }
+    const _: () = assert!(core::mem::size_of::<Flock64>() == 32);
+    const _: () = assert!(core::mem::offset_of!(Flock64, l_start) == 8);
+    const _: () = assert!(core::mem::offset_of!(Flock64, l_len) == 16);
+    const _: () = assert!(core::mem::offset_of!(Flock64, l_pid) == 24);
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CloneArgs {
+        flags: u64,
+        pidfd: u64,
+        child_tid: u64,
+        parent_tid: u64,
+        exit_signal: u64,
+        stack: u64,
+        stack_size: u64,
+        tls: u64,
+        set_tid: u64,
+        set_tid_size: u64,
+        cgroup: u64,
+    }
+    const _: () = assert!(core::mem::size_of::<CloneArgs>() == 88);
+    const _: () = assert!(core::mem::offset_of!(CloneArgs, exit_signal) == 32);
+    const _: () = assert!(core::mem::offset_of!(CloneArgs, stack_size) == 48);
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct KcmpEpollSlot {
+        efd: u32,
+        tfd: u32,
+        toff: u32,
+    }
+    const _: () = assert!(core::mem::size_of::<KcmpEpollSlot>() == 12);
+    const _: () = assert!(core::mem::offset_of!(KcmpEpollSlot, tfd) == 4);
+    const _: () = assert!(core::mem::offset_of!(KcmpEpollSlot, toff) == 8);
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct EpollEvent {
+        events: u32,
+        _pad: u32,
+        data: u64,
+    }
+    const _: () = assert!(core::mem::size_of::<EpollEvent>() == 16);
+    const _: () = assert!(core::mem::offset_of!(EpollEvent, data) == 8);
+
+    const AT_FDCWD: usize = (-100isize) as usize;
+    const NR_EPOLL_CREATE1: usize = 20;
+    const NR_EPOLL_CTL: usize = 21;
+    const NR_DUP: usize = 23;
+    const NR_FCNTL: usize = 25;
+    const NR_UNLINKAT: usize = 35;
+    const NR_FTRUNCATE: usize = 46;
+    const NR_OPENAT: usize = 56;
+    const NR_CLOSE: usize = 57;
+    const NR_PIPE2: usize = 59;
+    const NR_CAPGET: usize = 90;
+    const NR_CAPSET: usize = 91;
+    const NR_CLOCK_SETTIME: usize = 112;
+    const NR_CLOCK_GETTIME: usize = 113;
+    const NR_SETRESUID: usize = 147;
+    const NR_SETRESGID: usize = 149;
+    const NR_PRCTL: usize = 167;
+    const NR_GETPID: usize = 172;
+    const NR_ACCEPT: usize = 202;
+    const NR_MUNMAP: usize = 215;
+    const NR_CLONE: usize = 220;
+    const NR_MMAP: usize = 222;
+    const NR_WAIT4: usize = 260;
+    const NR_KCMP: usize = 272;
+    const NR_MEMBARRIER: usize = 283;
+    const NR_CLONE3: usize = 435;
+
+    const O_CREAT_RDWR_TRUNC: usize = 0x242;
+    const O_PATH: usize = 0x20_0000;
+    const MAP_PRIVATE: usize = 2;
+    const MAP_SHARED_VALIDATE: usize = 3;
+    const MAP_ANONYMOUS: usize = 0x20;
+    const MAP_LOCKED: usize = 0x2000;
+    const MAP_POPULATE: usize = 0x8000;
+    const CAP_V3: u32 = 0x2008_0522;
+
+    // 1. O_PATH fd 调用 socket syscall 返回 -EBADF (-9) 而非 -ENOTSOCK (-88)
+    let path_fd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/tmp".as_ptr() as usize, O_PATH, 0, 0, 0],
+    );
+    assert!(path_fd >= 0);
+    assert_eq!(call(NR_ACCEPT, path_fd as usize, 0, 0), -9);
+    assert_eq!(call(NR_CLOSE, path_fd as usize, 0, 0), 0);
+
+    // 2. mmap 标志兼容（非法 MAP_TYPE -> -EINVAL，MAP_LOCKED/MAP_POPULATE/MAP_SHARED_VALIDATE）
+    //    与 munmap 在共享文件后端 ENOSPC 回写失败时仍必须释放 VMA 防止内核堆 OOM
+    assert_eq!(
+        syscall(NR_MMAP, [0, 4096, 3, MAP_ANONYMOUS, usize::MAX, 0]),
+        -22
+    );
+    let locked_map = syscall(
+        NR_MMAP,
+        [
+            0,
+            8192,
+            3,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED | MAP_POPULATE,
+            usize::MAX,
+            0,
+        ],
+    );
+    assert!(locked_map > 0);
+    assert_eq!(call(NR_MUNMAP, locked_map as usize, 8192, 0), 0);
+
+    let big_path = c"/tmp/munmap_enospc_test".as_ptr() as usize;
+    let bfd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, big_path, O_CREAT_RDWR_TRUNC, 0o600, 0, 0],
+    );
+    assert!(bfd >= 0);
+    // 10 MiB 稀疏文件（超过单 TmpFs 8 MiB MAX_PAGES），写脏页后 munmap 必须成功释放不泄漏也不连坐
+    let big_len = 10 * 1024 * 1024;
+    assert_eq!(call(NR_FTRUNCATE, bfd as usize, big_len, 0), 0);
+    for _ in 0..2 {
+        let m = syscall(
+            NR_MMAP,
+            [0, big_len, 3, MAP_SHARED_VALIDATE, bfd as usize, 0],
+        );
+        assert!(m > 0);
+        unsafe {
+            *(m as *mut u8) = 0x5a;
+            *((m as usize + 9 * 1024 * 1024) as *mut u8) = 0xa5;
+        }
+        assert_eq!(call(NR_MUNMAP, m as usize, big_len, 0), 0);
+    }
+    assert_eq!(call(NR_CLOSE, bfd as usize, 0, 0), 0);
+    assert_eq!(call(NR_UNLINKAT, AT_FDCWD, big_path, 0), 0);
+
+    // 3. fcntl 记录锁相邻合并与按 start 升序查询
+    let lock_path = c"/tmp/fcntl_merge_test".as_ptr() as usize;
+    let lfd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, lock_path, O_CREAT_RDWR_TRUNC, 0o600, 0, 0],
+    );
+    assert!(lfd >= 0);
+    assert_eq!(call(NR_FTRUNCATE, lfd as usize, 4096, 0), 0);
+    let set_lk = |l_type: i16, l_start: i64, l_len: i64| {
+        let fl = Flock64 {
+            l_type,
+            l_whence: 0,
+            l_start,
+            l_len,
+            ..Default::default()
+        };
+        assert_eq!(
+            call(NR_FCNTL, lfd as usize, 6, (&fl as *const Flock64) as usize),
+            0
+        );
+    };
+    // 故意乱序加锁：先 [20, 30) 写锁，再 [10, 20) 写锁，合并为 [10, 30)；再加 [0, 5) 读锁
+    set_lk(1, 20, 10);
+    set_lk(1, 10, 10);
+    set_lk(0, 0, 5);
+    let child_lk = fork();
+    if child_lk == 0 {
+        let mut q = Flock64 {
+            l_type: 1,
+            l_whence: 0,
+            l_start: 0,
+            l_len: 40,
+            ..Default::default()
+        };
+        assert_eq!(
+            call(NR_FCNTL, lfd as usize, 5, (&mut q as *mut Flock64) as usize),
+            0
+        );
+        // 升序首个冲突应为 [0, 5) 的读锁
+        assert_eq!(q.l_type, 0);
+        assert_eq!(q.l_start, 0);
+        assert_eq!(q.l_len, 5);
+        // 查询 [10, 40) 应命中合并后的 [10, 30) 写锁（len == 20）
+        let mut q2 = Flock64 {
+            l_type: 0,
+            l_whence: 0,
+            l_start: 10,
+            l_len: 30,
+            ..Default::default()
+        };
+        assert_eq!(
+            call(
+                NR_FCNTL,
+                lfd as usize,
+                5,
+                (&mut q2 as *mut Flock64) as usize
+            ),
+            0
+        );
+        assert_eq!(q2.l_type, 1);
+        assert_eq!(q2.l_start, 10);
+        assert_eq!(q2.l_len, 20);
+        exit(0);
+    }
+    assert_eq!(wait(child_lk), 0);
+    assert_eq!(call(NR_CLOSE, lfd as usize, 0, 0), 0);
+    assert_eq!(call(NR_UNLINKAT, AT_FDCWD, lock_path, 0), 0);
+
+    // 4. capget / capset + PR_CAPBSET_{READ,DROP} / PR_{GET,SET}_SECUREBITS / PR_GET_NO_NEW_PRIVS
+    let child_cap = fork();
+    if child_cap == 0 {
+        let mut bad_hdr = CapUserHeader {
+            version: 0x1234_5678,
+            pid: 0,
+        };
+        let mut data = [CapUserData::default(); 2];
+        assert_eq!(
+            call(
+                NR_CAPGET,
+                (&mut bad_hdr as *mut CapUserHeader) as usize,
+                data.as_mut_ptr() as usize,
+                0
+            ),
+            -22
+        );
+        assert_eq!(bad_hdr.version, CAP_V3);
+        let mut probe_hdr = CapUserHeader {
+            version: 0x1234_5678,
+            pid: 0,
+        };
+        assert_eq!(
+            call(
+                NR_CAPGET,
+                (&mut probe_hdr as *mut CapUserHeader) as usize,
+                0,
+                0
+            ),
+            0
+        );
+        assert_eq!(probe_hdr.version, CAP_V3);
+        let mut hdr = CapUserHeader {
+            version: CAP_V3,
+            pid: 0,
+        };
+        assert_eq!(
+            call(
+                NR_CAPGET,
+                (&mut hdr as *mut CapUserHeader) as usize,
+                data.as_mut_ptr() as usize,
+                0
+            ),
+            0
+        );
+        assert_ne!(data[0].effective & (1 << 5), 0); // CAP_KILL
+        // 跨进程 capset 返 -EPERM
+        let mut other_hdr = CapUserHeader {
+            version: CAP_V3,
+            pid: 1,
+        };
+        assert_eq!(
+            call(
+                NR_CAPSET,
+                (&mut other_hdr as *mut CapUserHeader) as usize,
+                data.as_ptr() as usize,
+                0
+            ),
+            -1
+        );
+        // PR_CAPBSET_READ / DROP 与 PR_{GET,SET}_SECUREBITS
+        assert_eq!(call(NR_PRCTL, 23, 5, 0), 1);
+        assert_eq!(call(NR_PRCTL, 23, 41, 0), -22);
+        assert_eq!(call(NR_PRCTL, 24, 5, 0), 0);
+        assert_eq!(call(NR_PRCTL, 23, 5, 0), 0);
+        assert_eq!(call(NR_PRCTL, 27, 0, 0), 0);
+        assert_eq!(call(NR_PRCTL, 28, 3, 0), 0); // SECBIT_NOROOT | LOCKED
+        assert_eq!(call(NR_PRCTL, 27, 0, 0), 3);
+        assert_eq!(call(NR_PRCTL, 28, 0, 0), -1); // locked bit 不可清除
+        assert_eq!(call(NR_PRCTL, 39, 1, 0), -22); // PR_GET_NO_NEW_PRIVS 非零参数 -> -EINVAL
+        // 丢弃 CAP_SETPCAP(8) 后无法再 DROP bounding set 或修改 securebits，也不能向 pI 添新位
+        data[0].effective &= !(1 << 8);
+        data[0].permitted &= !(1 << 8);
+        assert_eq!(
+            call(
+                NR_CAPSET,
+                (&mut hdr as *mut CapUserHeader) as usize,
+                data.as_ptr() as usize,
+                0
+            ),
+            0
+        );
+        assert_eq!(call(NR_PRCTL, 24, 6, 0), -1);
+        assert_eq!(call(NR_PRCTL, 28, 3, 0), -1);
+        data[0].inheritable |= 1 << 8;
+        assert_eq!(
+            call(
+                NR_CAPSET,
+                (&mut hdr as *mut CapUserHeader) as usize,
+                data.as_ptr() as usize,
+                0
+            ),
+            -1
+        );
+        exit(0);
+    }
+    assert_eq!(wait(child_cap), 0);
+
+    // 5. kcmp（FILE / VM / FILES / IO / EPOLL_TFD）与 CLONE_IO
+    let me = call(NR_GETPID, 0, 0, 0) as usize;
+    let mut kp = [0i32; 2];
+    assert_eq!(call(NR_PIPE2, kp.as_mut_ptr() as usize, 0, 0), 0);
+    let dup_r = call(NR_DUP, kp[0] as usize, 0, 0);
+    assert!(dup_r >= 0);
+    assert_eq!(
+        syscall(NR_KCMP, [me, me, 0, kp[0] as usize, dup_r as usize, 0]),
+        0
+    );
+    assert_ne!(
+        syscall(NR_KCMP, [me, me, 0, kp[0] as usize, kp[1] as usize, 0]),
+        0
+    );
+    assert_eq!(syscall(NR_KCMP, [me, me, 1, 0, 0, 0]), 0);
+    assert_eq!(syscall(NR_KCMP, [me, me, 99, 0, 0, 0]), -22);
+    // KCMP_EPOLL_TFD
+    let ep = call(NR_EPOLL_CREATE1, 0, 0, 0);
+    assert!(ep >= 0);
+    let eev = EpollEvent {
+        events: 1,
+        _pad: 0,
+        data: 0x1234,
+    };
+    assert_eq!(
+        syscall(
+            NR_EPOLL_CTL,
+            [
+                ep as usize,
+                1,
+                kp[0] as usize,
+                (&eev as *const EpollEvent) as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    let slot = KcmpEpollSlot {
+        efd: ep as u32,
+        tfd: kp[0] as u32,
+        toff: 0,
+    };
+    assert_eq!(
+        syscall(
+            NR_KCMP,
+            [
+                me,
+                me,
+                7,
+                dup_r as usize,
+                (&slot as *const KcmpEpollSlot) as usize,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(call(NR_CLOSE, ep as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, dup_r as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, kp[0] as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, kp[1] as usize, 0, 0), 0);
+    // 带符号扩展的 CLONE_IO (0xffffffff_80000011) 共享 io_context
+    let io_child = syscall(NR_CLONE, [0xffff_ffff_8000_0011usize, 0, 0, 0, 0, 0]);
+    if io_child == 0 {
+        let self_pid = call(NR_GETPID, 0, 0, 0) as usize;
+        assert_eq!(syscall(NR_KCMP, [me, self_pid, 5, 0, 0, 0]), 0);
+        exit(0);
+    }
+    assert!(io_child > 0);
+    assert_eq!(wait(io_child), 0);
+
+    // 6. membarrier（QUERY / 未注册返 EPERM / 注册后成功 / 非法 flags 返 EINVAL）
+    let child_mb = fork();
+    if child_mb == 0 {
+        let mask = call(NR_MEMBARRIER, 0, 0, 0);
+        assert!(mask > 0 && (mask as usize & 0x7f) == 0x7f);
+        assert_eq!(call(NR_MEMBARRIER, 0, 1, 0), -22);
+        assert_eq!(call(NR_MEMBARRIER, 1, 0, 0), 0);
+        assert_eq!(call(NR_MEMBARRIER, 8, 0, 0), -1);
+        assert_eq!(call(NR_MEMBARRIER, 16, 0, 0), 0);
+        assert_eq!(call(NR_MEMBARRIER, 8, 0, 0), 0);
+        assert_eq!(call(NR_MEMBARRIER, 32, 0, 0), -1);
+        assert_eq!(call(NR_MEMBARRIER, 64, 0, 0), 0);
+        assert_eq!(call(NR_MEMBARRIER, 32, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(child_mb), 0);
+
+    // 7. clock_settime（CLOCK_MONOTONIC 返 EINVAL，非 root 返 EPERM，root 可调且恢复）
+    let mut saved_rt = [0i64; 2];
+    if call(NR_CLOCK_GETTIME, 0, saved_rt.as_mut_ptr() as usize, 0) == 0 {
+        let bad_ts = [-1i64, 0i64];
+        assert_eq!(call(NR_CLOCK_SETTIME, 0, bad_ts.as_ptr() as usize, 0), -22);
+        assert_eq!(
+            call(NR_CLOCK_SETTIME, 1, saved_rt.as_ptr() as usize, 0),
+            -22
+        );
+        let target_ts = [saved_rt[0] + 100, 0];
+        assert_eq!(call(NR_CLOCK_SETTIME, 0, target_ts.as_ptr() as usize, 0), 0);
+        let mut after_rt = [0i64; 2];
+        assert_eq!(
+            call(NR_CLOCK_GETTIME, 0, after_rt.as_mut_ptr() as usize, 0),
+            0
+        );
+        assert!(after_rt[0] >= saved_rt[0] + 100);
+        assert_eq!(call(NR_CLOCK_SETTIME, 0, saved_rt.as_ptr() as usize, 0), 0);
+        let child_clk = fork();
+        if child_clk == 0 {
+            assert_eq!(call(NR_SETRESGID, 1000, 1000, 1000), 0);
+            assert_eq!(call(NR_SETRESUID, 1000, 1000, 1000), 0);
+            assert_eq!(call(NR_CLOCK_SETTIME, 0, saved_rt.as_ptr() as usize, 0), -1);
+            exit(0);
+        }
+        assert_eq!(wait(child_clk), 0);
+    }
+
+    // 8. clone3（参数校验、CLONE_PIDFD 坏指针返 EFAULT、64B 最小结构正常派生回收）
+    let ca_ok = CloneArgs {
+        exit_signal: 17, // SIGCHLD
+        ..Default::default()
+    };
+    assert_eq!(
+        call(NR_CLONE3, (&ca_ok as *const CloneArgs) as usize, 0, 0),
+        -22
+    );
+    assert_eq!(
+        call(NR_CLONE3, (&ca_ok as *const CloneArgs) as usize, 63, 0),
+        -22
+    );
+    assert_eq!(call(NR_CLONE3, 1, 88, 0), -14);
+    let ca_bad_pidfd = CloneArgs {
+        flags: 0x1000, // CLONE_PIDFD
+        pidfd: 1,
+        exit_signal: 17,
+        ..Default::default()
+    };
+    assert_eq!(
+        call(
+            NR_CLONE3,
+            (&ca_bad_pidfd as *const CloneArgs) as usize,
+            88,
+            0
+        ),
+        -14
+    );
+    let c3 = call(NR_CLONE3, (&ca_ok as *const CloneArgs) as usize, 64, 0);
+    if c3 == 0 {
+        exit(37);
+    }
+    assert!(c3 > 0);
+    let mut wstatus = 0i32;
+    assert_eq!(
+        syscall(
+            NR_WAIT4,
+            [c3 as usize, (&mut wstatus as *mut i32) as usize, 0, 0, 0, 0]
+        ),
+        c3
+    );
+    assert_eq!(wstatus >> 8, 37);
 }

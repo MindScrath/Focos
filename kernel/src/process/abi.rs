@@ -59,6 +59,8 @@ pub mod nr {
     pub const TIMERFD_SETTIME: usize = 86;
     pub const TIMERFD_GETTIME: usize = 87;
     pub const UTIMENSAT: usize = 88;
+    pub const CAPGET: usize = 90;
+    pub const CAPSET: usize = 91;
     pub const EXIT: usize = 93;
     pub const EXIT_GROUP: usize = 94;
     pub const WAITID: usize = 95;
@@ -83,6 +85,7 @@ pub mod nr {
     pub const RT_SIGTIMEDWAIT: usize = 137;
     pub const RT_SIGRETURN: usize = 139;
     pub const NANOSLEEP: usize = 101;
+    pub const CLOCK_SETTIME: usize = 112;
     pub const CLOCK_GETTIME: usize = 113;
     pub const CLOCK_GETRES: usize = 114;
     pub const CLOCK_NANOSLEEP: usize = 115;
@@ -180,14 +183,17 @@ pub mod nr {
     pub const MADVISE: usize = 233;
     pub const ACCEPT4: usize = 242;
     pub const WAIT4: usize = 260;
+    pub const KCMP: usize = 272;
     pub const SCHED_SETATTR: usize = 274;
     pub const SCHED_GETATTR: usize = 275;
     pub const RENAMEAT2: usize = 276;
     pub const GETRANDOM: usize = 278;
     pub const MEMFD_CREATE: usize = 279;
+    pub const MEMBARRIER: usize = 283;
     pub const MLOCK2: usize = 284;
     pub const COPY_FILE_RANGE: usize = 285;
     pub const STATX: usize = 291;
+    pub const CLONE3: usize = 435;
     pub const CLOSE_RANGE: usize = 436;
     pub const FACCESSAT2: usize = 439;
     pub const EPOLL_PWAIT2: usize = 441;
@@ -198,7 +204,9 @@ pub const CSIGNAL: usize = 0xff;
 pub const CLONE_VM: usize = 0x100;
 pub const CLONE_FS: usize = 0x200;
 pub const CLONE_FILES: usize = 0x400;
+pub const CLONE_PIDFD: usize = 0x1000;
 pub const CLONE_NEWNS: usize = 0x0002_0000;
+pub const CLONE_IO: usize = 0x8000_0000;
 pub const CLONE_VFORK: usize = 0x4000;
 
 pub const WNOHANG: u32 = 1;
@@ -210,12 +218,25 @@ pub const WCLONE: u32 = 0x8000_0000;
 pub const MAP_TYPE: usize = 0x0f;
 pub const MAP_SHARED: usize = 1;
 pub const MAP_PRIVATE: usize = 2;
+pub const MAP_SHARED_VALIDATE: usize = 3;
 pub const MAP_FIXED: usize = 0x10;
-pub const MAP_DENYWRITE: usize = 0x800;
-pub const MAP_FIXED_NOREPLACE: usize = 0x100000;
 pub const MAP_ANONYMOUS: usize = 0x20;
+pub const MAP_GROWSDOWN: usize = 0x0100;
+pub const MAP_DENYWRITE: usize = 0x0800;
+pub const MAP_EXECUTABLE: usize = 0x1000;
+pub const MAP_LOCKED: usize = 0x2000;
 pub const MAP_NORESERVE: usize = 0x4000;
+pub const MAP_POPULATE: usize = 0x8000;
+pub const MAP_NONBLOCK: usize = 0x10000;
 pub const MAP_STACK: usize = 0x20000;
+pub const MAP_FIXED_NOREPLACE: usize = 0x100000;
+
+pub const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
+pub const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
+pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+pub const CAP_SETPCAP: u64 = 1 << 8;
+/// Linux 6.x `CAP_LAST_CAP = 40` 对应的 41 位全集掩码。
+pub const CAP_FULL_SET: u64 = (1u64 << 41) - 1;
 
 pub const SIGKILL: usize = 9;
 pub const SIGSTOP: usize = 19;
@@ -402,6 +423,137 @@ impl Sigevent {
             sigev_notify: i32::from_le_bytes(raw[12..16].try_into().unwrap()),
             sigev_notify_tid: i32::from_le_bytes(raw[16..20].try_into().unwrap()),
             _pad: pad,
+        }
+    }
+}
+
+/// RV64 Linux `struct __user_cap_header_struct`（`include/uapi/linux/capability.h`，8 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct CapUserHeader {
+    pub version: u32,
+    pub pid: i32,
+}
+const _: () = assert!(core::mem::size_of::<CapUserHeader>() == 8);
+const _: () = assert!(core::mem::offset_of!(CapUserHeader, version) == 0);
+const _: () = assert!(core::mem::offset_of!(CapUserHeader, pid) == 4);
+
+impl CapUserHeader {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub fn from_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        Self {
+            version: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            pid: i32::from_le_bytes(raw[4..8].try_into().unwrap()),
+        }
+    }
+}
+
+/// RV64 Linux `struct __user_cap_data_struct`（`include/uapi/linux/capability.h`，12 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct CapUserData {
+    pub effective: u32,
+    pub permitted: u32,
+    pub inheritable: u32,
+}
+const _: () = assert!(core::mem::size_of::<CapUserData>() == 12);
+const _: () = assert!(core::mem::offset_of!(CapUserData, effective) == 0);
+const _: () = assert!(core::mem::offset_of!(CapUserData, permitted) == 4);
+const _: () = assert!(core::mem::offset_of!(CapUserData, inheritable) == 8);
+
+impl CapUserData {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub fn from_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        Self {
+            effective: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            permitted: u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+            inheritable: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.effective.to_le_bytes());
+        out[4..8].copy_from_slice(&self.permitted.to_le_bytes());
+        out[8..12].copy_from_slice(&self.inheritable.to_le_bytes());
+        out
+    }
+}
+
+/// RV64 Linux `struct clone_args`（`include/uapi/linux/sched.h`，88 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct CloneArgs {
+    pub flags: u64,
+    pub pidfd: u64,
+    pub child_tid: u64,
+    pub parent_tid: u64,
+    pub exit_signal: u64,
+    pub stack: u64,
+    pub stack_size: u64,
+    pub tls: u64,
+    pub set_tid: u64,
+    pub set_tid_size: u64,
+    pub cgroup: u64,
+}
+const _: () = assert!(core::mem::size_of::<CloneArgs>() == 88);
+const _: () = assert!(core::mem::offset_of!(CloneArgs, flags) == 0);
+const _: () = assert!(core::mem::offset_of!(CloneArgs, pidfd) == 8);
+const _: () = assert!(core::mem::offset_of!(CloneArgs, child_tid) == 16);
+const _: () = assert!(core::mem::offset_of!(CloneArgs, parent_tid) == 24);
+const _: () = assert!(core::mem::offset_of!(CloneArgs, exit_signal) == 32);
+const _: () = assert!(core::mem::offset_of!(CloneArgs, stack) == 40);
+const _: () = assert!(core::mem::offset_of!(CloneArgs, stack_size) == 48);
+const _: () = assert!(core::mem::offset_of!(CloneArgs, tls) == 56);
+const _: () = assert!(core::mem::offset_of!(CloneArgs, set_tid) == 64);
+const _: () = assert!(core::mem::offset_of!(CloneArgs, set_tid_size) == 72);
+const _: () = assert!(core::mem::offset_of!(CloneArgs, cgroup) == 80);
+
+impl CloneArgs {
+    pub const SIZE_VER0: usize = 64;
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub fn from_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        let u = |off: usize| u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+        Self {
+            flags: u(0),
+            pidfd: u(8),
+            child_tid: u(16),
+            parent_tid: u(24),
+            exit_signal: u(32),
+            stack: u(40),
+            stack_size: u(48),
+            tls: u(56),
+            set_tid: u(64),
+            set_tid_size: u(72),
+            cgroup: u(80),
+        }
+    }
+}
+
+/// RV64 Linux `struct kcmp_epoll_slot`（`include/uapi/linux/kcmp.h`，12 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct KcmpEpollSlot {
+    pub efd: u32,
+    pub tfd: u32,
+    pub toff: u32,
+}
+const _: () = assert!(core::mem::size_of::<KcmpEpollSlot>() == 12);
+const _: () = assert!(core::mem::offset_of!(KcmpEpollSlot, efd) == 0);
+const _: () = assert!(core::mem::offset_of!(KcmpEpollSlot, tfd) == 4);
+const _: () = assert!(core::mem::offset_of!(KcmpEpollSlot, toff) == 8);
+
+impl KcmpEpollSlot {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub fn from_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        Self {
+            efd: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            tfd: u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+            toff: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
         }
     }
 }
