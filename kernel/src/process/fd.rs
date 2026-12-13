@@ -57,6 +57,9 @@ pub(super) struct TimerFd {
     interval_ns: u64,
     expirations: u64,
     read_gen: u64,
+    cancel_on_set: bool,
+    canceled: bool,
+    wall_clock_gen: u64,
 }
 
 impl TimerFd {
@@ -69,6 +72,23 @@ impl TimerFd {
     }
 
     fn refresh(&mut self) {
+        if self.cancel_on_set {
+            let clock_gen = super::runtime::wall_clock_gen();
+            if clock_gen != self.wall_clock_gen {
+                self.wall_clock_gen = clock_gen;
+                let was_ready = self.expirations > 0 || self.canceled;
+                self.canceled = true;
+                self.expirations = 0;
+                self.deadline_ns = None;
+                if !was_ready {
+                    self.read_gen = self.read_gen.wrapping_add(1);
+                }
+                return;
+            }
+        }
+        if self.canceled {
+            return;
+        }
         let Some(dl) = self.deadline_ns else {
             return;
         };
@@ -91,10 +111,19 @@ impl TimerFd {
         }
     }
 
-    pub fn settime(&mut self, abstime: bool, value_ns: u64, interval_ns: u64) -> (u64, u64) {
+    pub fn settime(
+        &mut self,
+        abstime: bool,
+        cancel_on_set: bool,
+        value_ns: u64,
+        interval_ns: u64,
+    ) -> (u64, u64) {
         let old = self.gettime();
         self.expirations = 0;
+        self.canceled = false;
         self.interval_ns = interval_ns;
+        self.cancel_on_set = self.clockid == 0 && abstime && cancel_on_set;
+        self.wall_clock_gen = super::runtime::wall_clock_gen();
         if value_ns == 0 {
             self.deadline_ns = None;
         } else {
@@ -118,7 +147,7 @@ impl TimerFd {
 
     fn deadline_ticks(&mut self) -> Option<u64> {
         self.refresh();
-        if self.expirations > 0 {
+        if self.canceled || self.expirations > 0 {
             return Some(crate::hal::read_time());
         }
         self.next_future_deadline_ticks_refreshed()
@@ -127,7 +156,7 @@ impl TimerFd {
     /// 返回下一次未来到期时刻（用于已消费边沿的 `EPOLLET` 监听；已可读时不再唤醒）。
     fn next_future_deadline_ticks(&mut self) -> Option<u64> {
         self.refresh();
-        if self.expirations > 0 {
+        if self.canceled || self.expirations > 0 {
             return None;
         }
         self.next_future_deadline_ticks_refreshed()
@@ -1069,7 +1098,11 @@ impl OpenFile {
             Kind::TimerFd(tf) => {
                 let mut t = tf.borrow_mut();
                 t.refresh();
-                if t.expirations > 0 { read } else { 0 }
+                if t.canceled || t.expirations > 0 {
+                    read
+                } else {
+                    0
+                }
             }
             Kind::Epoll(ep) => {
                 if ep.borrow().has_ready(depth) {
@@ -1194,7 +1227,7 @@ impl OpenFile {
             Kind::TimerFd(tf) => {
                 let mut t = tf.borrow_mut();
                 t.refresh();
-                t.expirations > 0
+                t.canceled || t.expirations > 0
             }
             _ => true,
         }
@@ -1244,6 +1277,10 @@ impl OpenFile {
                 }
                 let mut t = tf.borrow_mut();
                 t.refresh();
+                if t.canceled {
+                    t.canceled = false;
+                    return Err(ECANCELED);
+                }
                 if t.expirations == 0 {
                     return Err(EAGAIN);
                 }
@@ -1665,6 +1702,9 @@ impl Fds {
             interval_ns: 0,
             expirations: 0,
             read_gen: 0,
+            cancel_on_set: false,
+            canceled: false,
+            wall_clock_gen: super::runtime::wall_clock_gen(),
         }));
         self.add(
             OpenFile::new(Kind::TimerFd(tf), 0o600, 2 | (flags & NONBLOCK)),

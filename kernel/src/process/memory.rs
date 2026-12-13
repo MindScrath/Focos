@@ -1897,9 +1897,6 @@ impl Memory {
             }
             _ => return Err(EINVAL),
         };
-        if options & !known_flags != 0 {
-            return Err(EOPNOTSUPP);
-        }
         let (range, flags) = self.mapping_range(hint, len, prot, options)?;
         let (size, may_write) = if let Some(f) = file {
             if !offset.is_multiple_of(PAGE_SIZE)

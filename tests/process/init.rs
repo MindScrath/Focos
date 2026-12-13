@@ -9896,7 +9896,10 @@ fn check_oom_cap_mm_fixes() {
     const NR_CLOSE: usize = 57;
     const NR_PIPE2: usize = 59;
     const NR_PREAD64: usize = 67;
+    const NR_PPOLL: usize = 73;
     const NR_FSYNC: usize = 82;
+    const NR_TIMERFD_CREATE: usize = 85;
+    const NR_TIMERFD_SETTIME: usize = 86;
     const NR_CAPGET: usize = 90;
     const NR_CAPSET: usize = 91;
     const NR_CLOCK_SETTIME: usize = 112;
@@ -9940,6 +9943,35 @@ fn check_oom_cap_mm_fixes() {
     assert_eq!(
         syscall(NR_MMAP, [0, 4096, 3, MAP_ANONYMOUS, usize::MAX, 0]),
         -22
+    );
+    // 传统 MAP_PRIVATE 忽略未知标志位，MAP_SHARED_VALIDATE 对未知标志位返 -EOPNOTSUPP (-95)
+    const UNKNOWN_MAP_FLAG: usize = 0x0080_0000;
+    let legacy_unk = syscall(
+        NR_MMAP,
+        [
+            0,
+            4096,
+            3,
+            MAP_PRIVATE | MAP_ANONYMOUS | UNKNOWN_MAP_FLAG,
+            usize::MAX,
+            0,
+        ],
+    );
+    assert!(legacy_unk > 0);
+    assert_eq!(call(NR_MUNMAP, legacy_unk as usize, 4096, 0), 0);
+    assert_eq!(
+        syscall(
+            NR_MMAP,
+            [
+                0,
+                4096,
+                3,
+                MAP_SHARED_VALIDATE | MAP_ANONYMOUS | UNKNOWN_MAP_FLAG,
+                usize::MAX,
+                0,
+            ]
+        ),
+        -95
     );
     let locked_map = syscall(
         NR_MMAP,
@@ -10201,6 +10233,8 @@ fn check_oom_cap_mm_fixes() {
         assert_eq!(call(NR_PRCTL, 24, 5, 0), 0);
         assert_eq!(call(NR_PRCTL, 23, 5, 0), 0);
         assert_eq!(call(NR_PRCTL, 27, 0, 0), 0);
+        assert_eq!(call(NR_PRCTL, 28, 0x100, 0), -22); // 保留位 bit 8 返 -EINVAL
+        assert_eq!(call(NR_PRCTL, 28, 0x200, 0), -22); // 保留位 bit 9 返 -EINVAL
         assert_eq!(call(NR_PRCTL, 28, 3, 0), 0); // SECBIT_NOROOT | LOCKED
         assert_eq!(call(NR_PRCTL, 27, 0, 0), 3);
         assert_eq!(call(NR_PRCTL, 28, 0, 0), -1); // locked bit 不可清除
@@ -10394,7 +10428,71 @@ fn check_oom_cap_mm_fixes() {
             -22
         );
         let target_ts = [saved_rt[0] + 100, 0];
+        // TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET 在 CLOCK_REALTIME 跳变时取消并报告 -ECANCELED (-125)
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Itimerspec {
+            interval_sec: i64,
+            interval_nsec: i64,
+            value_sec: i64,
+            value_nsec: i64,
+        }
+        const _: () = assert!(core::mem::size_of::<Itimerspec>() == 32);
+        const _: () = assert!(core::mem::offset_of!(Itimerspec, value_sec) == 16);
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        const _: () = assert!(core::mem::size_of::<PollFd>() == 8);
+        const _: () = assert!(core::mem::offset_of!(PollFd, revents) == 6);
+        let tfd = call(NR_TIMERFD_CREATE, 0, 0x800, 0); // CLOCK_REALTIME | TFD_NONBLOCK
+        assert!(tfd >= 0);
+        let arm = Itimerspec {
+            value_sec: saved_rt[0] + 60,
+            ..Default::default()
+        };
+        assert_eq!(
+            syscall(
+                NR_TIMERFD_SETTIME,
+                [
+                    tfd as usize,
+                    3,
+                    (&arm as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
         assert_eq!(call(NR_CLOCK_SETTIME, 0, target_ts.as_ptr() as usize, 0), 0);
+        let mut pfd = PollFd {
+            fd: tfd as i32,
+            events: 1, // POLLIN
+            revents: 0,
+        };
+        let zero_ts = [0i64; 2];
+        assert_eq!(
+            syscall(
+                NR_PPOLL,
+                [
+                    (&mut pfd as *mut PollFd) as usize,
+                    1,
+                    zero_ts.as_ptr() as usize,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            1
+        );
+        assert_ne!(pfd.revents & 1, 0);
+        let mut tbuf = [0u8; 8];
+        assert_eq!(read(tfd as usize, &mut tbuf), -125); // ECANCELED
+        assert_eq!(read(tfd as usize, &mut tbuf), -11); // EAGAIN
         let mut after_rt = [0i64; 2];
         assert_eq!(
             call(NR_CLOCK_GETTIME, 0, after_rt.as_mut_ptr() as usize, 0),
@@ -10402,6 +10500,7 @@ fn check_oom_cap_mm_fixes() {
         );
         assert!(after_rt[0] >= saved_rt[0] + 100);
         assert_eq!(call(NR_CLOCK_SETTIME, 0, saved_rt.as_ptr() as usize, 0), 0);
+        assert_eq!(call(NR_CLOSE, tfd as usize, 0, 0), 0);
         let child_clk = fork();
         if child_clk == 0 {
             assert_eq!(call(NR_SETRESGID, 1000, 1000, 1000), 0);

@@ -11,6 +11,7 @@ use spin::Mutex;
 
 static ENTROPY: Mutex<Option<ChaCha20Rng>> = Mutex::new(None);
 static WALL_CLOCK: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
+static WALL_CLOCK_GEN: AtomicU64 = AtomicU64::new(0);
 pub(super) const RUNNING: &str = "R (running)";
 pub(super) const SLEEPING: &str = "S (sleeping)";
 pub(super) const STOPPED: &str = "T (stopped)";
@@ -467,8 +468,13 @@ pub fn realtime_ns() -> Option<u64> {
     epoch.checked_add(u64::try_from(elapsed).ok()?)
 }
 
+pub fn wall_clock_gen() -> u64 {
+    WALL_CLOCK_GEN.load(Ordering::Relaxed)
+}
+
 pub fn set_realtime_ns(ns: u64) {
     let ticks = crate::hal::read_time();
     let freq = timer_freq();
     *WALL_CLOCK.lock() = Some((ns, ticks, freq));
+    WALL_CLOCK_GEN.fetch_add(1, Ordering::Relaxed);
 }

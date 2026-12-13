@@ -697,9 +697,12 @@ impl Scheduler {
                 if d != 0 {
                     mem.check(d, abi::Itimerspec::SIZE, true)?;
                 }
-                let (old_rem, old_iv) =
-                    tf.borrow_mut()
-                        .settime(b & TFD_TIMER_ABSTIME != 0, val_total, iv_total);
+                let (old_rem, old_iv) = tf.borrow_mut().settime(
+                    b & TFD_TIMER_ABSTIME != 0,
+                    b & TFD_TIMER_CANCEL_ON_SET != 0,
+                    val_total,
+                    iv_total,
+                );
                 if d != 0 {
                     let out = abi::Itimerspec::from_ns(old_iv, old_rem).to_bytes();
                     mem.write(d, &out)?;
@@ -784,14 +787,17 @@ impl Scheduler {
                 27 => task.creds.securebits as usize, // PR_GET_SECUREBITS
                 28 => {
                     // PR_SET_SECUREBITS
+                    const SECURE_ALL_BITS: usize = 0x55;
+                    const SECURE_ALL_LOCKS: usize = SECURE_ALL_BITS << 1;
                     if task.creds.cap_effective & abi::CAP_SETPCAP == 0 {
                         return Err(EPERM);
                     }
-                    if b & !0x3ff != 0 {
+                    if b & !(SECURE_ALL_BITS | SECURE_ALL_LOCKS) != 0 {
                         return Err(EINVAL);
                     }
-                    let locked_mask = (task.creds.securebits & 0x2aa) >> 1;
-                    let locked_bits = (task.creds.securebits & 0x2aa) | locked_mask;
+                    let locked_mask = (task.creds.securebits & (SECURE_ALL_LOCKS as u32)) >> 1;
+                    let locked_bits =
+                        (task.creds.securebits & (SECURE_ALL_LOCKS as u32)) | locked_mask;
                     if (b as u32 ^ task.creds.securebits) & locked_bits != 0 {
                         return Err(EPERM);
                     }

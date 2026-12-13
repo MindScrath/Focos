@@ -41,3 +41,4 @@ pub const ENOTSOCK: isize = 88;
 pub const ENOPROTOOPT: isize = 92;
 pub const EOPNOTSUPP: isize = 95;
 pub const EAFNOSUPPORT: isize = 97;
+pub const ECANCELED: isize = 125;
