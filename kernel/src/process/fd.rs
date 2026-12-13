@@ -79,7 +79,6 @@ impl TimerFd {
                 let was_ready = self.expirations > 0 || self.canceled;
                 self.canceled = true;
                 self.expirations = 0;
-                self.deadline_ns = None;
                 if !was_ready {
                     self.read_gen = self.read_gen.wrapping_add(1);
                 }
@@ -117,12 +116,13 @@ impl TimerFd {
         cancel_on_set: bool,
         value_ns: u64,
         interval_ns: u64,
-    ) -> (u64, u64) {
+    ) -> ((u64, u64), bool) {
         let old = self.gettime();
+        let was_canceled = self.canceled;
         self.expirations = 0;
         self.canceled = false;
         self.interval_ns = interval_ns;
-        self.cancel_on_set = self.clockid == 0 && abstime && cancel_on_set;
+        self.cancel_on_set = value_ns != 0 && self.clockid == 0 && abstime && cancel_on_set;
         self.wall_clock_gen = super::runtime::wall_clock_gen();
         if value_ns == 0 {
             self.deadline_ns = None;
@@ -134,7 +134,7 @@ impl TimerFd {
             };
             self.deadline_ns = Some(dl);
         }
-        old
+        (old, was_canceled)
     }
 
     pub fn gettime(&mut self) -> (u64, u64) {

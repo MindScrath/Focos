@@ -5741,6 +5741,38 @@ extern "C" fn start(stack: *const usize) -> ! {
                 assert_ne!(pend & (1 << (12 - 1)), 0);
                 exit(0);
             }
+            b"exec-nnp-cap" => {
+                #[repr(C)]
+                struct CapHdr {
+                    version: u32,
+                    pid: i32,
+                }
+                #[repr(C)]
+                #[derive(Clone, Copy, Default)]
+                struct CapDat {
+                    effective: u32,
+                    permitted: u32,
+                    inheritable: u32,
+                }
+                let mut hdr = CapHdr {
+                    version: 0x2008_0522,
+                    pid: 0,
+                };
+                let mut data = [CapDat::default(); 2];
+                assert_eq!(
+                    call(
+                        90,
+                        (&mut hdr as *mut CapHdr) as usize,
+                        data.as_mut_ptr() as usize,
+                        0
+                    ),
+                    0
+                );
+                // 开启 PR_SET_NO_NEW_PRIVS 并通过 capset 放弃 CAP_SETPCAP(bit 8) 后，execve 不得重新拿回。
+                assert_eq!(data[0].permitted & (1 << 8), 0);
+                assert_eq!(data[0].effective & (1 << 8), 0);
+                exit(0);
+            }
             _ => {}
         }
     }
@@ -9900,10 +9932,14 @@ fn check_oom_cap_mm_fixes() {
     const NR_FSYNC: usize = 82;
     const NR_TIMERFD_CREATE: usize = 85;
     const NR_TIMERFD_SETTIME: usize = 86;
+    const NR_TIMERFD_GETTIME: usize = 87;
     const NR_CAPGET: usize = 90;
     const NR_CAPSET: usize = 91;
+    const NR_UNSHARE: usize = 97;
     const NR_CLOCK_SETTIME: usize = 112;
     const NR_CLOCK_GETTIME: usize = 113;
+    const NR_RT_SIGPROCMASK: usize = 135;
+    const NR_RT_SIGTIMEDWAIT: usize = 137;
     const NR_SETRESUID: usize = 147;
     const NR_SETRESGID: usize = 149;
     const NR_PRCTL: usize = 167;
@@ -9911,6 +9947,7 @@ fn check_oom_cap_mm_fixes() {
     const NR_ACCEPT: usize = 202;
     const NR_MUNMAP: usize = 215;
     const NR_CLONE: usize = 220;
+    const NR_EXECVE: usize = 221;
     const NR_MMAP: usize = 222;
     const NR_MINCORE: usize = 232;
     const NR_WAIT4: usize = 260;
@@ -10074,6 +10111,61 @@ fn check_oom_cap_mm_fixes() {
     assert_eq!(rb[0], 0x88);
     assert_eq!(call(NR_CLOSE, rfd as usize, 0, 0), 0);
     assert_eq!(call(NR_UNLINKAT, AT_FDCWD, retry_path, 0), 0);
+
+    // CLONE_NEWNS 子命名空间对父命名空间仍挂载的共享 /tmp 文件写脏页遇 ENOSPC 后退出，
+    // 不可误判为已卸载 TmpFs 而丢弃脏页；父命名空间释放空间后 fsync 必须完整落盘。
+    let ns_retry_path = c"/tmp/munmap_ns_retry".as_ptr() as usize;
+    let ns_filler_path = c"/tmp/munmap_ns_filler".as_ptr() as usize;
+    let ns_child = fork();
+    if ns_child == 0 {
+        assert_eq!(call(NR_UNSHARE, 0x20000, 0, 0), 0); // CLONE_NEWNS
+        let nfd = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, ns_retry_path, O_CREAT_RDWR_TRUNC, 0o600, 0, 0],
+        );
+        assert!(nfd >= 0);
+        assert_eq!(call(NR_FTRUNCATE, nfd as usize, 8192, 0), 0);
+        let ffd2 = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, ns_filler_path, O_CREAT_RDWR_TRUNC, 0o600, 0, 0],
+        );
+        assert!(ffd2 >= 0);
+        let mut hit = false;
+        for _ in 0..2200 {
+            let n = write(ffd2 as usize, &block);
+            if n == -28 {
+                hit = true;
+                break;
+            }
+            assert!(n > 0);
+        }
+        assert!(hit);
+        let nmap = syscall(NR_MMAP, [0, 8192, 3, MAP_SHARED, nfd as usize, 0]);
+        assert!(nmap > 0);
+        unsafe {
+            *(nmap as *mut u8) = 0x66;
+        }
+        assert_eq!(call(NR_MUNMAP, nmap as usize, 8192, 0), 0);
+        assert_eq!(call(NR_CLOSE, nfd as usize, 0, 0), 0);
+        assert_eq!(call(NR_CLOSE, ffd2 as usize, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(ns_child), 0);
+    assert_eq!(call(NR_UNLINKAT, AT_FDCWD, ns_filler_path, 0), 0);
+    let p_nfd = syscall(NR_OPENAT, [AT_FDCWD, ns_retry_path, 2, 0, 0, 0]); // O_RDWR
+    assert!(p_nfd >= 0);
+    assert_eq!(call(NR_FSYNC, p_nfd as usize, 0, 0), 0);
+    let mut ns_b = [0u8; 1];
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [p_nfd as usize, ns_b.as_mut_ptr() as usize, 1, 0, 0, 0]
+        ),
+        1
+    );
+    assert_eq!(ns_b[0], 0x66);
+    assert_eq!(call(NR_CLOSE, p_nfd as usize, 0, 0), 0);
+    assert_eq!(call(NR_UNLINKAT, AT_FDCWD, ns_retry_path, 0), 0);
 
     let big_path = c"/tmp/munmap_enospc_test".as_ptr() as usize;
     let bfd = syscall(
@@ -10316,6 +10408,42 @@ fn check_oom_cap_mm_fixes() {
     }
     assert_eq!(wait(child_nofix), 0);
 
+    // PR_SET_NO_NEW_PRIVS 下 root 通过 capset 放弃 CAP_SETPCAP 后 execve 不得重新拿回能力
+    let child_nnp = fork();
+    if child_nnp == 0 {
+        let mut hdr = CapUserHeader {
+            version: CAP_V3,
+            pid: 0,
+        };
+        let mut data = [CapUserData::default(); 2];
+        assert_eq!(
+            call(
+                NR_CAPGET,
+                (&mut hdr as *mut CapUserHeader) as usize,
+                data.as_mut_ptr() as usize,
+                0
+            ),
+            0
+        );
+        data[0].effective &= !(1 << 8);
+        data[0].permitted &= !(1 << 8);
+        assert_eq!(
+            call(
+                NR_CAPSET,
+                (&mut hdr as *mut CapUserHeader) as usize,
+                data.as_ptr() as usize,
+                0
+            ),
+            0
+        );
+        assert_eq!(syscall(NR_PRCTL, [38, 1, 0, 0, 0, 0]), 0); // PR_SET_NO_NEW_PRIVS
+        let prog = c"/init".as_ptr() as usize;
+        let argv = [prog, c"exec-nnp-cap".as_ptr() as usize, 0];
+        let _ = call(NR_EXECVE, prog, argv.as_ptr() as usize, 0);
+        exit(99);
+    }
+    assert_eq!(wait(child_nnp), 0);
+
     // 5. kcmp（FILE / VM / FILES / IO / EPOLL_TFD）与 CLONE_IO
     let me = call(NR_GETPID, 0, 0, 0) as usize;
     let mut kp = [0i32; 2];
@@ -10451,6 +10579,7 @@ fn check_oom_cap_mm_fixes() {
         let tfd = call(NR_TIMERFD_CREATE, 0, 0x800, 0); // CLOCK_REALTIME | TFD_NONBLOCK
         assert!(tfd >= 0);
         let arm = Itimerspec {
+            interval_sec: 5,
             value_sec: saved_rt[0] + 60,
             ..Default::default()
         };
@@ -10492,6 +10621,41 @@ fn check_oom_cap_mm_fixes() {
         assert_ne!(pfd.revents & 1, 0);
         let mut tbuf = [0u8; 8];
         assert_eq!(read(tfd as usize, &mut tbuf), -125); // ECANCELED
+        // 时钟跳变保留绝对/周期 deadline，读完 ECANCELED 后仍按原周期计划到期
+        let mut cur_spec = Itimerspec::default();
+        assert_eq!(
+            call(
+                NR_TIMERFD_GETTIME,
+                tfd as usize,
+                (&mut cur_spec as *mut Itimerspec) as usize,
+                0
+            ),
+            0
+        );
+        assert_eq!(cur_spec.interval_sec, 5);
+        assert_eq!(read(tfd as usize, &mut tbuf), 8);
+        assert!(u64::from_le_bytes(tbuf) >= 1);
+        // 再次跳变实时钟产生未读 canceled 后调用 timerfd_settime 撤防：应写出 old_value 并返回 -ECANCELED
+        assert_eq!(call(NR_CLOCK_SETTIME, 0, saved_rt.as_ptr() as usize, 0), 0);
+        let disarm = Itimerspec::default();
+        let mut old_spec = Itimerspec::default();
+        assert_eq!(
+            syscall(
+                NR_TIMERFD_SETTIME,
+                [
+                    tfd as usize,
+                    3,
+                    (&disarm as *const Itimerspec) as usize,
+                    (&mut old_spec as *mut Itimerspec) as usize,
+                    0,
+                    0
+                ]
+            ),
+            -125
+        );
+        assert_eq!(old_spec.interval_sec, 5);
+        // 撤防时已清除 cancel_on_set：后续 clock_settime 不得再触发 ECANCELED
+        assert_eq!(call(NR_CLOCK_SETTIME, 0, target_ts.as_ptr() as usize, 0), 0);
         assert_eq!(read(tfd as usize, &mut tbuf), -11); // EAGAIN
         let mut after_rt = [0i64; 2];
         assert_eq!(
@@ -10554,4 +10718,73 @@ fn check_oom_cap_mm_fixes() {
         c3
     );
     assert_eq!(wstatus >> 8, 37);
+
+    // clone3 自定义 exit_signal = SIGUSR1(10) 且非 root 子进程退出：
+    // siginfo_t 必须完整携带 CLD_EXITED(1)、si_pid、si_uid(1000) 与 si_status(42)。
+    let child_c3sig = fork();
+    if child_c3sig == 0 {
+        let usr1_mask: u64 = 1 << (10 - 1);
+        assert_eq!(
+            syscall(
+                NR_RT_SIGPROCMASK,
+                [0, (&usr1_mask as *const u64) as usize, 0, 8, 0, 0]
+            ),
+            0
+        );
+        let ca_usr1 = CloneArgs {
+            exit_signal: 10, // SIGUSR1
+            ..Default::default()
+        };
+        let c3u = call(NR_CLONE3, (&ca_usr1 as *const CloneArgs) as usize, 64, 0);
+        if c3u == 0 {
+            assert_eq!(call(NR_SETRESGID, 1000, 1000, 1000), 0);
+            assert_eq!(call(NR_SETRESUID, 1000, 1000, 1000), 0);
+            exit(42);
+        }
+        assert!(c3u > 0);
+        let mut raw_si = [0u8; 128];
+        let wt = [1i64, 0i64];
+        assert_eq!(
+            syscall(
+                NR_RT_SIGTIMEDWAIT,
+                [
+                    (&usr1_mask as *const u64) as usize,
+                    raw_si.as_mut_ptr() as usize,
+                    wt.as_ptr() as usize,
+                    8,
+                    0,
+                    0
+                ]
+            ),
+            10
+        );
+        let si_signo = i32::from_le_bytes(raw_si[0..4].try_into().unwrap());
+        let si_code = i32::from_le_bytes(raw_si[8..12].try_into().unwrap());
+        let si_pid = i32::from_le_bytes(raw_si[16..20].try_into().unwrap());
+        let si_uid = u32::from_le_bytes(raw_si[20..24].try_into().unwrap());
+        let si_status = i32::from_le_bytes(raw_si[24..28].try_into().unwrap());
+        assert_eq!(si_signo, 10);
+        assert_eq!(si_code, 1); // CLD_EXITED
+        assert_eq!(si_pid, c3u as i32);
+        assert_eq!(si_uid, 1000);
+        assert_eq!(si_status, 42);
+        let mut wst = 0i32;
+        assert_eq!(
+            syscall(
+                NR_WAIT4,
+                [
+                    c3u as usize,
+                    (&mut wst as *mut i32) as usize,
+                    0x8000_0000, // __WCLONE
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            c3u
+        );
+        assert_eq!(wst >> 8, 42);
+        exit(0);
+    }
+    assert_eq!(wait(child_c3sig), 0);
 }

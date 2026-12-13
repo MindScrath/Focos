@@ -16,6 +16,7 @@ pub(super) struct Info {
     pub sig: usize,
     code: i32,
     sender: usize,
+    uid: u32,
     timer_id: Option<i32>,
     overrun: i32,
     value: usize,
@@ -27,6 +28,7 @@ impl Info {
             sig,
             code: 128,
             sender: 0,
+            uid: 0,
             timer_id: None,
             overrun: 0,
             value: 0,
@@ -37,12 +39,13 @@ impl Info {
             sig,
             code: -2, // SI_TIMER
             sender: timer_id as usize,
+            uid: 0,
             timer_id: Some(timer_id),
             overrun,
             value,
         }
     }
-    pub fn child(pid: usize, status: i32) -> Self {
+    pub fn child(sig: usize, pid: usize, uid: u32, status: i32) -> Self {
         let (code, value) = if status == 0xffff {
             (6, 18) // CLD_CONTINUED, SIGCONT
         } else if status & 0xff == 0x7f {
@@ -53,9 +56,10 @@ impl Info {
             (2, status & 0x7f)
         };
         Self {
-            sig: super::SIGCHLD,
+            sig,
             code,
             sender: pid,
+            uid,
             timer_id: None,
             overrun: 0,
             value: value as usize,
@@ -66,6 +70,7 @@ impl Info {
             sig,
             code: 1,
             sender: 0,
+            uid: 0,
             timer_id: None,
             overrun: 0,
             value: address,
@@ -84,6 +89,7 @@ impl Info {
             buf[16..24].copy_from_slice(&self.value.to_le_bytes());
         } else {
             buf[16..20].copy_from_slice(&(self.sender as i32).to_le_bytes());
+            buf[20..24].copy_from_slice(&self.uid.to_le_bytes());
             buf[24..32].copy_from_slice(&self.value.to_le_bytes());
         }
         buf
@@ -979,6 +985,7 @@ impl Scheduler {
             sig: sig as usize,
             code,
             sender,
+            uid: task.creds.uid,
             timer_id: None,
             overrun: 0,
             value,

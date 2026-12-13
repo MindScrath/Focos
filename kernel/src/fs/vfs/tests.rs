@@ -525,6 +525,45 @@ fn historical_fd_survives_mount_namespace_drop_without_leak() {
 }
 
 #[test]
+fn live_fs_mounts_tracks_shared_tmpfs_across_mount_namespaces() {
+    use super::Filesystem;
+    let parent = Vfs::new(tmpfs(1));
+    let shared_fs: Arc<dyn Filesystem> = tmpfs(2);
+    let shared_key = super::fs_instance_key(&shared_fs);
+    parent.mount("/tmp", shared_fs).unwrap();
+
+    // 共享 TmpFs：子命名空间退出后父命名空间仍挂载，is_mounted 必须保持 true。
+    let child = parent.clone_namespace();
+    let shared_file = child
+        .open(
+            "/",
+            "/tmp/shared",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    assert!(shared_file.is_mounted());
+    drop(child);
+    assert!(shared_file.is_mounted());
+
+    // 私有 TmpFs：仅挂载在子命名空间，子命名空间退出后无任何存活挂载，is_mounted 变为 false。
+    let child2 = parent.clone_namespace();
+    let priv_fs: Arc<dyn Filesystem> = tmpfs(3);
+    child2.mount("/priv", priv_fs).unwrap();
+    let priv_file = child2
+        .open("/", "/priv/f", OpenFlags::CREAT | OpenFlags::RDWR, 0o644)
+        .unwrap();
+    assert!(priv_file.is_mounted());
+    drop(child2);
+    assert!(!priv_file.is_mounted());
+
+    // 显式卸载共享 TmpFs 后无任何存活挂载。
+    drop(shared_file);
+    parent.umount("/tmp").unwrap();
+    assert!(!parent.namespace().core().fs_has_live_mounts(shared_key));
+}
+
+#[test]
 fn mount_identity_tracks_inode_across_stacked_mounts_and_dotdot() {
     let vfs = Vfs::new(tmpfs(1));
     for path in ["/tree", "/tree/mnt", "/tree/other"] {

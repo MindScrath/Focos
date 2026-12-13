@@ -193,6 +193,9 @@ impl Creds {
         }
         if creds.securebits & abi::SECBIT_NOROOT == 0 && (creds.euid == 0 || creds.uid == 0) {
             creds.cap_permitted = (creds.cap_inheritable | creds.cap_bset) & abi::CAP_FULL_SET;
+            if no_new_privs {
+                creds.cap_permitted &= self.cap_permitted;
+            }
             creds.cap_effective = if creds.euid == 0 {
                 creds.cap_permitted
             } else {
@@ -653,15 +656,15 @@ impl Scheduler {
                     .borrow_mut()
                     .parent_notice
                     .take()
-                    .map(|status| (t.parent, t.tgid, status))
+                    .map(|status| (t.parent, t.tgid, t.creds.uid, status))
             })
             .collect();
-        for &(parent_pid, child_pid, status) in &notices {
+        for &(parent_pid, child_pid, child_uid, status) in &notices {
             if let Some(parent) = self.live().chain(running).find(|t| t.tgid == parent_pid)
                 && parent.signal_action(SIGCHLD).flags & abi::SA_NOCLDSTOP == 0
             {
                 parent
-                    .queue_group_signal(signal::Info::child(child_pid, status))
+                    .queue_group_signal(signal::Info::child(SIGCHLD, child_pid, child_uid, status))
                     .expect("standard SIGCHLD");
             }
         }
@@ -1551,12 +1554,12 @@ impl Scheduler {
         if task.exit_signal != 0
             && let Some(parent) = self.live().find(|t| t.tgid == task.parent)
         {
-            let info = if task.exit_signal == SIGCHLD {
-                signal::Info::child(task.tgid, status)
-            } else {
-                signal::Info::kernel(task.exit_signal)
-            };
-            let _ = parent.queue_group_signal(info);
+            let _ = parent.queue_group_signal(signal::Info::child(
+                task.exit_signal,
+                task.tgid,
+                task.creds.uid,
+                status,
+            ));
         }
         if task.exit_signal == SIGCHLD
             && self

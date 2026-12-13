@@ -495,6 +495,7 @@ impl Mount {
 
     fn register(self, core: &SharedVfsCore) -> Arc<Self> {
         *core.active_fs_mounts.lock().entry(self.fs_key).or_default() += 1;
+        *core.live_fs_mounts.lock().entry(self.fs_key).or_default() += 1;
         if let Some(dev) = self.backing_dev {
             core.active_backing_devices.lock().insert(dev, self.fs_key);
         }
@@ -652,6 +653,7 @@ pub struct SharedVfsCore {
     next_ns_id: AtomicU64,
     next_mount_id: AtomicU64,
     active_fs_mounts: Mutex<BTreeMap<FsKey, usize>>,
+    live_fs_mounts: Mutex<BTreeMap<FsKey, usize>>,
     active_backing_devices: Mutex<BTreeMap<usize, FsKey>>,
     open_inodes: Mutex<BTreeMap<(FsKey, u64), OpenInodeState>>,
     pending_unmounts: Mutex<BTreeMap<FsKey, Arc<dyn Filesystem>>>,
@@ -662,6 +664,15 @@ pub struct SharedVfsCore {
 impl SharedVfsCore {
     fn next_mount_id(&self) -> MountId {
         self.next_mount_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn fs_has_live_mounts(&self, fs_key: FsKey) -> bool {
+        self.live_fs_mounts
+            .lock()
+            .get(&fs_key)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     fn release_backing_devices_for_fs(&self, target_fs_key: FsKey) {
@@ -932,6 +943,18 @@ pub struct MountNamespace {
     // mounts 先于 core 释放，以便最后一个 Mount 注销并清理后端。
     mounts: RwLock<Vec<Arc<Mount>>>,
     core: Arc<SharedVfsCore>,
+}
+
+impl Drop for MountNamespace {
+    fn drop(&mut self) {
+        let mounts = self.mounts.get_mut();
+        let mut live = self.core.live_fs_mounts.lock();
+        for mount in mounts.iter() {
+            if !mount.unmounted_explicitly.load(Ordering::Relaxed) {
+                decrement_mount_count(&mut live, mount.fs_key);
+            }
+        }
+    }
 }
 
 impl MountNamespace {
@@ -1214,6 +1237,7 @@ impl Vfs {
             next_ns_id: AtomicU64::new(2),
             next_mount_id: AtomicU64::new(1),
             active_fs_mounts: Mutex::new(BTreeMap::new()),
+            live_fs_mounts: Mutex::new(BTreeMap::new()),
             active_backing_devices: Mutex::new(BTreeMap::new()),
             open_inodes: Mutex::new(BTreeMap::new()),
             pending_unmounts: Mutex::new(BTreeMap::new()),
@@ -1957,6 +1981,7 @@ impl Vfs {
         // 若根 inode 已回收，即使最后的后端卸载报错也不能保留失效的挂载点。
         self.ns.mounts.write().remove(pos);
         mount.unmounted_explicitly.store(true, Ordering::Relaxed);
+        decrement_mount_count(&mut core.live_fs_mounts.lock(), mount.fs_key);
         result
     }
 

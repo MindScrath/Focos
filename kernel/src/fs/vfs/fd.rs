@@ -199,7 +199,7 @@ impl OpenFileDescription {
     }
 
     pub fn is_mounted(&self) -> bool {
-        self.mount.active_namespace().is_some()
+        self.core.fs_has_live_mounts(self.mount.fs_key)
     }
 
     // 路径提示用于显示。目录已删除时，仍可从打开的 inode 开始查找。

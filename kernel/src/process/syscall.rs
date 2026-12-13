@@ -697,7 +697,7 @@ impl Scheduler {
                 if d != 0 {
                     mem.check(d, abi::Itimerspec::SIZE, true)?;
                 }
-                let (old_rem, old_iv) = tf.borrow_mut().settime(
+                let ((old_rem, old_iv), was_canceled) = tf.borrow_mut().settime(
                     b & TFD_TIMER_ABSTIME != 0,
                     b & TFD_TIMER_CANCEL_ON_SET != 0,
                     val_total,
@@ -706,6 +706,9 @@ impl Scheduler {
                 if d != 0 {
                     let out = abi::Itimerspec::from_ns(old_iv, old_rem).to_bytes();
                     mem.write(d, &out)?;
+                }
+                if was_canceled {
+                    return Err(ECANCELED);
                 }
                 0
             }
