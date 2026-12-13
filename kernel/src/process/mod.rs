@@ -255,6 +255,10 @@ struct Task {
     pdeathsig: i32,
     dumpable: u8,
     no_new_privs: bool,
+    personality: u32,
+    ioprio: u16,
+    timer_slack_ns: u64,
+    default_timer_slack_ns: u64,
     io_context: Rc<()>,
     sem_undo_id: Rc<usize>,
     usage: Usage,
@@ -448,6 +452,11 @@ enum Wait {
         start: u64,
         end: u64,
     },
+    Flock {
+        key: files::FlockKey,
+        file: Rc<fd::OpenFile>,
+        exclusive: bool,
+    },
     Stopped,
     SignalSet(u64, usize, Option<u64>),
     MsgSend(sysv_ipc::PendingMsgSend),
@@ -487,6 +496,12 @@ impl Pending {
             Self::EventFdWrite(write) => write.written(),
             Self::FdRead(read) => read.progress(),
             Self::Poll(_) | Self::Epoll(_) => 0,
+        }
+    }
+    fn signalfd_mask(&self) -> Option<u64> {
+        match self {
+            Self::FdRead(read) => read.signalfd_mask(),
+            _ => None,
         }
     }
     fn advance(&mut self, task: &mut Task, frequency: u64) -> Result<Option<usize>> {
@@ -705,8 +720,13 @@ impl Scheduler {
             timer_updates.stop_cont.extend(more.stop_cont);
             timer_updates.changed |= more.changed;
             wrote |= more.changed;
-            let wanted_signal =
-                matches!(wait, Wait::SignalSet(set, ..) if task.pending_mask() & *set != 0);
+            let wanted_signal = match wait {
+                Wait::SignalSet(set, ..) => task.pending_mask() & *set != 0,
+                Wait::Pending(op) => op
+                    .signalfd_mask()
+                    .is_some_and(|set| task.pending_mask() & set != 0),
+                _ => false,
+            };
             if !wanted_signal
                 && !matches!(wait, Wait::Vfork(_) | Wait::Stopped)
                 && task.consume_default_stop()
@@ -804,6 +824,24 @@ impl Scheduler {
                             .set_lock(*key, task.tgid, *l_type, *start, *end)
                             .is_ok()
                         {
+                            task.finish(0);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Wait::Flock {
+                        key,
+                        file,
+                        exclusive,
+                    } => {
+                        if task
+                            .files
+                            .flocks
+                            .try_lock(*key, file.ofd_id(), *exclusive)
+                            .is_ok()
+                        {
+                            file.set_flock_owner(Some((task.files.flocks.clone(), *key)));
                             task.finish(0);
                             true
                         } else {
@@ -1169,6 +1207,10 @@ impl Scheduler {
             pdeathsig: 0,
             dumpable: task.dumpable,
             no_new_privs: task.no_new_privs,
+            personality: task.personality,
+            ioprio: task.ioprio,
+            timer_slack_ns: task.timer_slack_ns,
+            default_timer_slack_ns: task.timer_slack_ns,
             io_context: if flags & abi::CLONE_IO != 0 {
                 task.io_context.clone()
             } else {
@@ -1473,6 +1515,26 @@ impl Scheduler {
         }
     }
 
+    fn find_reaper(&self, start_parent: usize) -> usize {
+        let mut cur = start_parent;
+        for _ in 0..1024 {
+            if cur <= 1 {
+                return 1;
+            }
+            if let Some(t) = self.live().find(|t| t.tgid == cur) {
+                if t.group_signals.borrow().is_child_subreaper {
+                    return cur;
+                }
+                cur = t.parent;
+            } else if let Some(z) = self.zombies.iter().find(|z| z.pid == cur) {
+                cur = z.parent;
+            } else {
+                return 1;
+            }
+        }
+        1
+    }
+
     fn exit_task(&mut self, task: Task, status: i32, whole_group: bool) -> Option<i32> {
         if whole_group {
             self.end_peers(task.tgid);
@@ -1523,14 +1585,15 @@ impl Scheduler {
             runtime::unregister_tgid(1);
             return Some(status);
         }
+        let reaper = self.find_reaper(task.parent);
         for child in self
             .ready
             .iter_mut()
             .chain(self.blocked.iter_mut().map(|(t, _)| t))
         {
             if child.parent == task.tgid {
-                child.parent = 1;
-                runtime::reparent(child.tgid, 1);
+                child.parent = reaper;
+                runtime::reparent(child.tgid, reaper);
                 child.exit_signal = SIGCHLD;
                 if child.pdeathsig > 0 {
                     let _ =
@@ -1538,19 +1601,30 @@ impl Scheduler {
                 }
             }
         }
-        let init_auto_reaps = self.live().any(|t| t.tgid == 1 && t.auto_reap_children());
+        let reaper_auto_reaps = self
+            .live()
+            .any(|t| t.tgid == reaper && t.auto_reap_children());
+        let mut reparented_zombies = Vec::new();
         self.zombies.retain_mut(|z| {
             if z.parent == task.tgid {
-                z.parent = 1;
+                z.parent = reaper;
                 z.exit_signal = SIGCHLD;
-                if init_auto_reaps {
+                if reaper_auto_reaps {
                     runtime::unregister_tgid(z.pid);
                     return false;
                 }
-                runtime::reparent(z.pid, 1);
+                runtime::reparent(z.pid, reaper);
+                reparented_zombies.push((z.pid, z.uid, z.status));
             }
             true
         });
+        if !reparented_zombies.is_empty()
+            && let Some(r) = self.live().find(|t| t.tgid == reaper)
+        {
+            for (zpid, zuid, zstatus) in reparented_zombies {
+                let _ = r.queue_group_signal(signal::Info::child(SIGCHLD, zpid, zuid, zstatus));
+            }
+        }
         if task.exit_signal != 0
             && let Some(parent) = self.live().find(|t| t.tgid == task.parent)
         {
@@ -2067,6 +2141,10 @@ pub unsafe fn run(
         pdeathsig: 0,
         dumpable,
         no_new_privs: false,
+        personality: 0,
+        ioprio: 0,
+        timer_slack_ns: 50_000,
+        default_timer_slack_ns: 50_000,
         io_context: Rc::new(()),
         sem_undo_id: Rc::new(1),
         usage: Usage::default(),
@@ -2100,6 +2178,7 @@ pub unsafe fn run(
     let reap_result = files.mappings.reap();
     files.shm.clear_all();
     files.locks.clear_all();
+    files.flocks.clear_all();
     if let Err(errno) = reap_result {
         hal::console_write_fmt(format_args!(
             "FocOS cleanup: file mapping reap failed errno={errno}\n"
