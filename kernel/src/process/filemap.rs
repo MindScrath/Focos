@@ -2,7 +2,7 @@
 use super::error::*;
 use crate::fs::{FsError, OpenFileDescription, OpenFlags};
 use crate::mm::{self, FrameTracker, PAGE_SIZE};
-use alloc::{collections::BTreeMap, rc::Rc, sync::Arc};
+use alloc::{collections::BTreeMap, rc::Rc, sync::Arc, vec::Vec};
 use core::cell::{Cell, RefCell};
 
 type Identity = (usize, u64);
@@ -231,17 +231,58 @@ impl FileMappings {
     }
 
     pub fn reap(&self) -> Result<()> {
+        if self.pages.borrow().is_empty() {
+            return Ok(());
+        }
         let mut result = Ok(());
-        self.pages.borrow_mut().retain(|_, p| {
+        let mut failed_keys: Vec<Key> = Vec::new();
+        let mut pages = self.pages.borrow_mut();
+        pages.retain(|&key, p| {
             if Rc::strong_count(p) > 1 {
                 return true;
             }
             if let Err(e) = p.flush() {
                 result = Err(e);
+                if failed_keys.try_reserve(1).is_ok() {
+                    failed_keys.push(key);
+                }
+                return true;
             }
-            // 无任何映射引用时必须释放该页，避免回写失败（如 ENOSPC）导致永久页帧/堆泄漏并连坐后续进程。
             false
         });
+        if !failed_keys.is_empty() {
+            // 仅当无任何用户映射与 fd，且文件已 unlink（nlink == 0）或属于已卸载的易失 TmpFs 时，
+            // 才安全释放失败脏页；仍挂载的存活文件及持久化磁盘脏页严格保留供 msync/fsync/sync 重试。
+            const TMPFS_MAGIC: u64 = 0x0102_1994;
+            let mut ofd_refs: BTreeMap<usize, (usize, bool)> = BTreeMap::new();
+            for p in pages.values() {
+                let ptr = Arc::as_ptr(&p.state.borrow().file) as usize;
+                let entry = ofd_refs.entry(ptr).or_insert((0, false));
+                entry.0 += 1;
+                entry.1 |= Rc::strong_count(p) > 1;
+            }
+            let mut any_live_failure = false;
+            for key in failed_keys {
+                let drop_orphan = pages.get(&key).is_some_and(|p| {
+                    let st = p.state.borrow();
+                    let ptr = Arc::as_ptr(&st.file) as usize;
+                    let (held_here, any_mapped) = ofd_refs.get(&ptr).copied().unwrap_or((0, true));
+                    let no_user_fd = !any_mapped && Arc::strong_count(&st.file) <= held_here;
+                    let unlinked = st.file.stat().map_or(true, |m| m.nlink == 0);
+                    let unmounted_tmpfs = !st.file.is_mounted()
+                        && st.file.stats().is_ok_and(|s| s.magic == TMPFS_MAGIC);
+                    no_user_fd && (unlinked || unmounted_tmpfs)
+                });
+                if drop_orphan {
+                    pages.remove(&key);
+                } else {
+                    any_live_failure = true;
+                }
+            }
+            if !any_live_failure {
+                result = Ok(());
+            }
+        }
         result
     }
 }

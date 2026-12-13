@@ -12,7 +12,7 @@ pub use address::{
 pub use frame::{
     FrameTracker, alloc_frame, alloc_frames, available_frames, init_frame_allocator, total_frames,
 };
-pub use heap::init_heap;
+pub use heap::{available_heap_bytes, init_heap};
 pub use page_table::{PTEFlags, PageTable, PageTableEntry, UserCopyError};
 
 #[cfg(target_arch = "riscv64")]

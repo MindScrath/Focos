@@ -237,6 +237,10 @@ pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 pub const CAP_SETPCAP: u64 = 1 << 8;
 /// Linux 6.x `CAP_LAST_CAP = 40` 对应的 41 位全集掩码。
 pub const CAP_FULL_SET: u64 = (1u64 << 41) - 1;
+pub const SECBIT_NOROOT: u32 = 1 << 0;
+pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
+pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
+pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
 
 pub const SIGKILL: usize = 9;
 pub const SIGSTOP: usize = 19;

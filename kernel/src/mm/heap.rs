@@ -35,3 +35,17 @@ pub unsafe fn init_heap() {
 /// 空操作，仅用于与裸机签名保持一致。
 #[cfg(not(target_os = "none"))]
 pub unsafe fn init_heap() {}
+
+/// 返回内核全局堆当前估算可用字节数（总容量扣除已分配块字节）。
+#[cfg(target_os = "none")]
+pub fn available_heap_bytes() -> usize {
+    let heap = HEAP_ALLOCATOR.lock();
+    heap.stats_total_bytes()
+        .saturating_sub(heap.stats_alloc_actual())
+}
+
+/// Host 测试目标下返回名义静态堆容量。
+#[cfg(not(target_os = "none"))]
+pub fn available_heap_bytes() -> usize {
+    KERNEL_HEAP_SIZE
+}

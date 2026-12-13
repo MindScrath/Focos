@@ -90,6 +90,11 @@ impl<T: SchedEntity> RunQueue<T> {
         self.bucket(rank).try_reserve(1).map_err(|_| ())
     }
 
+    #[allow(clippy::result_unit_err)]
+    pub fn try_reserve(&mut self, rank: SchedRank, additional: usize) -> Result<(), ()> {
+        self.bucket(rank).try_reserve(additional).map_err(|_| ())
+    }
+
     fn pushed(&mut self, rank: SchedRank) {
         self.len += 1;
         if let SchedRank::Realtime(priority) = rank {

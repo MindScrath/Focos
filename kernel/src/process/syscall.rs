@@ -182,6 +182,9 @@ impl Scheduler {
                     }
                     .map_err(FsError::to_errno)
                 })?;
+                if c == 0 {
+                    let _ = task.files.mappings.reap();
+                }
                 0
             }
             nr::RENAMEAT | nr::RENAMEAT2 | nr::LINKAT => {
@@ -658,6 +661,7 @@ impl Scheduler {
                 0
             }
             nr::SYNC => {
+                let _ = task.files.mappings.reap();
                 task.vfs().sync_all().map_err(FsError::to_errno)?;
                 0
             }
@@ -669,6 +673,7 @@ impl Scheduler {
                 let node = fd.node().map_err(|_| EINVAL)?;
                 task.files.mappings.sync_file(node)?;
                 node.sync().map_err(FsError::to_errno)?;
+                let _ = task.files.mappings.reap();
                 0
             }
             nr::TIMERFD_CREATE => task.fds.timerfd(a, b)?,
@@ -961,12 +966,14 @@ impl Scheduler {
                     task.files.locks.release_inode(task.tgid, node.identity());
                 }
                 task.fds.close(a)?;
+                let _ = task.files.mappings.reap();
                 0
             }
             nr::CLOSE_RANGE => {
                 for key in task.fds.close_range(a, b, c)? {
                     task.files.locks.release_inode(task.tgid, key);
                 }
+                let _ = task.files.mappings.reap();
                 0
             }
             nr::PIPE2 => {

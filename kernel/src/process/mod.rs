@@ -140,12 +140,17 @@ impl Default for Creds {
 
 impl Creds {
     pub(super) fn on_uid_change(&mut self, old_uid: u32, old_euid: u32, old_suid: u32) {
+        if self.securebits & abi::SECBIT_NO_SETUID_FIXUP != 0 {
+            return;
+        }
         if (old_uid == 0 || old_euid == 0 || old_suid == 0)
             && self.uid != 0
             && self.euid != 0
             && self.suid != 0
         {
-            self.cap_permitted = 0;
+            if self.securebits & abi::SECBIT_KEEP_CAPS == 0 {
+                self.cap_permitted = 0;
+            }
             self.cap_effective = 0;
         } else if old_euid == 0 && self.euid != 0 {
             self.cap_effective = 0;
@@ -183,10 +188,17 @@ impl Creds {
         creds.sgid = creds.egid;
         creds.fsuid = creds.euid;
         creds.fsgid = creds.egid;
-        if creds.euid == 0 {
-            creds.cap_permitted = abi::CAP_FULL_SET & creds.cap_bset;
-            creds.cap_effective = creds.cap_permitted;
-        } else if creds.uid != 0 {
+        if creds.securebits & abi::SECBIT_KEEP_CAPS_LOCKED == 0 {
+            creds.securebits &= !abi::SECBIT_KEEP_CAPS;
+        }
+        if creds.securebits & abi::SECBIT_NOROOT == 0 && (creds.euid == 0 || creds.uid == 0) {
+            creds.cap_permitted = (creds.cap_inheritable | creds.cap_bset) & abi::CAP_FULL_SET;
+            creds.cap_effective = if creds.euid == 0 {
+                creds.cap_permitted
+            } else {
+                0
+            };
+        } else {
             creds.cap_permitted = 0;
             creds.cap_effective = 0;
         }
@@ -952,7 +964,14 @@ impl Scheduler {
             )
         };
         let [raw_flags, sp, parent_tid, tls, child_tid, _] = args;
-        let flags = raw_flags as u32 as usize;
+        let high = raw_flags >> 32;
+        let flags = if high == 0
+            || (high == u32::MAX as usize && (raw_flags as u32 as usize) & abi::CLONE_IO != 0)
+        {
+            raw_flags as u32 as usize
+        } else {
+            return Err(EINVAL);
+        };
         const VFORK_VM: usize = abi::CLONE_VFORK | abi::CLONE_VM;
         const SETTLS: usize = 0x0008_0000;
         const PARENT_SETTID: usize = 0x0010_0000;
@@ -1004,9 +1023,19 @@ impl Scheduler {
                 return Err(EAGAIN);
             }
         }
+        let rank = SchedRank::from_policy(policy, priority);
         self.ready
-            .try_reserve_one(SchedRank::from_policy(policy, priority))
+            .try_reserve(rank, self.blocked.len() + 2)
             .map_err(|_| EAGAIN)?;
+        self.blocked
+            .try_reserve(self.ready.len() + 2)
+            .map_err(|_| EAGAIN)?;
+        self.zombies
+            .try_reserve(self.ready.len() + self.blocked.len() + 2)
+            .map_err(|_| EAGAIN)?;
+        if crate::mm::available_heap_bytes() < 2 * 1024 * 1024 {
+            return Err(ENOMEM);
+        }
         for (bit, ptr) in [(PARENT_SETTID, parent_tid), (CHILD_SETTID, child_tid)] {
             if flags & bit != 0 {
                 task.memory.borrow().check(ptr, 4, true)?;
@@ -1474,6 +1503,9 @@ impl Scheduler {
             runtime::remove_thread(&task, survivor, state);
         }
         drop(task.memory);
+        drop(task.fds);
+        drop(task.fs_context);
+        drop(task.mount_ns);
         let _ = task.files.mappings.reap();
         if survivor.is_some() {
             return None;

@@ -9895,6 +9895,8 @@ fn check_oom_cap_mm_fixes() {
     const NR_OPENAT: usize = 56;
     const NR_CLOSE: usize = 57;
     const NR_PIPE2: usize = 59;
+    const NR_PREAD64: usize = 67;
+    const NR_FSYNC: usize = 82;
     const NR_CAPGET: usize = 90;
     const NR_CAPSET: usize = 91;
     const NR_CLOCK_SETTIME: usize = 112;
@@ -9907,6 +9909,7 @@ fn check_oom_cap_mm_fixes() {
     const NR_MUNMAP: usize = 215;
     const NR_CLONE: usize = 220;
     const NR_MMAP: usize = 222;
+    const NR_MINCORE: usize = 232;
     const NR_WAIT4: usize = 260;
     const NR_KCMP: usize = 272;
     const NR_MEMBARRIER: usize = 283;
@@ -9914,11 +9917,13 @@ fn check_oom_cap_mm_fixes() {
 
     const O_CREAT_RDWR_TRUNC: usize = 0x242;
     const O_PATH: usize = 0x20_0000;
+    const MAP_SHARED: usize = 1;
     const MAP_PRIVATE: usize = 2;
     const MAP_SHARED_VALIDATE: usize = 3;
     const MAP_ANONYMOUS: usize = 0x20;
     const MAP_LOCKED: usize = 0x2000;
     const MAP_POPULATE: usize = 0x8000;
+    const MAP_NONBLOCK: usize = 0x10000;
     const CAP_V3: u32 = 0x2008_0522;
 
     // 1. O_PATH fd 调用 socket syscall 返回 -EBADF (-9) 而非 -ENOTSOCK (-88)
@@ -9949,6 +9954,94 @@ fn check_oom_cap_mm_fixes() {
     );
     assert!(locked_map > 0);
     assert_eq!(call(NR_MUNMAP, locked_map as usize, 8192, 0), 0);
+
+    // MAP_POPULATE | MAP_NONBLOCK 取消急切预填充，保持按需缺页
+    let nb_map = syscall(
+        NR_MMAP,
+        [
+            0,
+            16384,
+            3,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE | MAP_NONBLOCK,
+            usize::MAX,
+            0,
+        ],
+    );
+    assert!(nb_map > 0);
+    let mut mc = [0u8; 4];
+    assert_eq!(
+        call(NR_MINCORE, nb_map as usize, 16384, mc.as_mut_ptr() as usize),
+        0
+    );
+    assert_eq!(mc, [0, 0, 0, 0]);
+    unsafe {
+        *(nb_map as *mut u8) = 0x33;
+    }
+    assert_eq!(
+        call(NR_MINCORE, nb_map as usize, 16384, mc.as_mut_ptr() as usize),
+        0
+    );
+    assert_eq!(mc[0] & 1, 1);
+    assert_eq!(mc[1], 0);
+    assert_eq!(call(NR_MUNMAP, nb_map as usize, 16384, 0), 0);
+
+    // 存活文件在 ENOSPC 下 munmap 须释放 VMA 且保留脏页，释放空间后 fsync 重试必须完整落盘
+    let retry_path = c"/tmp/munmap_retry_test".as_ptr() as usize;
+    let filler_path = c"/tmp/munmap_filler_test".as_ptr() as usize;
+    let rfd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, retry_path, O_CREAT_RDWR_TRUNC, 0o600, 0, 0],
+    );
+    assert!(rfd >= 0);
+    assert_eq!(call(NR_FTRUNCATE, rfd as usize, 16384, 0), 0);
+    let ffd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, filler_path, O_CREAT_RDWR_TRUNC, 0o600, 0, 0],
+    );
+    assert!(ffd >= 0);
+    let block = [0x42u8; 4096];
+    let mut filled_enospc = false;
+    for _ in 0..2200 {
+        let n = write(ffd as usize, &block);
+        if n == -28 {
+            filled_enospc = true;
+            break;
+        }
+        assert!(n > 0);
+    }
+    assert!(filled_enospc);
+    let rmap = syscall(NR_MMAP, [0, 16384, 3, MAP_SHARED, rfd as usize, 0]);
+    assert!(rmap > 0);
+    unsafe {
+        *(rmap as *mut u8) = 0x77;
+        *((rmap as usize + 12288) as *mut u8) = 0x88;
+    }
+    assert_eq!(call(NR_MUNMAP, rmap as usize, 16384, 0), 0);
+    // 空间仍满时 fsync 报告 ENOSPC 且不丢脏页
+    assert_eq!(call(NR_FSYNC, rfd as usize, 0, 0), -28);
+    // 删除占位文件释放空间后，fsync 重试成功且数据完好
+    assert_eq!(call(NR_CLOSE, ffd as usize, 0, 0), 0);
+    assert_eq!(call(NR_UNLINKAT, AT_FDCWD, filler_path, 0), 0);
+    assert_eq!(call(NR_FSYNC, rfd as usize, 0, 0), 0);
+    let mut rb = [0u8; 1];
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [rfd as usize, rb.as_mut_ptr() as usize, 1, 0, 0, 0]
+        ),
+        1
+    );
+    assert_eq!(rb[0], 0x77);
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [rfd as usize, rb.as_mut_ptr() as usize, 1, 12288, 0, 0]
+        ),
+        1
+    );
+    assert_eq!(rb[0], 0x88);
+    assert_eq!(call(NR_CLOSE, rfd as usize, 0, 0), 0);
+    assert_eq!(call(NR_UNLINKAT, AT_FDCWD, retry_path, 0), 0);
 
     let big_path = c"/tmp/munmap_enospc_test".as_ptr() as usize;
     let bfd = syscall(
@@ -10140,6 +10233,55 @@ fn check_oom_cap_mm_fixes() {
     }
     assert_eq!(wait(child_cap), 0);
 
+    // securebits: SECBIT_KEEP_CAPS 保留 permitted，SECBIT_NO_SETUID_FIXUP 跳过 UID 变更清权
+    let child_keep = fork();
+    if child_keep == 0 {
+        assert_eq!(call(NR_PRCTL, 28, 0x10, 0), 0); // SECBIT_KEEP_CAPS
+        assert_eq!(call(NR_SETRESUID, 1000, 1000, 1000), 0);
+        let mut hdr = CapUserHeader {
+            version: CAP_V3,
+            pid: 0,
+        };
+        let mut data = [CapUserData::default(); 2];
+        assert_eq!(
+            call(
+                NR_CAPGET,
+                (&mut hdr as *mut CapUserHeader) as usize,
+                data.as_mut_ptr() as usize,
+                0
+            ),
+            0
+        );
+        assert_eq!(data[0].effective, 0);
+        assert_ne!(data[0].permitted, 0);
+        exit(0);
+    }
+    assert_eq!(wait(child_keep), 0);
+
+    let child_nofix = fork();
+    if child_nofix == 0 {
+        assert_eq!(call(NR_PRCTL, 28, 0x04, 0), 0); // SECBIT_NO_SETUID_FIXUP
+        assert_eq!(call(NR_SETRESUID, 1000, 1000, 1000), 0);
+        let mut hdr = CapUserHeader {
+            version: CAP_V3,
+            pid: 0,
+        };
+        let mut data = [CapUserData::default(); 2];
+        assert_eq!(
+            call(
+                NR_CAPGET,
+                (&mut hdr as *mut CapUserHeader) as usize,
+                data.as_mut_ptr() as usize,
+                0
+            ),
+            0
+        );
+        assert_ne!(data[0].effective, 0);
+        assert_ne!(data[0].permitted, 0);
+        exit(0);
+    }
+    assert_eq!(wait(child_nofix), 0);
+
     // 5. kcmp（FILE / VM / FILES / IO / EPOLL_TFD）与 CLONE_IO
     let me = call(NR_GETPID, 0, 0, 0) as usize;
     let mut kp = [0i32; 2];
@@ -10201,6 +10343,12 @@ fn check_oom_cap_mm_fixes() {
     assert_eq!(call(NR_CLOSE, dup_r as usize, 0, 0), 0);
     assert_eq!(call(NR_CLOSE, kp[0] as usize, 0, 0), 0);
     assert_eq!(call(NR_CLOSE, kp[1] as usize, 0, 0), 0);
+    // 高 32 位不支持标志（如 CLONE_CLEAR_SIGHAND 或非 CLONE_IO 符号扩展）必须返回 -EINVAL
+    assert_eq!(syscall(NR_CLONE, [1usize << 32, 0, 0, 0, 0, 0]), -22);
+    assert_eq!(
+        syscall(NR_CLONE, [0xffff_ffff_0000_0011usize, 0, 0, 0, 0, 0]),
+        -22
+    );
     // 带符号扩展的 CLONE_IO (0xffffffff_80000011) 共享 io_context
     let io_child = syscall(NR_CLONE, [0xffff_ffff_8000_0011usize, 0, 0, 0, 0, 0]);
     if io_child == 0 {
@@ -10224,6 +10372,14 @@ fn check_oom_cap_mm_fixes() {
         assert_eq!(call(NR_MEMBARRIER, 32, 0, 0), -1);
         assert_eq!(call(NR_MEMBARRIER, 64, 0, 0), 0);
         assert_eq!(call(NR_MEMBARRIER, 32, 0, 0), 0);
+        // fork 后子进程继承 membarrier 注册态，无需重新注册
+        let gc_mb = fork();
+        if gc_mb == 0 {
+            assert_eq!(call(NR_MEMBARRIER, 8, 0, 0), 0);
+            assert_eq!(call(NR_MEMBARRIER, 32, 0, 0), 0);
+            exit(0);
+        }
+        assert_eq!(wait(gc_mb), 0);
         exit(0);
     }
     assert_eq!(wait(child_mb), 0);

@@ -198,6 +198,10 @@ impl OpenFileDescription {
         Arc::ptr_eq(&self.core, ns.core()) && ns.contains_mount(self.mount.id)
     }
 
+    pub fn is_mounted(&self) -> bool {
+        self.mount.active_namespace().is_some()
+    }
+
     // 路径提示用于显示。目录已删除时，仍可从打开的 inode 开始查找。
     pub(super) fn path_hint_in(&self, ns: &MountNamespace) -> String {
         self.directory_path_locked(ns)
