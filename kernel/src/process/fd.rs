@@ -91,6 +91,7 @@ impl Pipe {
 pub(super) struct SignalFd {
     ino: u64,
     pub mask: u64,
+    pub mask_gen: u64,
 }
 
 struct EventFd {
@@ -1084,7 +1085,7 @@ impl OpenFile {
                 t.refresh();
                 (t.read_gen, 0)
             }
-            Kind::SignalFd(_) => (sig.1, 0),
+            Kind::SignalFd(sfd) => (sig.1.wrapping_add(sfd.borrow().mask_gen), 0),
             Kind::Epoll(ep) => ep.borrow().aggregate_event_gens(depth, sig),
             _ => (0, 0),
         }
@@ -1869,6 +1870,7 @@ impl Fds {
         let sfd = Rc::new(RefCell::new(SignalFd {
             ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
             mask,
+            mask_gen: 0,
         }));
         self.add(
             OpenFile::new(Kind::SignalFd(sfd), 0o600, 2 | (flags & NONBLOCK)),

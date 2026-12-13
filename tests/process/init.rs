@@ -10153,6 +10153,20 @@ fn check_signalfd_vm_pipe_ioprio_prctl() {
             -22
         );
         assert_eq!(syscall(NR_SIGNALFD4, [usize::MAX, 1, 8, 0, 0, 0]), -14);
+        assert_eq!(
+            syscall(
+                NR_SIGNALFD4,
+                [
+                    (-2isize) as usize,
+                    (&mask1 as *const u64) as usize,
+                    8,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            -9
+        );
         let mut old_mask = 0u64;
         assert_eq!(
             syscall(
@@ -10312,7 +10326,66 @@ fn check_signalfd_vm_pipe_ioprio_prctl() {
             1
         );
         assert_eq!(out_ev.data, 0x5151);
-        // 重设掩码包含 SIGUSR1 | SIGUSR2（不修改已有 NONBLOCK/CLOEXEC）
+        // EPOLLET 下先消费 SIGUSR1（此时 SIGUSR2 已挂起但不在掩码内），随后原地改掩码纳入 SIGUSR2 须触发新边沿
+        const EPOLLET: u32 = 1 << 31;
+        let ep_et = call(NR_EPOLL_CREATE1, O_CLOEXEC, 0, 0);
+        assert!(ep_et >= 0);
+        let ev_et = EpollEvent {
+            events: 1 | EPOLLET,
+            _pad: 0,
+            data: 0x6262,
+        };
+        assert_eq!(
+            syscall(
+                NR_EPOLL_CTL,
+                [
+                    ep_et as usize,
+                    1,
+                    sfd as usize,
+                    (&ev_et as *const EpollEvent) as usize,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        let mut et_out = EpollEvent::default();
+        assert_eq!(
+            syscall(
+                NR_EPOLL_PWAIT,
+                [
+                    ep_et as usize,
+                    (&mut et_out as *mut EpollEvent) as usize,
+                    1,
+                    0,
+                    0,
+                    8
+                ]
+            ),
+            1
+        );
+        assert_eq!(et_out.data, 0x6262);
+        assert_eq!(
+            call(NR_READ, sfd as usize, infos.as_mut_ptr() as usize, 128),
+            128
+        );
+        assert_eq!(infos[0].ssi_signo, SIGUSR1 as u32);
+        assert_eq!(infos[0].ssi_pid, me as u32);
+        assert_eq!(
+            syscall(
+                NR_EPOLL_PWAIT,
+                [
+                    ep_et as usize,
+                    (&mut et_out as *mut EpollEvent) as usize,
+                    1,
+                    0,
+                    0,
+                    8
+                ]
+            ),
+            0
+        );
+        // 重设掩码包含 SIGUSR1 | SIGUSR2（不修改已有 NONBLOCK/CLOEXEC），已挂起的 SIGUSR2 应立刻触发 EPOLLET
         assert_eq!(
             syscall(
                 NR_SIGNALFD4,
@@ -10322,13 +10395,27 @@ fn check_signalfd_vm_pipe_ioprio_prctl() {
         );
         assert_ne!(call(NR_FCNTL, sfd as usize, 3, 0) as usize & O_NONBLOCK, 0);
         assert_eq!(
-            call(NR_READ, sfd as usize, infos.as_mut_ptr() as usize, 256),
-            256
+            syscall(
+                NR_EPOLL_PWAIT,
+                [
+                    ep_et as usize,
+                    (&mut et_out as *mut EpollEvent) as usize,
+                    1,
+                    0,
+                    0,
+                    8
+                ]
+            ),
+            1
         );
-        assert_eq!(infos[0].ssi_signo, SIGUSR1 as u32);
-        assert_eq!(infos[0].ssi_pid, me as u32);
+        assert_eq!(et_out.data, 0x6262);
+        assert_eq!(
+            call(NR_READ, sfd as usize, infos[1..].as_mut_ptr() as usize, 128),
+            128
+        );
         assert_eq!(infos[1].ssi_signo, SIGUSR2 as u32);
         assert_eq!(infos[1].ssi_pid, me as u32);
+        assert_eq!(call(NR_CLOSE, ep_et as usize, 0, 0), 0);
         // 非 root 子进程退出投递 SIGCHLD 时，signalfd 必须保留子进程真实 UID
         let chld_mask = 1u64 << (17 - 1); // SIGCHLD
         assert_eq!(
@@ -10376,6 +10463,56 @@ fn check_signalfd_vm_pipe_ioprio_prctl() {
         assert_eq!(chld_info.ssi_status, 9);
         assert_eq!(call(NR_CLOSE, ep as usize, 0, 0), 0);
         assert_eq!(call(NR_CLOSE, sfd as usize, 0, 0), 0);
+        // 阻塞 signalfd read 在未屏蔽目标信号时应优先唤醒消费该信号，而非触发默认终止或 -EINTR
+        assert_eq!(
+            syscall(
+                NR_RT_SIGPROCMASK,
+                [
+                    2, // SIG_SETMASK
+                    (&old_mask as *const u64) as usize,
+                    0,
+                    8,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        let bsfd = syscall(
+            NR_SIGNALFD4,
+            [
+                usize::MAX,
+                (&mask1 as *const u64) as usize,
+                8,
+                O_CLOEXEC,
+                0,
+                0,
+            ],
+        );
+        assert!(bsfd >= 0);
+        let parent_pid = call(NR_GETPID, 0, 0, 0) as usize;
+        let sender = fork();
+        if sender == 0 {
+            let delay = [0i64, 5_000_000i64];
+            let _ = call(101, delay.as_ptr() as usize, 0, 0); // nanosleep 5ms
+            assert_eq!(call(NR_KILL, parent_pid, SIGUSR1, 0), 0);
+            exit(0);
+        }
+        assert!(sender > 0);
+        let mut unblk_info = SignalfdSiginfo::default();
+        assert_eq!(
+            call(
+                NR_READ,
+                bsfd as usize,
+                (&mut unblk_info as *mut SignalfdSiginfo) as usize,
+                128
+            ),
+            128
+        );
+        assert_eq!(unblk_info.ssi_signo, SIGUSR1 as u32);
+        assert_eq!(unblk_info.ssi_pid, sender as u32);
+        assert_eq!(wait(sender), 0);
+        assert_eq!(call(NR_CLOSE, bsfd as usize, 0, 0), 0);
         exit(0);
     }
     assert_eq!(wait(child), 0);

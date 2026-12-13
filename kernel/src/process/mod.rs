@@ -435,6 +435,12 @@ impl Pending {
             Self::Poll(_) | Self::Epoll(_) => 0,
         }
     }
+    fn signalfd_mask(&self) -> Option<u64> {
+        match self {
+            Self::FdRead(read) => read.signalfd_mask(),
+            _ => None,
+        }
+    }
     fn advance(&mut self, task: &mut Task, frequency: u64) -> Result<Option<usize>> {
         match self {
             Self::Write(write) => write.advance(task),
@@ -631,8 +637,13 @@ impl Scheduler {
             timer_updates.stop_cont.extend(more.stop_cont);
             timer_updates.changed |= more.changed;
             wrote |= more.changed;
-            let wanted_signal =
-                matches!(wait, Wait::SignalSet(set, ..) if task.pending_mask() & *set != 0);
+            let wanted_signal = match wait {
+                Wait::SignalSet(set, ..) => task.pending_mask() & *set != 0,
+                Wait::Pending(op) => op
+                    .signalfd_mask()
+                    .is_some_and(|set| task.pending_mask() & set != 0),
+                _ => false,
+            };
             if !wanted_signal
                 && !matches!(wait, Wait::Vfork(_) | Wait::Stopped)
                 && task.consume_default_stop()

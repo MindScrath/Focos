@@ -1336,14 +1336,19 @@ impl Scheduler {
                 let mut raw = [0u8; 8];
                 task.memory.borrow().read(b, &mut raw)?;
                 let mask = u64::from_le_bytes(raw) & !abi::UNMASKABLE_SIGNALS;
-                if a as i32 == -1 {
+                let ufd = a as i32;
+                if ufd == -1 {
                     task.fds.signalfd(mask, d)?
+                } else if ufd < -1 {
+                    return Err(EBADF);
                 } else {
                     let file = task.fds.get(a)?;
                     if file.is_path_only() {
                         return Err(EBADF);
                     }
-                    file.signalfd()?.borrow_mut().mask = mask;
+                    let mut sfd = file.signalfd()?.borrow_mut();
+                    sfd.mask = mask;
+                    sfd.mask_gen = sfd.mask_gen.wrapping_add(1);
                     a
                 }
             }
@@ -3708,6 +3713,10 @@ impl FdRead {
 
     pub(super) fn deadline(&self) -> Option<u64> {
         self.file.timer_deadline_ticks()
+    }
+
+    pub(super) fn signalfd_mask(&self) -> Option<u64> {
+        self.file.signalfd().ok().map(|s| s.borrow().mask)
     }
 
     pub(super) fn advance(&mut self, task: &mut Task) -> Result<Option<usize>> {
