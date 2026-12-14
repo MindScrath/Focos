@@ -488,6 +488,35 @@ fn check_console() {
         0
     );
 
+    // 控制终端归属与脱离语义：新会话不能无参窃取，root arg=1 可接管，TIOCNOTTY 释放后返 -ENOTTY。
+    const TIOCSCTTY: usize = 0x540E;
+    const TIOCNOTTY: usize = 0x5422;
+    const TIOCGSID: usize = 0x5429;
+    const NR_SETSID: usize = 157;
+    let ctty_child = fork();
+    if ctty_child == 0 {
+        let sid = call(NR_SETSID, 0, 0, 0);
+        assert!(sid > 0);
+        let mut got_sid = 0i32;
+        assert_eq!(
+            call(NR_IOCTL, tty, TIOCGSID, (&mut got_sid as *mut i32) as usize),
+            -25
+        );
+        assert_eq!(call(NR_IOCTL, tty, TIOCNOTTY, 0), -25);
+        assert_eq!(call(NR_IOCTL, tty, TIOCSCTTY, 0), -1);
+        assert_eq!(call(NR_IOCTL, tty, TIOCSCTTY, 1), 0);
+        assert_eq!(
+            call(NR_IOCTL, tty, TIOCGSID, (&mut got_sid as *mut i32) as usize),
+            0
+        );
+        assert_eq!(got_sid as isize, sid);
+        assert_eq!(call(NR_IOCTL, tty, TIOCNOTTY, 0), 0);
+        assert_eq!(call(NR_IOCTL, tty, TIOCNOTTY, 0), -25);
+        exit(0);
+    }
+    assert_eq!(wait(ctty_child), 0);
+    assert_eq!(call(NR_IOCTL, tty, TIOCSCTTY, 0), 0);
+
     assert_eq!(read(null, &mut byte), 0);
     let mut block = [0xa5u8; 8192];
     assert_eq!(write(null, &block), 8192);

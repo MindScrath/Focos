@@ -272,8 +272,16 @@ pub enum TtyReadWait {
     Ready,
     ReturnZero,
     Again,
-    Block,
+    /// 阻塞等待至少 `usize` 字节可读（或规范模式行/EOF）。
+    Block(usize),
+    /// `VMIN == 0, VTIME > 0`：立即启动 `tenths * 100ms` 定时，超时无字节返回 0。
     Timed(u8),
+    /// `VMIN > 0, VTIME > 0`：先等首字节，收到首字节后启动 `tenths * 100ms` 字节间定时，
+    /// 直到凑齐 `min` 字节或字节间超时到期返回已收字节。
+    InterByte {
+        min: usize,
+        tenths: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,6 +302,8 @@ struct TtyState {
     readable_bytes: usize,
     read_gen: u64,
     pending_signals: VecDeque<usize>,
+    output_stopped: bool,
+    tx_pending: VecDeque<u8>,
 }
 
 impl Default for TtyState {
@@ -308,6 +318,8 @@ impl Default for TtyState {
             readable_bytes: 0,
             read_gen: 0,
             pending_signals: VecDeque::new(),
+            output_stopped: false,
+            tx_pending: VecDeque::new(),
         }
     }
 }
@@ -322,7 +334,8 @@ impl TtyState {
     }
 
     fn push_ready(&mut self, unit: ReadyUnit) {
-        if self.ready.len() >= MAX_INPUT_BYTES {
+        // 允许容纳当前已满的编辑行（含行尾换行符）与已有未读队列，同时保持严格内存上界。
+        if self.ready.len() >= MAX_INPUT_BYTES * 2 {
             return;
         }
         let was_empty = self.ready.is_empty();
@@ -349,34 +362,61 @@ impl TtyState {
         self.readable_bytes = 0;
     }
 
-    fn write_cooked(&self, backend: &dyn SerialBackend, data: &[u8]) {
-        if self.termios.c_oflag & (OPOST | ONLCR) != (OPOST | ONLCR) {
+    fn emit_raw(&mut self, backend: &dyn SerialBackend, data: &[u8]) {
+        if !self.output_stopped {
             backend.write_bytes(data);
+            return;
+        }
+        for &b in data {
+            if self.tx_pending.len() >= MAX_INPUT_BYTES {
+                break;
+            }
+            self.tx_pending.push_back(b);
+        }
+    }
+
+    fn flush_tx(&mut self, backend: &dyn SerialBackend) {
+        if self.output_stopped || self.tx_pending.is_empty() {
+            return;
+        }
+        let (a, b) = self.tx_pending.as_slices();
+        if !a.is_empty() {
+            backend.write_bytes(a);
+        }
+        if !b.is_empty() {
+            backend.write_bytes(b);
+        }
+        self.tx_pending.clear();
+    }
+
+    fn write_cooked(&mut self, backend: &dyn SerialBackend, data: &[u8]) {
+        if self.termios.c_oflag & (OPOST | ONLCR) != (OPOST | ONLCR) {
+            self.emit_raw(backend, data);
             return;
         }
         let mut start = 0usize;
         for (i, &b) in data.iter().enumerate() {
             if b == b'\n' {
                 if i > start {
-                    backend.write_bytes(&data[start..i]);
+                    self.emit_raw(backend, &data[start..i]);
                 }
-                backend.write_bytes(b"\r\n");
+                self.emit_raw(backend, b"\r\n");
                 start = i + 1;
             }
         }
         if start < data.len() {
-            backend.write_bytes(&data[start..]);
+            self.emit_raw(backend, &data[start..]);
         }
     }
 
-    fn echo_byte(&self, backend: &dyn SerialBackend, byte: u8) {
+    fn echo_byte(&mut self, backend: &dyn SerialBackend, byte: u8) {
         if byte == b'\n' {
             self.write_cooked(backend, b"\n");
         } else if byte < 0x20 && byte != b'\t' && byte != b'\r' {
             let repr = [b'^', byte + b'@'];
-            backend.write_bytes(&repr);
+            self.emit_raw(backend, &repr);
         } else {
-            backend.write_bytes(&[byte]);
+            self.emit_raw(backend, &[byte]);
         }
     }
 
@@ -422,6 +462,19 @@ impl TtyState {
             }
         }
 
+        // IXON 软件流控：消费 VSTOP/VSTART 控制字符，暂停或恢复输出并刷出暂存字节。
+        if iflag & IXON != 0 && byte != 0 {
+            if byte == self.termios.c_cc[VSTOP] {
+                self.output_stopped = true;
+                return;
+            }
+            if byte == self.termios.c_cc[VSTART] {
+                self.output_stopped = false;
+                self.flush_tx(backend);
+                return;
+            }
+        }
+
         if !self.is_canonical() {
             if self.echo_enabled() {
                 self.echo_byte(backend, byte);
@@ -440,7 +493,7 @@ impl TtyState {
 
         if byte != 0 && (byte == erase || byte == 0x08) {
             if self.edit_buf.pop().is_some() && self.echo_enabled() && lflag & ECHOE != 0 {
-                backend.write_bytes(b"\x08 \x08");
+                self.emit_raw(backend, b"\x08 \x08");
             }
             return;
         }
@@ -450,7 +503,7 @@ impl TtyState {
             if self.echo_enabled() && lflag & ECHOK != 0 {
                 if lflag & ECHOE != 0 {
                     for _ in 0..count {
-                        backend.write_bytes(b"\x08 \x08");
+                        self.emit_raw(backend, b"\x08 \x08");
                     }
                 } else {
                     self.write_cooked(backend, b"\n");
@@ -478,7 +531,7 @@ impl TtyState {
             }
             if self.echo_enabled() && lflag & ECHOE != 0 {
                 for _ in 0..popped {
-                    backend.write_bytes(b"\x08 \x08");
+                    self.emit_raw(backend, b"\x08 \x08");
                 }
             }
             return;
@@ -508,7 +561,8 @@ impl TtyState {
             return;
         }
 
-        if self.edit_buf.len() < MAX_INPUT_BYTES {
+        // 始终为行终止符保留 1 字节空间，超出上限的普通字符被丢弃，但行编辑键与换行符仍可恢复。
+        if self.edit_buf.len() < MAX_INPUT_BYTES - 1 {
             self.edit_buf.push(byte);
             if self.echo_enabled() {
                 self.echo_byte(backend, byte);
@@ -517,9 +571,10 @@ impl TtyState {
     }
 
     fn drain_hardware(&mut self, backend: &dyn SerialBackend) {
-        // 每次最多排空一轮缓冲容量，防止单次调用死循环。
+        // 每次最多排空一轮缓冲容量，防止单次调用死循环；仅当就绪队列已满时停止排空，
+        // 避免规范模式 edit_buf 写满后阻塞后续换行、退格或整行删除字符。
         for _ in 0..MAX_INPUT_BYTES {
-            if self.ready.len() + self.edit_buf.len() >= MAX_INPUT_BYTES {
+            if self.ready.len() >= MAX_INPUT_BYTES {
                 break;
             }
             let Some(byte) = backend.try_read_byte() else {
@@ -579,6 +634,10 @@ impl TtyConsole {
     fn apply_termios2_locked(&self, st: &mut TtyState, next: Termios2, flush_input: bool) {
         let was_canon = st.is_canonical();
         st.termios = next;
+        if st.termios.c_iflag & IXON == 0 && st.output_stopped {
+            st.output_stopped = false;
+            st.flush_tx(self.backend.as_ref());
+        }
         if flush_input {
             st.flush_input();
         } else if was_canon && !st.is_canonical() && !st.edit_buf.is_empty() {
@@ -588,6 +647,18 @@ impl TtyConsole {
                 st.push_ready(ReadyUnit::Byte(b));
             }
         }
+    }
+
+    pub fn set_output_stopped(&self, stopped: bool) {
+        let mut st = self.state.lock();
+        st.output_stopped = stopped;
+        if !stopped {
+            st.flush_tx(self.backend.as_ref());
+        }
+    }
+
+    pub fn output_stopped(&self) -> bool {
+        self.state.lock().output_stopped
     }
 
     pub fn winsize(&self) -> Winsize {
@@ -634,6 +705,30 @@ impl TtyConsole {
         st.read_gen
     }
 
+    pub fn has_eof_front(&self) -> bool {
+        let mut st = self.state.lock();
+        st.drain_hardware(self.backend.as_ref());
+        matches!(st.ready.front(), Some(ReadyUnit::Eof))
+    }
+
+    /// 检查针对特定读缓冲长度 `count` 是否已满足唤醒条件（`min(VMIN, count)`）。
+    pub fn read_ready_for(&self, count: usize) -> bool {
+        let mut st = self.state.lock();
+        st.drain_hardware(self.backend.as_ref());
+        if st.is_canonical() {
+            !st.ready.is_empty()
+        } else {
+            let vmin = st.termios.c_cc[VMIN] as usize;
+            let vtime = st.termios.c_cc[VTIME];
+            if vmin > 0 && vtime == 0 {
+                let need = vmin.min(count).max(1);
+                st.readable_bytes >= need || matches!(st.ready.front(), Some(ReadyUnit::Eof))
+            } else {
+                !st.ready.is_empty()
+            }
+        }
+    }
+
     /// 供 `read()` 系统调用根据规范/非规范 `VMIN`/`VTIME` 判断是否立即读、返 0 或定时阻塞。
     pub fn read_wait_check(&self, count: usize, nonblocking: bool) -> TtyReadWait {
         let mut st = self.state.lock();
@@ -647,7 +742,7 @@ impl TtyConsole {
             } else if nonblocking {
                 TtyReadWait::Again
             } else {
-                TtyReadWait::Block
+                TtyReadWait::Block(1)
             };
         }
         if nonblocking {
@@ -679,15 +774,18 @@ impl TtyConsole {
                 if st.readable_bytes >= need || matches!(st.ready.front(), Some(ReadyUnit::Eof)) {
                     TtyReadWait::Ready
                 } else {
-                    TtyReadWait::Block
+                    TtyReadWait::Block(need)
                 }
             }
-            (min, _) => {
-                if !st.ready.is_empty() {
+            (min, t) => {
+                let need = min.min(count).max(1);
+                if st.readable_bytes >= need || matches!(st.ready.front(), Some(ReadyUnit::Eof)) {
                     TtyReadWait::Ready
                 } else {
-                    let _ = min;
-                    TtyReadWait::Block
+                    TtyReadWait::InterByte {
+                        min: need,
+                        tenths: t,
+                    }
                 }
             }
         }
@@ -762,7 +860,7 @@ impl ConsoleIo for TtyConsole {
     }
 
     fn write(&self, data: &[u8]) -> Result<usize, FsError> {
-        let st = self.state.lock();
+        let mut st = self.state.lock();
         st.write_cooked(self.backend.as_ref(), data);
         Ok(data.len())
     }
@@ -887,5 +985,83 @@ mod tests {
         t.c_cc[VTIME] = 2;
         tty.set_termios(t, true);
         assert_eq!(tty.read_wait_check(4, false), TtyReadWait::Timed(2));
+    }
+
+    #[test]
+    fn vmin_respects_buffer_length_and_interbyte_wait() {
+        let serial = Arc::new(MockSerial::default());
+        let tty = TtyConsole::new(serial.clone());
+
+        let mut t = tty.termios();
+        t.c_lflag &= !(ICANON | ECHO | ISIG);
+        t.c_cc[VMIN] = 5;
+        t.c_cc[VTIME] = 0;
+        tty.set_termios(t, true);
+
+        // VMIN=5, VTIME=0, 请求 2 字节时只需等待 2 字节而非 5 字节。
+        assert_eq!(tty.read_wait_check(2, false), TtyReadWait::Block(2));
+        serial.push(b"a");
+        assert!(!tty.read_ready_for(2));
+        serial.push(b"b");
+        assert!(tty.read_ready_for(2));
+        assert_eq!(tty.read_wait_check(2, false), TtyReadWait::Ready);
+        let mut buf = [0u8; 4];
+        assert_eq!(tty.read(&mut buf[..2]), Ok(2));
+        assert_eq!(&buf[..2], b"ab");
+
+        // VMIN=4, VTIME=1 时，到达 1 字节不能直接 Ready，应进入 InterByte 等待凑齐或超时。
+        t.c_cc[VMIN] = 4;
+        t.c_cc[VTIME] = 1;
+        tty.set_termios(t, true);
+        assert_eq!(
+            tty.read_wait_check(10, false),
+            TtyReadWait::InterByte { min: 4, tenths: 1 }
+        );
+        serial.push(b"x");
+        assert_eq!(
+            tty.read_wait_check(10, false),
+            TtyReadWait::InterByte { min: 4, tenths: 1 }
+        );
+        serial.push(b"yzw");
+        assert_eq!(tty.read_wait_check(10, false), TtyReadWait::Ready);
+    }
+
+    #[test]
+    fn canonical_full_edit_buffer_remains_recoverable() {
+        let serial = Arc::new(MockSerial::default());
+        let tty = TtyConsole::new(serial.clone());
+
+        // 连续写入超过 4096 字节非换行符，再输入换行符，终端不能卡死且应提交完整一行。
+        let filler = alloc::vec![b'a'; MAX_INPUT_BYTES + 16];
+        serial.push(&filler);
+        assert!(!tty.read_ready());
+        // 退格 1 字节再补 'z' 和换行，确认编辑键和终止符仍可消费。
+        serial.push(b"\x7fz\n");
+        assert!(tty.read_ready());
+        let mut out = alloc::vec![0u8; MAX_INPUT_BYTES + 16];
+        let n = tty.read(&mut out).unwrap();
+        assert_eq!(n, MAX_INPUT_BYTES);
+        assert_eq!(out[n - 2], b'z');
+        assert_eq!(out[n - 1], b'\n');
+    }
+
+    #[test]
+    fn ixon_stops_and_resumes_output_without_queuing_flow_chars() {
+        let serial = Arc::new(MockSerial::default());
+        let tty = TtyConsole::new(serial.clone());
+
+        // 默认开启 IXON：^S 消费并暂停输出，^Q 恢复并刷出暂存字节，不进入应用读队列。
+        serial.push(b"\x13");
+        let _ = tty.poll_input();
+        assert!(tty.output_stopped());
+        assert_eq!(tty.readable_bytes(), 0);
+        assert_eq!(tty.write(b"hold\n"), Ok(5));
+        assert!(serial.take_tx().is_empty());
+
+        serial.push(b"\x11");
+        let _ = tty.poll_input();
+        assert!(!tty.output_stopped());
+        assert_eq!(tty.readable_bytes(), 0);
+        assert_eq!(serial.take_tx(), b"hold\r\n");
     }
 }

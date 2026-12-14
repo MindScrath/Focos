@@ -766,6 +766,9 @@ impl Task {
         match wait {
             Wait::Child(_)
             | Wait::Read(_)
+            | Wait::TtyRead {
+                timeout_ticks: 0, ..
+            }
             | Wait::SocketWrite(_)
             | Wait::PipeWrite(_)
             | Wait::FileLock { .. }

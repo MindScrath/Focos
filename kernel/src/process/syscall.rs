@@ -1887,6 +1887,8 @@ impl Scheduler {
                 }
                 let tgid = task.tgid;
                 task.group = tgid;
+                task.session = tgid;
+                task.has_ctty = false;
                 for t in self
                     .ready
                     .iter_mut()
@@ -1894,6 +1896,8 @@ impl Scheduler {
                 {
                     if t.tgid == tgid {
                         t.group = tgid;
+                        t.session = tgid;
+                        t.has_ctty = false;
                     }
                 }
                 tgid
@@ -4051,20 +4055,56 @@ fn io(
         }
     }
     if !write && len != 0 && file.socket().is_err() {
+        let expired = core::mem::take(&mut task.tty_read_expired);
         if let Ok(node) = file.node()
             && node.readable()
             && let Some(tty) = node.console_io().and_then(|c| c.tty())
         {
-            use crate::fs::TtyReadWait;
-            match tty.read_wait_check(cap, file.flags() & NONBLOCK != 0) {
-                TtyReadWait::Ready => {}
-                TtyReadWait::ReturnZero => return Ok(Action::Return(0)),
-                TtyReadWait::Again => return Err(EAGAIN),
-                TtyReadWait::Block => return Ok(Action::Block(Wait::Read(fd))),
-                TtyReadWait::Timed(tenths) => {
-                    let ticks = (u128::from(tenths) * u128::from(frequency)).div_ceil(10) as u64;
-                    let deadline = hal::read_time().saturating_add(ticks.max(1));
-                    return Ok(Action::Block(Wait::TtyTimedRead { fd, deadline }));
+            if !expired {
+                use crate::fs::TtyReadWait;
+                match tty.read_wait_check(cap, file.flags() & NONBLOCK != 0) {
+                    TtyReadWait::Ready => {}
+                    TtyReadWait::ReturnZero => return Ok(Action::Return(0)),
+                    TtyReadWait::Again => return Err(EAGAIN),
+                    TtyReadWait::Block(min_bytes) => {
+                        return Ok(Action::Block(Wait::TtyRead {
+                            fd,
+                            min_bytes,
+                            timeout_ticks: 0,
+                            deadline: None,
+                            seen_bytes: 0,
+                            return_zero_on_timeout: false,
+                        }));
+                    }
+                    TtyReadWait::Timed(tenths) => {
+                        let ticks = ((u128::from(tenths) * u128::from(frequency)).div_ceil(10)
+                            as u64)
+                            .max(1);
+                        let deadline = hal::read_time().saturating_add(ticks);
+                        return Ok(Action::Block(Wait::TtyRead {
+                            fd,
+                            min_bytes: 1,
+                            timeout_ticks: ticks,
+                            deadline: Some(deadline),
+                            seen_bytes: 0,
+                            return_zero_on_timeout: true,
+                        }));
+                    }
+                    TtyReadWait::InterByte { min, tenths } => {
+                        let ticks = ((u128::from(tenths) * u128::from(frequency)).div_ceil(10)
+                            as u64)
+                            .max(1);
+                        let avail = tty.readable_bytes();
+                        let deadline = (avail > 0).then(|| hal::read_time().saturating_add(ticks));
+                        return Ok(Action::Block(Wait::TtyRead {
+                            fd,
+                            min_bytes: min,
+                            timeout_ticks: ticks,
+                            deadline,
+                            seen_bytes: avail,
+                            return_zero_on_timeout: false,
+                        }));
+                    }
                 }
             }
         } else if !file.read_ready() {
@@ -5187,6 +5227,10 @@ impl Scheduler {
                     if pgid <= 0 {
                         return Err(EINVAL);
                     }
+                    let owner_sid = tty.session_id();
+                    if owner_sid != 0 && (!task.has_ctty || owner_sid != task.session) {
+                        return Err(ENOTTY);
+                    }
                     let target = pgid as usize;
                     let exists = task.group == target
                         || self.live().any(|t| t.group == target)
@@ -5198,16 +5242,94 @@ impl Scheduler {
                     return Ok(0);
                 }
                 TIOCGSID => {
-                    let sid = tty.session_id() as i32;
+                    let owner_sid = tty.session_id();
+                    if owner_sid == 0 || !task.has_ctty || owner_sid != task.session {
+                        return Err(ENOTTY);
+                    }
+                    let sid = owner_sid as i32;
                     task.memory.borrow().write(arg, &sid.to_le_bytes())?;
                     return Ok(0);
                 }
                 TIOCSCTTY => {
-                    tty.set_session_id(task.group);
+                    // 已以此 tty 为控制终端则幂等返回 0。
+                    if task.has_ctty && tty.session_id() == task.session {
+                        return Ok(0);
+                    }
+                    // 仅允许会话首进程（session leader）且当前无其他控制终端时获取控制终端。
+                    if task.session != task.tgid || task.has_ctty {
+                        return Err(EPERM);
+                    }
+                    let old_sid = tty.session_id();
+                    if old_sid != 0 && old_sid != task.session {
+                        // 已被其他会话占用：仅允许 root 传 arg == 1 强制接管。
+                        if arg != 1 || task.creds.euid != 0 {
+                            return Err(EPERM);
+                        }
+                        for t in self
+                            .ready
+                            .iter_mut()
+                            .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                        {
+                            if t.session == old_sid {
+                                t.has_ctty = false;
+                            }
+                        }
+                    }
+                    tty.set_session_id(task.session);
                     tty.set_fg_pgrp(task.group);
+                    task.has_ctty = true;
+                    let my_sid = task.session;
+                    for t in self
+                        .ready
+                        .iter_mut()
+                        .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                    {
+                        if t.session == my_sid {
+                            t.has_ctty = true;
+                        }
+                    }
                     return Ok(0);
                 }
-                TIOCNOTTY => return Ok(0),
+                TIOCNOTTY => {
+                    if !task.has_ctty || tty.session_id() != task.session {
+                        return Err(ENOTTY);
+                    }
+                    let my_sid = task.session;
+                    if task.session == task.tgid {
+                        let old_fg = tty.fg_pgrp();
+                        tty.set_session_id(0);
+                        tty.set_fg_pgrp(0);
+                        task.has_ctty = false;
+                        for t in self
+                            .ready
+                            .iter_mut()
+                            .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                        {
+                            if t.session == my_sid {
+                                t.has_ctty = false;
+                            }
+                        }
+                        if old_fg != 0 && old_fg != task.group {
+                            const SIGHUP: usize = 1;
+                            const SIGCONT: usize = 18;
+                            self.send_group_signal(old_fg, SIGHUP, Some(task));
+                            self.send_group_signal(old_fg, SIGCONT, Some(task));
+                        }
+                    } else {
+                        let tgid = task.tgid;
+                        task.has_ctty = false;
+                        for t in self
+                            .ready
+                            .iter_mut()
+                            .chain(self.blocked.iter_mut().map(|(t, _)| t))
+                        {
+                            if t.tgid == tgid {
+                                t.has_ctty = false;
+                            }
+                        }
+                    }
+                    return Ok(0);
+                }
                 TCFLSH => {
                     match arg {
                         0 | 2 => tty.flush_input(),
@@ -5216,7 +5338,16 @@ impl Scheduler {
                     }
                     return Ok(0);
                 }
-                TCSBRK | TCXONC => return Ok(0),
+                TCXONC => {
+                    match arg {
+                        0 => tty.set_output_stopped(true),  // TCOOFF
+                        1 => tty.set_output_stopped(false), // TCOON
+                        2 | 3 => {}                         // TCIOFF / TCION
+                        _ => return Err(EINVAL),
+                    }
+                    return Ok(0);
+                }
+                TCSBRK => return Ok(0),
                 FIONREAD => {
                     let avail = tty.readable_bytes().min(i32::MAX as usize) as i32;
                     task.memory.borrow().write(arg, &avail.to_le_bytes())?;
