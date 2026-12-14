@@ -1319,6 +1319,10 @@ impl Scheduler {
         {
             return Err(EINVAL);
         }
+        // Linux kernel_wait4: INT_MIN 取反会溢出，显式返回 -ESRCH。
+        if wanted as i32 == i32::MIN {
+            return Err(ESRCH);
+        }
         let wanted = ChildWait {
             selector: wanted as i32 as isize,
             options: flags,

@@ -18,6 +18,7 @@ pub(super) const HUP: i16 = 16;
 const NVAL: i16 = 32;
 pub(super) const RDNORM: i16 = 64;
 pub(super) const WRNORM: i16 = 256;
+pub(super) const RDHUP: i16 = 0x2000;
 const SET_EVENTS: [i16; 3] = [IN, OUT, PRI];
 const EMPTY_SET: [u8; FD_LIMIT / 8] = [0; FD_LIMIT / 8];
 

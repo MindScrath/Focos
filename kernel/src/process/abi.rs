@@ -137,6 +137,7 @@ pub mod nr {
     pub const PRCTL: usize = 167;
     pub const GETCPU: usize = 168;
     pub const GETTIMEOFDAY: usize = 169;
+    pub const SETTIMEOFDAY: usize = 170;
     pub const GETPID: usize = 172;
     pub const GETPPID: usize = 173;
     pub const GETUID: usize = 174;
@@ -244,6 +245,9 @@ pub const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
 pub const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
 pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 pub const CAP_SETPCAP: u64 = 1 << 8;
+pub const CAP_SYS_PTRACE: u64 = 1 << 19;
+pub const CAP_SYS_RESOURCE: u64 = 1 << 24;
+pub const CAP_SYS_TIME: u64 = 1 << 25;
 /// Linux 6.x `CAP_LAST_CAP = 40` 对应的 41 位全集掩码。
 pub const CAP_FULL_SET: u64 = (1u64 << 41) - 1;
 pub const SECBIT_NOROOT: u32 = 1 << 0;
@@ -281,6 +285,37 @@ pub const RLIMIT_MEMLOCK: usize = 8;
 pub const RLIMIT_AS: usize = 9;
 pub const RLIMIT_NICE: usize = 13;
 pub const RLIMIT_RTPRIO: usize = 14;
+
+/// RV64 Linux `struct timeval`（`include/uapi/linux/time.h`，16 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Timeval {
+    pub tv_sec: i64,
+    pub tv_usec: i64,
+}
+const _: () = assert!(core::mem::size_of::<Timeval>() == 16);
+const _: () = assert!(core::mem::offset_of!(Timeval, tv_sec) == 0);
+const _: () = assert!(core::mem::offset_of!(Timeval, tv_usec) == 8);
+
+impl Timeval {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub fn from_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        Self {
+            tv_sec: i64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            tv_usec: i64::from_le_bytes(raw[8..16].try_into().unwrap()),
+        }
+    }
+
+    pub fn checked_nonneg_ns(self) -> Option<u64> {
+        if self.tv_sec < 0 || !(0..1_000_000).contains(&self.tv_usec) {
+            return None;
+        }
+        (self.tv_sec as u64)
+            .checked_mul(1_000_000_000)?
+            .checked_add((self.tv_usec as u64) * 1_000)
+    }
+}
 
 /// RV64 Linux `struct epoll_event`（`include/uapi/linux/eventpoll.h`，非 packed，16 字节）。
 #[repr(C)]

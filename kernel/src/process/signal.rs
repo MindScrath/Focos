@@ -944,7 +944,11 @@ impl Task {
             self.signal_mask |= bit(sig);
         }
         if act.flags & abi::SA_RESETHAND != 0 {
-            self.signal_actions.borrow_mut().remove(&sig);
+            let mut actions = self.signal_actions.borrow_mut();
+            if let Some(entry) = actions.get_mut(&sig) {
+                // Linux 语义：SA_RESETHAND 仅将 sa_handler 重置为 SIG_DFL，保留 SA_SIGINFO 等标志。
+                entry.handler = 0;
+            }
         }
         self.tty_read_expired = false;
         self.context
@@ -1032,10 +1036,22 @@ impl Scheduler {
         code: i32,
         value: usize,
     ) -> Result<Action> {
+        let target_tgid = if pid > 0 {
+            let pid_u = pid as usize;
+            if task.pid == pid_u || task.tgid == pid_u {
+                task.tgid as i32
+            } else if let Some(t) = self.live().find(|t| t.pid == pid_u || t.tgid == pid_u) {
+                t.tgid as i32
+            } else {
+                pid
+            }
+        } else {
+            pid
+        };
         self.send_signal_with_info(
             task,
             nr::KILL,
-            pid as usize,
+            target_tgid as usize,
             sig as usize,
             0,
             Some((code, value)),

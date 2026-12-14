@@ -272,7 +272,7 @@ impl EpollEntry {
     }
 
     fn et_deliver(&self, ready: i16, read_gen: u64, write_gen: u64) -> i16 {
-        use super::poll::{ERR, HUP, IN, OUT, RDNORM, WRNORM};
+        use super::poll::{ERR, HUP, IN, OUT, RDHUP, RDNORM, WRNORM};
         let read_mask = IN | RDNORM;
         let write_mask = OUT | WRNORM;
         let mut edge = ready & !self.last_ready;
@@ -282,10 +282,10 @@ impl EpollEntry {
         if (ready & write_mask) != 0 && write_gen != self.last_write_gen {
             edge |= ready & write_mask;
         }
-        if (ready & (HUP | ERR)) != 0
+        if (ready & (HUP | ERR | RDHUP)) != 0
             && (read_gen != self.last_read_gen || write_gen != self.last_write_gen)
         {
-            edge |= ready & (HUP | ERR);
+            edge |= ready & (HUP | ERR | RDHUP);
         }
         edge
     }
@@ -1137,7 +1137,7 @@ impl OpenFile {
         self.poll_events_depth(requested, 0, sig)
     }
     fn poll_events_depth(&self, requested: i16, depth: usize, sig: (u64, u64)) -> i16 {
-        use super::poll::{ERR, HUP, IN, OUT, RDNORM, WRNORM};
+        use super::poll::{ERR, HUP, IN, OUT, RDHUP, RDNORM, WRNORM};
         let (read, write) = (IN | RDNORM, OUT | WRNORM);
         let available = match &self.kind {
             Kind::Socket { socket, .. } => {
@@ -1151,6 +1151,9 @@ impl OpenFile {
                 }
                 if ready.hangup {
                     events |= HUP;
+                }
+                if ready.rdhup {
+                    events |= RDHUP;
                 }
                 if ready.error {
                     events |= ERR;
@@ -1177,7 +1180,7 @@ impl OpenFile {
                 let r = rx.borrow();
                 let t = tx.borrow();
                 (if r.bytes.is_empty() { 0 } else { read })
-                    | (if r.writers > 0 { 0 } else { HUP })
+                    | (if r.writers > 0 { 0 } else { HUP | RDHUP })
                     | (if t.bytes.len() < t.capacity { write } else { 0 })
                     | (if t.readers > 0 { 0 } else { ERR })
             }
@@ -1795,7 +1798,13 @@ impl Fds {
             .dup3(old, new, flags != 0)
             .map_err(FsError::to_errno)
     }
-    pub fn fcntl(&mut self, fd: usize, cmd: usize, arg: usize, euid: u32) -> Result<usize> {
+    pub fn fcntl(
+        &mut self,
+        fd: usize,
+        cmd: usize,
+        arg: usize,
+        has_cap_sys_resource: bool,
+    ) -> Result<usize> {
         let file = self.get(fd)?;
         match cmd {
             0 | 1030 => self.dup_from(fd, arg, cmd == 1030),
@@ -1835,7 +1844,7 @@ impl Fds {
                     .checked_next_power_of_two()
                     .filter(|&v| v <= (1usize << 31))
                     .ok_or(EINVAL)?;
-                if euid != 0 && target > PIPE_MAX_SZ {
+                if !has_cap_sys_resource && target > PIPE_MAX_SZ {
                     return Err(EPERM);
                 }
                 let mut p = pipe.borrow_mut();

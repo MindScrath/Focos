@@ -6068,6 +6068,10 @@ extern "C" fn start(stack: *const usize) -> ! {
             b"user: munmap cap fcntl-merge kcmp membarrier clone3",
             check_oom_cap_mm_fixes,
         ),
+        probe(
+            b"user: ltp signal cap msync rdhup edge",
+            check_ltp_signal_cap_edge,
+        ),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
@@ -12198,4 +12202,224 @@ fn check_oom_cap_mm_fixes() {
         exit(0);
     }
     assert_eq!(wait(child_c3sig), 0);
+}
+
+extern "C" fn resethand_siginfo_noop(_sig: usize, _info: usize, _uctx: usize) {}
+
+fn check_ltp_signal_cap_edge() {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SigAction {
+        handler: usize,
+        flags: usize,
+        restorer: usize,
+        mask: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Timeval {
+        tv_sec: i64,
+        tv_usec: i64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct EpollEv {
+        events: u32,
+        _pad: u32,
+        data: u64,
+    }
+
+    const NR_EPOLL_CREATE1: usize = 20;
+    const NR_EPOLL_CTL: usize = 21;
+    const NR_EPOLL_PWAIT: usize = 22;
+    const NR_FCNTL: usize = 25;
+    const NR_PIPE2: usize = 59;
+    const NR_CAPGET: usize = 90;
+    const NR_CAPSET: usize = 91;
+    const NR_GET_ROBUST_LIST: usize = 100;
+    const NR_CLOCK_SETTIME: usize = 112;
+    const NR_CLOCK_NANOSLEEP: usize = 115;
+    const NR_KILL: usize = 129;
+    const NR_RT_SIGACTION: usize = 134;
+    const NR_SETUID: usize = 146;
+    const NR_SETTIMEOFDAY: usize = 170;
+    const NR_GETPID: usize = 172;
+    const NR_SOCKETPAIR: usize = 199;
+    const NR_MMAP: usize = 222;
+    const NR_MUNMAP: usize = 215;
+    const NR_MSYNC: usize = 227;
+    const NR_MLOCK: usize = 228;
+    const NR_MUNLOCK: usize = 229;
+    const NR_WAIT4: usize = 260;
+
+    // 1. wait4(i32::MIN) 必须返回 -ESRCH(-3)。
+    assert_eq!(
+        syscall(NR_WAIT4, [(i32::MIN as isize) as usize, 0, 0, 0, 0, 0]),
+        -3
+    );
+
+    // 2. clock_nanosleep(CLOCK_THREAD_CPUTIME_ID=3) 必须返回 -EOPNOTSUPP(-95)。
+    let req = [0i64, 1_000i64];
+    assert_eq!(
+        syscall(NR_CLOCK_NANOSLEEP, [3, 0, req.as_ptr() as usize, 0, 0, 0]),
+        -95
+    );
+
+    // 3. SA_RESETHAND 触发后仅清 sa_handler=SIG_DFL，保留 SA_SIGINFO 标志。
+    const SA_SIGINFO: usize = 4;
+    const SA_RESETHAND: usize = 0x8000_0000;
+    let act = SigAction {
+        handler: resethand_siginfo_noop as *const () as usize,
+        flags: SA_SIGINFO | SA_RESETHAND,
+        restorer: 0,
+        mask: 0,
+    };
+    let mut old = SigAction::default();
+    assert_eq!(
+        syscall(
+            NR_RT_SIGACTION,
+            [10, (&act as *const SigAction) as usize, 0, 8, 0, 0]
+        ),
+        0
+    );
+    let me = call(NR_GETPID, 0, 0, 0) as usize;
+    assert_eq!(call(NR_KILL, me, 10, 0), 0);
+    assert_eq!(
+        syscall(
+            NR_RT_SIGACTION,
+            [10, 0, (&mut old as *mut SigAction) as usize, 8, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(old.handler, 0);
+    assert_ne!(old.flags & SA_SIGINFO, 0);
+
+    // 4. msync(MS_INVALIDATE) 作用于 mlock 页返回 -EBUSY(-16)。
+    let mapped = syscall(NR_MMAP, [0, 4096, 3, 0x22, (-1isize) as usize, 0]);
+    assert!(mapped > 0);
+    let addr = mapped as usize;
+    assert_eq!(call(NR_MLOCK, addr, 4096, 0), 0);
+    assert_eq!(call(NR_MSYNC, addr, 4096, 2), -16);
+    assert_eq!(call(NR_MUNLOCK, addr, 4096, 0), 0);
+    assert_eq!(call(NR_MSYNC, addr, 4096, 2), 0);
+    assert_eq!(call(NR_MUNMAP, addr, 4096, 0), 0);
+
+    // 5. socketpair 对端关闭后 epoll 监听 EPOLLRDHUP(0x2000) 上报 EPOLLRDHUP。
+    let mut sv = [-1i32; 2];
+    assert_eq!(
+        syscall(NR_SOCKETPAIR, [1, 1, 0, sv.as_mut_ptr() as usize, 0, 0]),
+        0
+    );
+    let ep = call(NR_EPOLL_CREATE1, 0, 0, 0) as usize;
+    let ev = EpollEv {
+        events: 0x2000,
+        _pad: 0,
+        data: 0x55,
+    };
+    assert_eq!(
+        syscall(
+            NR_EPOLL_CTL,
+            [
+                ep,
+                1,
+                sv[0] as usize,
+                (&ev as *const EpollEv) as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    let mut out = EpollEv::default();
+    assert_eq!(
+        syscall(
+            NR_EPOLL_PWAIT,
+            [ep, (&mut out as *mut EpollEv) as usize, 1, 0, 0, 8]
+        ),
+        0
+    );
+    assert_eq!(call(57, sv[1] as usize, 0, 0), 0);
+    assert_eq!(
+        syscall(
+            NR_EPOLL_PWAIT,
+            [ep, (&mut out as *mut EpollEv) as usize, 1, 0, 0, 8]
+        ),
+        1
+    );
+    assert_ne!(out.events & 0x2000, 0);
+    assert_eq!(call(57, sv[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, ep, 0, 0), 0);
+
+    // 6. 丢弃 CAP_SYS_TIME / CAP_SYS_RESOURCE 后，即使 euid==0，settimeofday/clock_settime/超限 F_SETPIPE_SZ 均返 -EPERM(-1)。
+    let cap_child = fork();
+    if cap_child == 0 {
+        let mut hdr = CapHeader {
+            version: 0x2008_0522,
+            pid: 0,
+        };
+        let mut data = [CapData::default(); 2];
+        assert_eq!(
+            call(
+                NR_CAPGET,
+                (&mut hdr as *mut CapHeader) as usize,
+                data.as_mut_ptr() as usize,
+                0
+            ),
+            0
+        );
+        data[0].effective &= !((1u32 << 24) | (1u32 << 25));
+        assert_eq!(
+            call(
+                NR_CAPSET,
+                (&mut hdr as *mut CapHeader) as usize,
+                data.as_ptr() as usize,
+                0
+            ),
+            0
+        );
+        let tv = Timeval {
+            tv_sec: 1_700_000_000,
+            tv_usec: 0,
+        };
+        assert_eq!(
+            call(NR_SETTIMEOFDAY, (&tv as *const Timeval) as usize, 0, 0),
+            -1
+        );
+        let ts = [1_700_000_000i64, 0i64];
+        assert_eq!(call(NR_CLOCK_SETTIME, 0, ts.as_ptr() as usize, 0), -1);
+        let mut pfd = [-1i32; 2];
+        assert_eq!(call(NR_PIPE2, pfd.as_mut_ptr() as usize, 0, 0), 0);
+        assert_eq!(call(NR_FCNTL, pfd[0] as usize, 1031, 2 * 1024 * 1024), -1);
+        assert_eq!(call(57, pfd[0] as usize, 0, 0), 0);
+        assert_eq!(call(57, pfd[1] as usize, 0, 0), 0);
+
+        // 降权非 root 跨进程查询 PID 1 的 robust_list 必须返回 -EPERM(-1)。
+        assert_eq!(call(NR_SETUID, 1000, 0, 0), 0);
+        let mut head = 0usize;
+        let mut len = 0usize;
+        assert_eq!(
+            call(
+                NR_GET_ROBUST_LIST,
+                1,
+                (&mut head as *mut usize) as usize,
+                (&mut len as *mut usize) as usize
+            ),
+            -1
+        );
+        exit(0);
+    }
+    assert_eq!(wait(cap_child), 0);
 }

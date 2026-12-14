@@ -117,7 +117,12 @@ impl Scheduler {
                 if matches!(b, 5..=7) {
                     return self.fcntl_record_lock(task, a, b, c);
                 } else {
-                    task.fds.fcntl(a, b, c, task.creds.euid)?
+                    task.fds.fcntl(
+                        a,
+                        b,
+                        c,
+                        task.creds.cap_effective & abi::CAP_SYS_RESOURCE != 0,
+                    )?
                 }
             }
             nr::IOCTL => self.handle_ioctl(task, a, b as u32, c)?,
@@ -1475,10 +1480,30 @@ impl Scheduler {
                 task.memory.borrow().read(b, &mut raw)?;
                 let ts = abi::Timespec::from_bytes(&raw);
                 let ns = ts.checked_nonneg_ns().ok_or(EINVAL)?;
-                if task.creds.euid != 0 {
+                if task.creds.cap_effective & abi::CAP_SYS_TIME == 0 {
                     return Err(EPERM);
                 }
                 super::runtime::set_realtime_ns(ns);
+                0
+            }
+            nr::SETTIMEOFDAY => {
+                let ns = if a != 0 {
+                    let mut raw = [0u8; abi::Timeval::SIZE];
+                    task.memory.borrow().read(a, &mut raw)?;
+                    Some(
+                        abi::Timeval::from_bytes(&raw)
+                            .checked_nonneg_ns()
+                            .ok_or(EINVAL)?,
+                    )
+                } else {
+                    None
+                };
+                if task.creds.cap_effective & abi::CAP_SYS_TIME == 0 {
+                    return Err(EPERM);
+                }
+                if let Some(ns) = ns {
+                    super::runtime::set_realtime_ns(ns);
+                }
                 0
             }
             nr::CLOCK_GETTIME => {
@@ -1517,6 +1542,9 @@ impl Scheduler {
             }
             nr::CLOCK_NANOSLEEP => {
                 const TIMER_ABSTIME: usize = 1;
+                if a == 3 {
+                    return Err(EOPNOTSUPP);
+                }
                 if !matches!(a, 0 | 1 | 7) || b & !TIMER_ABSTIME != 0 {
                     return Err(EINVAL);
                 }
@@ -2488,10 +2516,17 @@ impl Scheduler {
                 let head = if tid == 0 || tid == task.pid as i32 {
                     task.robust_list
                 } else {
-                    self.live()
-                        .find(|t| t.pid as i32 == tid)
-                        .ok_or(ESRCH)?
-                        .robust_list
+                    let target = self.live().find(|t| t.pid as i32 == tid).ok_or(ESRCH)?;
+                    let same_creds = task.creds.uid == target.creds.uid
+                        && task.creds.euid == target.creds.euid
+                        && task.creds.suid == target.creds.suid
+                        && task.creds.gid == target.creds.gid
+                        && task.creds.egid == target.creds.egid
+                        && task.creds.sgid == target.creds.sgid;
+                    if !same_creds && task.creds.cap_effective & abi::CAP_SYS_PTRACE == 0 {
+                        return Err(EPERM);
+                    }
+                    target.robust_list
                 };
                 let mem = task.memory.borrow();
                 mem.check(b, size_of::<usize>(), true)?;
@@ -2610,7 +2645,7 @@ impl Scheduler {
                 if c & !7 != 0 || c & 5 == 5 {
                     return Err(EINVAL);
                 }
-                task.memory.borrow().sync_range(a, b, false)?;
+                task.memory.borrow().sync_range(a, b, false, c & 2 != 0)?;
                 if c & 4 != 0 {
                     volume.vfs.sync_all().map_err(FsError::to_errno)?;
                 }
