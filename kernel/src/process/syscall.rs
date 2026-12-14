@@ -1194,8 +1194,24 @@ impl Scheduler {
                         socket.recv_timeout_ticks.set(timeout);
                         0
                     }
-                    // SOL_SOCKET：复用地址、保活、收发缓冲都接受，缓冲大小暂不改变行为。
-                    (1, 2) | (1, 15) | (1, 9) | (1, 7) | (1, 8) | (1, 13) => 0,
+                    // SOL_SOCKET：SO_REUSEADDR(2) 与 SO_REUSEPORT(15) 独立记录供同端口 UDP 分流判定。
+                    (1, 2) | (1, 15) => {
+                        let mem = task.memory.borrow();
+                        if e < size_of::<i32>() {
+                            return Err(EINVAL);
+                        }
+                        let mut raw = [0u8; 4];
+                        mem.read(d, &mut raw)?;
+                        let enabled = i32::from_le_bytes(raw) != 0;
+                        if c == 2 {
+                            socket.set_reuse_addr(enabled);
+                        } else {
+                            socket.set_reuse_port(enabled);
+                        }
+                        0
+                    }
+                    // SOL_SOCKET：保活、收发缓冲、linger 接受（缓冲大小暂不改变行为）。
+                    (1, 9) | (1, 7) | (1, 8) | (1, 13) => 0,
                     // IPPROTO_TCP 的 TCP_NODELAY：smoltcp 本来就不攒包。
                     (6, 1) => 0,
                     // IPPROTO_IPV6 的 IPV6_V6ONLY：回环上通配监听同时接 IPv4。
@@ -1230,7 +1246,9 @@ impl Scheduler {
                             2
                         }
                     }
-                    (1, 2) | (1, 9) | (1, 15) | (6, 1) => 1,
+                    (1, 2) => i32::from(socket.reuse_addr()),
+                    (1, 15) => i32::from(socket.reuse_port()),
+                    (1, 9) | (6, 1) => 1,
                     // SO_ERROR：把待报告的 connect 错误取走，读一次清一次。
                     (1, 4) => socket.take_connect_error() as i32,
                     (1, 7) | (1, 8) => SOCKET_IO_MAX as i32,

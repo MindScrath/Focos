@@ -79,6 +79,13 @@ CASES = (
         "io: blocking write resumed": 3,
         "io: PASS": 1,
     }),
+    ("net_udp_parallel.rs", "同端口并行 UDP 接收分流", {
+        "udp_par: reuse conflict ok": 1,
+        "udp_par: handshake ok": 5,
+        "udp_par: demux ok": 5,
+        "udp_par: reclaim ok": 1,
+        "udp_par: PASS": 1,
+    }),
 )
 # 被覆盖的文件必须在镜像里是 0755，否则 execve 的权限检查会拒绝。
 VICTIM = "/musl/lat_rpc"

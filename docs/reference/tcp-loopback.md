@@ -11,6 +11,7 @@
 - 调度循环推进协议栈，再执行主线的等待者唤醒循环。读写等待、poll/select 和 epoll 识别 socket 唤醒源。握手中不报告 EOF 或挂断，非阻塞连接发出 SYN 后返回 `EINPROGRESS`。轮询或 I/O 一旦观察到握手完成就记住结果，调用方即使从未取过 `SO_ERROR`，后续正常关闭也能读到 EOF。
 - `process/syscall.rs` 处理 socket、bind、listen、connect、accept/accept4、sendto/recvfrom、getsockname/getpeername、setsockopt/getsockopt、shutdown。IPv4 / IPv6 地址按容量截断复制，返回完整长度 16 / 28。读取前检查用户缓冲区，`MSG_DONTWAIT` 仅影响当次收发。TCP 发送缓冲区满时，阻塞式 `sendto`、`write` 和 `writev` 等待可写后重试，非阻塞操作返回 `EAGAIN`。`SHUT_RD` 保留发送方向，`SHUT_WR` 和 `SHUT_RDWR` 才发送 FIN。
 - `AF_INET` 通配绑定只匹配回环接口的 IPv4 地址。IPv6 通配支持双栈，对 IPv4 对端使用映射地址。主动连接和显式 UDP 发送先核对地址族，错误返回 `EAFNOSUPPORT`。
+- 同端口并行 UDP 接收分流：`Stack::udp_ports` 按本地端口聚合共享一个底层 `smoltcp` `udp::Socket`，`setsockopt`/`getsockopt` 独立记录 `SO_REUSEADDR`/`SO_REUSEPORT` 并按地址重叠判定冲突；每次入站轮询后按四元组精确匹配优先（已 `connect` 对端 + 具体本地地址）→ 未连接兜底将报文分流至各自有界队列（单 socket 上限 `32` 包 / `64 KiB`、`try_reserve_exact` 防 OOM），`connect` 时重路由队列中不属于目标对端的串包，`SHUT_RD` 清空已排队报文，关闭全部成员后排空并回收端口。
 - `SO_RCVTIMEO` 用两个 64 位整数表示秒和微秒。零值取消超时，正值按平台时钟向上取整。空队列上的阻塞 `read`、`recvfrom` 和 `accept` 到期返回 `EAGAIN`。非阻塞接收不等待。复制的 FD 共享超时设置，接受的连接继承监听者当前设置。
 
 ## 怎么验证
@@ -31,6 +32,7 @@ python3 -B scripts/net_smoke.py --image ../inputs/sdcard-rv.img
 | `net_edge.rs` · `net-edge.log` | accept 前 FIN、backlog 满时阻塞与非阻塞错误、容量恢复、坏参数后重试和快速半关闭 |
 | `net_abi.rs` · `net-abi.log` | IPv4/IPv6 实际端点与长度、短缓冲区、错误地址重读、源端口、零字节写、shutdown、FD 身份、epoll 边沿触发及 UDP/TCP 接收超时 |
 | `net_io.rs` · `net-io.log` | 跨族拒绝、双栈应答、非阻塞建连后不读取 SO_ERROR、缓冲区满后阻塞写与延迟读取唤醒 |
+| `net_udp_parallel.rs` · `net-udp-parallel.log` | `SO_REUSEADDR`/`SO_REUSEPORT` 冲突校验、双栈同端口 5 路并行 UDP 握手分流与串包重路由、端口完全回收 |
 
 每条日志记录提交、内核与输入哈希、命令和串口。脚本逐项核对标记出现次数、QEMU 返回码、`FocOS init exit=0` 与 `FOCOS_BOOT_OK`，出现 panic 则失败。宿主单测另用受控时钟与 smoltcp 测试设备验证半连接回收，用实际队列中的 Closed 项验证回收后的可读性检查。
 
@@ -38,6 +40,6 @@ python3 -B scripts/net_smoke.py --image ../inputs/sdcard-rv.img
 
 ## 独立分支与组合验证
 
-本切片具备基础 UDP 收发。同端口并行 UDP 的接收分流单独维护。glibc 守护化会核对 `/dev/null` 的设备号，修订见 [#114](https://github.com/MindScrath/Focos/pull/114)。完整 iperf 组需在包含两项修订的组合提交上复测。结果须逐项核对，不能只看组脚本退出码。
+本切片已补齐同端口并行 UDP 接收分流，与 `#114`/`#85`/`#86` 组合后在 2025 冻结比赛盘上跑通双 libc（`musl` 与 `glibc`）完整 **`iperf` 6/6**（`BASIC_UDP`、`BASIC_TCP`、`PARALLEL_UDP` 5 路并发、`PARALLEL_TCP` 5 路并发、`REVERSE_UDP`、`REVERSE_TCP` 全部 `success`）与 **`netperf` 5/5**（`UDP_STREAM`、`TCP_STREAM`、`UDP_RR`、`TCP_RR`、`TCP_CRR` 全部 `success`），并逐项核对吞吐数值与零串流。
 
-回环缓冲区有固定上限，部分 socket 选项仅做兼容处理，尚未实现完整 Linux 选项和双栈策略。netperf 仍可能报告 `SO_DONTROUTE` 等可选项不支持。真板与物理网卡未验证。
+回环缓冲区有固定上限，部分 socket 选项仅做兼容处理，尚未实现完整 Linux 选项和双栈策略。`netperf` 仍可能报告 `enable_enobufs` 等可选项不支持。真板与物理网卡未验证。

@@ -3,7 +3,7 @@
 //! 只接一个 `smoltcp` 实例，底层用 `phy::Loopback`，因此不需要真实网卡。
 //! 换到真板时替换 `Device` 实现即可，上层 socket 表不动。
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::{Rc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -33,8 +33,11 @@ pub const EINPROGRESS: isize = 115;
 
 const RX_CAPACITY: usize = 8192;
 const TX_CAPACITY: usize = 8192;
-const UDP_SLOTS: usize = 8;
-const UDP_SIZE: usize = 4096;
+const UDP_SLOTS: usize = 16;
+const UDP_SIZE: usize = 16 * 1024;
+/// 每个用户态 UDP socket 的独立接收队列上限，防止无上限带宽灌包撑爆静态堆。
+const MAX_UDP_RX_PACKETS: usize = 32;
+const MAX_UDP_RX_BYTES: usize = 64 * 1024;
 /// 回环上握手在同一轮 poll 里就能走完，给一个上限避免死循环。
 const CONNECT_POLLS: usize = 32;
 /// 关闭前把发送队列和 FIN 推出去的机会次数。
@@ -52,16 +55,22 @@ const EPHEMERAL_BASE: u16 = 49152;
 const EPHEMERAL_LAST: u16 = 60999;
 
 static STACK: Mutex<Option<Stack>> = Mutex::new(None);
-/// 登记所有监听 FD，`poll` 才能在逐包处理时给它们补监听槽。
-static LISTENERS: Mutex<Vec<ListenerEntry>> = Mutex::new(Vec::new());
-
 /// `Rc` 家族的指针不是 `Send`，但这里是单核内核，登记表只在本 hart 上使用，
 /// 放在自旋锁里只是为了防重入，不会有跨核访问。
-struct ListenerEntry(Weak<Socket>);
-unsafe impl Send for ListenerEntry {}
+struct SocketEntry(Weak<Socket>);
+unsafe impl Send for SocketEntry {}
+
+/// 登记所有监听 FD，`poll` 才能在逐包处理时给它们补监听槽。
+static LISTENERS: Mutex<Vec<SocketEntry>> = Mutex::new(Vec::new());
 static NEXT_EPHEMERAL: AtomicU16 = AtomicU16::new(EPHEMERAL_BASE);
 /// 平台时钟频率。`Instant` 要的是微秒，不能把「每 tick 多少微秒」整除后丢掉精度。
 static TIMEBASE_HZ: AtomicU64 = AtomicU64::new(1_000_000);
+
+/// 同一本地 UDP 端口共享一个底层 `smoltcp` socket，按四元组把入站报文分流给各成员。
+struct UdpPort {
+    handle: SocketHandle,
+    members: Vec<SocketEntry>,
+}
 
 struct Stack {
     iface: Interface,
@@ -69,6 +78,8 @@ struct Stack {
     sockets: SocketSet<'static>,
     /// bind 与主动连接占用的本地端口。accept 的子连接不重复占用。
     bound_tcp: Vec<(IpAddress, u16)>,
+    /// 按本地端口聚合的 UDP 入口与成员表，支持同端口并行 UDP 接收分流。
+    udp_ports: BTreeMap<u16, UdpPort>,
 }
 
 /// 一个 socket 在协议栈里的位置和状态。多个 FD 可以共享同一个 `Socket`。
@@ -76,6 +87,8 @@ struct Stack {
 pub struct Socket {
     inner: RefCell<Inner>,
     ipv6: bool,
+    reuse_addr: Cell<bool>,
+    reuse_port: Cell<bool>,
     shut_read: Cell<bool>,
     shut_write: Cell<bool>,
     /// 相对接收超时，单位为时钟 tick。None 表示无限等待，Some(0) 表示立即超时。
@@ -129,10 +142,18 @@ impl TcpState {
     }
 }
 
+struct UdpPacket {
+    data: Vec<u8>,
+    dst: Option<IpAddress>,
+    from: IpEndpoint,
+}
+
 struct UdpState {
-    handle: SocketHandle,
+    port: Option<u16>,
     bound_addr: Option<IpAddress>,
     peer: Option<IpEndpoint>,
+    rx_queue: VecDeque<UdpPacket>,
+    rx_bytes: usize,
     removed: bool,
 }
 
@@ -175,6 +196,7 @@ pub fn init(frequency: u64) {
         device,
         sockets: SocketSet::new(vec![]),
         bound_tcp: Vec::new(),
+        udp_ports: BTreeMap::new(),
     });
 }
 
@@ -198,6 +220,7 @@ fn poll_locked(stack: &mut Stack) {
             .iface
             .poll_ingress_single(stamp, &mut stack.device, &mut stack.sockets);
         replenish_listeners(stack);
+        dispatch_udp_ingress(stack);
         if matches!(result, smoltcp::iface::PollIngressSingleResult::None) {
             break;
         }
@@ -211,6 +234,7 @@ fn poll_locked(stack: &mut Stack) {
             break;
         }
     }
+    dispatch_udp_ingress(stack);
     reap_pending(stack);
 }
 
@@ -348,6 +372,231 @@ fn new_tcp() -> tcp::Socket<'static> {
     )
 }
 
+fn new_udp() -> udp::Socket<'static> {
+    udp::Socket::new(
+        udp::PacketBuffer::new(
+            vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
+            vec![0; UDP_SIZE],
+        ),
+        udp::PacketBuffer::new(
+            vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
+            vec![0; UDP_SIZE],
+        ),
+    )
+}
+
+fn normalize_addr(addr: IpAddress) -> IpAddress {
+    match addr {
+        IpAddress::Ipv6(v6) => v6.to_ipv4_mapped().map_or(addr, IpAddress::Ipv4),
+        IpAddress::Ipv4(_) => addr,
+    }
+}
+
+fn udp_addrs_overlap(a_ipv6: bool, a_addr: IpAddress, b_ipv6: bool, b_addr: IpAddress) -> bool {
+    let a = normalize_addr(a_addr);
+    let b = normalize_addr(b_addr);
+    match (a_ipv6, a, b_ipv6, b) {
+        // 任一方为 AF_INET6 双栈通配 `::`，覆盖全部 IPv4 与 IPv6 地址。
+        (true, IpAddress::Ipv6(v6), _, _) if v6.is_unspecified() => true,
+        (_, _, true, IpAddress::Ipv6(v6)) if v6.is_unspecified() => true,
+        // 同为 IPv4（含 IPv4-mapped IPv6）：任一通配或地址相等即重叠。
+        (_, IpAddress::Ipv4(x), _, IpAddress::Ipv4(y)) => {
+            x.is_unspecified() || y.is_unspecified() || x == y
+        }
+        // 同为纯 IPv6：相等即重叠。
+        (_, IpAddress::Ipv6(x), _, IpAddress::Ipv6(y)) => x == y,
+        // 一方纯 IPv4、另一方具体纯 IPv6（如 ::1）：不重叠。
+        _ => false,
+    }
+}
+
+fn udp_local_match_score(
+    ipv6: bool,
+    bound: Option<IpAddress>,
+    dst: Option<IpAddress>,
+    from: IpAddress,
+) -> Option<u8> {
+    let dst = dst.map(normalize_addr);
+    let from = normalize_addr(from);
+    if !ipv6 {
+        if !matches!(from, IpAddress::Ipv4(_)) || !matches!(dst, Some(IpAddress::Ipv4(_))) {
+            return None;
+        }
+        return match bound {
+            None => Some(0),
+            Some(IpAddress::Ipv4(ip)) if ip.is_unspecified() => Some(0),
+            Some(addr) if Some(addr) == dst => Some(2),
+            _ => None,
+        };
+    }
+    match bound {
+        None => Some(0),
+        Some(addr) if addr.is_unspecified() => Some(0),
+        Some(addr) => (Some(normalize_addr(addr)) == dst).then_some(2),
+    }
+}
+
+/// 在同端口成员中按四元组精确匹配优先、未连接兜底的规则投递单个入站 UDP 报文。
+fn deliver_udp_packet(
+    members: &[SocketEntry],
+    skip: Option<*const Socket>,
+    dst: Option<IpAddress>,
+    from: IpEndpoint,
+    data: Vec<u8>,
+) {
+    let mut best: Option<(u8, Rc<Socket>)> = None;
+    for entry in members {
+        let Some(member) = entry.0.upgrade() else {
+            continue;
+        };
+        if skip.is_some_and(|p| core::ptr::eq(Rc::as_ptr(&member), p)) {
+            continue;
+        }
+        if member.shut_read.get() {
+            continue;
+        }
+        let Ok(inner) = member.inner.try_borrow() else {
+            continue;
+        };
+        let Inner::Udp(state) = &*inner else {
+            continue;
+        };
+        let Some(local_score) =
+            udp_local_match_score(member.ipv6, state.bound_addr, dst, from.addr)
+        else {
+            continue;
+        };
+        let peer_score = match state.peer {
+            Some(expected) if expected == from => 4u8,
+            Some(_) => continue,
+            None => 1u8,
+        };
+        let score = local_score + peer_score;
+        drop(inner);
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, member));
+        }
+    }
+    let Some((_, target)) = best else {
+        return;
+    };
+    let Ok(mut inner) = target.inner.try_borrow_mut() else {
+        return;
+    };
+    let Inner::Udp(state) = &mut *inner else {
+        return;
+    };
+    if state.rx_queue.len() >= MAX_UDP_RX_PACKETS
+        || state.rx_bytes.saturating_add(data.len()) > MAX_UDP_RX_BYTES
+    {
+        return;
+    }
+    state.rx_bytes += data.len();
+    state.rx_queue.push_back(UdpPacket { data, dst, from });
+}
+
+/// 把各共享 UDP 端口底层 `smoltcp` socket 收到的入站包分流到各自成员的独立队列。
+fn dispatch_udp_ingress(stack: &mut Stack) {
+    let mut empty_ports = Vec::new();
+    for (&port, entry) in stack.udp_ports.iter_mut() {
+        entry.members.retain(|m| m.0.strong_count() > 0);
+        if entry.members.is_empty() {
+            empty_ports.push(port);
+            continue;
+        }
+        loop {
+            let packet = {
+                let udp = stack.sockets.get_mut::<udp::Socket>(entry.handle);
+                match udp.recv() {
+                    Ok((data, meta)) => {
+                        let mut copy = Vec::new();
+                        if copy.try_reserve_exact(data.len()).is_err() {
+                            None
+                        } else {
+                            copy.extend_from_slice(data);
+                            Some((copy, meta.local_address, meta.endpoint))
+                        }
+                    }
+                    Err(_) => break,
+                }
+            };
+            if let Some((data, dst, from)) = packet {
+                deliver_udp_packet(&entry.members, None, dst, from, data);
+            }
+        }
+    }
+    for port in empty_ports {
+        if let Some(entry) = stack.udp_ports.remove(&port) {
+            stack.sockets.remove(entry.handle);
+        }
+    }
+}
+
+fn alloc_ephemeral_udp_port(stack: &Stack) -> Result<u16, isize> {
+    (EPHEMERAL_BASE..=EPHEMERAL_LAST)
+        .map(|_| next_port())
+        .find(|port| !stack.udp_ports.contains_key(port))
+        .ok_or(EADDRINUSE)
+}
+
+fn attach_udp_port(
+    stack: &mut Stack,
+    socket: &Rc<Socket>,
+    addr: IpAddress,
+    requested_port: u16,
+) -> Result<u16, isize> {
+    let port = if requested_port == 0 {
+        alloc_ephemeral_udp_port(stack)?
+    } else {
+        if let Some(entry) = stack.udp_ports.get_mut(&requested_port) {
+            entry.members.retain(|m| m.0.strong_count() > 0);
+            for existing in &entry.members {
+                let Some(other) = existing.0.upgrade() else {
+                    continue;
+                };
+                if Rc::ptr_eq(&other, socket) {
+                    return Err(EINVAL);
+                }
+                let other_addr = match &*other.inner.borrow() {
+                    Inner::Udp(s) => s.bound_addr.unwrap_or_else(|| other.any_addr()),
+                    Inner::Tcp(_) => continue,
+                };
+                let allow_reuse = (socket.reuse_addr.get() && other.reuse_addr.get())
+                    || (socket.reuse_port.get() && other.reuse_port.get());
+                if udp_addrs_overlap(socket.ipv6, addr, other.ipv6, other_addr) && !allow_reuse {
+                    return Err(EADDRINUSE);
+                }
+            }
+        }
+        requested_port
+    };
+    if let Some(entry) = stack.udp_ports.get_mut(&port) {
+        entry.members.push(SocketEntry(Rc::downgrade(socket)));
+    } else {
+        let handle = stack.sockets.add(new_udp());
+        if stack
+            .sockets
+            .get_mut::<udp::Socket>(handle)
+            .bind(IpListenEndpoint { addr: None, port })
+            .is_err()
+        {
+            stack.sockets.remove(handle);
+            return Err(EADDRINUSE);
+        }
+        stack.udp_ports.insert(
+            port,
+            UdpPort {
+                handle,
+                members: vec![SocketEntry(Rc::downgrade(socket))],
+            },
+        );
+    }
+    Ok(port)
+}
+
 fn listen_endpoint(addr: IpAddress, port: u16) -> IpListenEndpoint {
     // smoltcp 的 None 同时匹配两种协议。回环接口只配置了一个 IPv4 地址，
     // AF_INET 通配只使用该地址，AF_INET6 通配保留双栈。
@@ -407,12 +656,30 @@ impl Socket {
         Self {
             inner: RefCell::new(inner),
             ipv6,
+            reuse_addr: Cell::new(false),
+            reuse_port: Cell::new(false),
             shut_read: Cell::new(false),
             shut_write: Cell::new(false),
             recv_timeout_ticks: Cell::new(None),
             last_events: Cell::new(Events::default()),
             generations: Cell::new((0, 0, 0)),
         }
+    }
+
+    pub fn set_reuse_addr(&self, enabled: bool) {
+        self.reuse_addr.set(enabled);
+    }
+
+    pub fn reuse_addr(&self) -> bool {
+        self.reuse_addr.get()
+    }
+
+    pub fn set_reuse_port(&self, enabled: bool) {
+        self.reuse_port.set(enabled);
+    }
+
+    pub fn reuse_port(&self) -> bool {
+        self.reuse_port.get()
     }
 
     fn tcp(handle: SocketHandle, ipv6: bool, connected: bool) -> Self {
@@ -431,12 +698,14 @@ impl Socket {
         )
     }
 
-    fn udp(handle: SocketHandle, ipv6: bool) -> Self {
+    fn udp(ipv6: bool) -> Self {
         Self::new(
             Inner::Udp(UdpState {
-                handle,
+                port: None,
                 bound_addr: None,
                 peer: None,
+                rx_queue: VecDeque::new(),
+                rx_bytes: 0,
                 removed: false,
             }),
             ipv6,
@@ -513,9 +782,14 @@ impl Socket {
                     }
                 }
                 Inner::Udp(state) => {
-                    let udp = stack.sockets.get::<udp::Socket>(state.handle);
-                    events.readable = self.shut_read.get() || udp.can_recv();
-                    events.writable = !self.shut_write.get() && udp.can_send();
+                    events.readable = self.shut_read.get() || !state.rx_queue.is_empty();
+                    let can_send = state.port.is_none_or(|port| {
+                        stack
+                            .udp_ports
+                            .get(&port)
+                            .is_none_or(|up| stack.sockets.get::<udp::Socket>(up.handle).can_send())
+                    });
+                    events.writable = !self.shut_write.get() && can_send;
                 }
             }
             Ok(events)
@@ -592,14 +866,14 @@ impl Socket {
                     if self.shut_read.get() {
                         return Ok((0, state.peer));
                     }
-                    let socket = stack.sockets.get_mut::<udp::Socket>(state.handle);
-                    let (packet, meta) = socket.recv().map_err(|_| EAGAIN)?;
-                    let n = packet.len().min(dst.len());
-                    dst[..n].copy_from_slice(&packet[..n]);
-                    if !socket.can_recv() {
+                    let pkt = state.rx_queue.pop_front().ok_or(EAGAIN)?;
+                    state.rx_bytes = state.rx_bytes.saturating_sub(pkt.data.len());
+                    let n = pkt.data.len().min(dst.len());
+                    dst[..n].copy_from_slice(&pkt.data[..n]);
+                    if state.rx_queue.is_empty() {
                         self.drained();
                     }
-                    Ok((n, Some(meta.endpoint)))
+                    Ok((n, Some(pkt.from)))
                 }
             }
         })
@@ -607,56 +881,89 @@ impl Socket {
     }
 
     /// 写一段数据。`dst` 只对 UDP 有意义；TCP 用已建立的连接。
-    pub fn write(&self, src: &[u8], dst: Option<IpEndpoint>) -> Result<usize, isize> {
+    pub fn write(self: &Rc<Self>, src: &[u8], dst: Option<IpEndpoint>) -> Result<usize, isize> {
         if self.shut_write.get() {
             return Err(EPIPE);
         }
         with_stack(|stack| {
-            let mut inner = self.inner.borrow_mut();
-            match &mut *inner {
-                Inner::Tcp(state) => {
-                    if state.listening {
-                        return Err(ENOTCONN);
+            let udp_plan = {
+                let mut inner = self.inner.borrow_mut();
+                match &mut *inner {
+                    Inner::Tcp(state) => {
+                        if state.listening {
+                            return Err(ENOTCONN);
+                        }
+                        let socket = stack.sockets.get_mut::<tcp::Socket>(state.handle);
+                        state.observe(socket.state());
+                        if !socket.may_send() {
+                            return Err(ENOTCONN);
+                        }
+                        if src.is_empty() {
+                            return Ok(0);
+                        }
+                        let sent = socket.send_slice(src);
+                        if !socket.can_send() {
+                            self.last_events.set(Events {
+                                writable: false,
+                                ..self.last_events.get()
+                            });
+                        }
+                        return match sent {
+                            Ok(0) => Err(EAGAIN),
+                            Ok(n) => Ok(n),
+                            Err(_) => Err(EAGAIN),
+                        };
                     }
-                    let socket = stack.sockets.get_mut::<tcp::Socket>(state.handle);
-                    state.observe(socket.state());
-                    if !socket.may_send() {
-                        return Err(ENOTCONN);
-                    }
-                    if src.is_empty() {
-                        return Ok(0);
-                    }
-                    let sent = socket.send_slice(src);
-                    if !socket.can_send() {
-                        self.last_events.set(Events {
-                            writable: false,
-                            ..self.last_events.get()
-                        });
-                    }
-                    match sent {
-                        Ok(0) => Err(EAGAIN),
-                        Ok(n) => Ok(n),
-                        Err(_) => Err(EAGAIN),
+                    Inner::Udp(state) => {
+                        let target = match dst {
+                            Some(to) => IpEndpoint::new(self.peer_addr(to.addr)?, to.port),
+                            None => state.peer.ok_or(EINVAL)?,
+                        };
+                        (state.port, state.bound_addr, target)
                     }
                 }
-                Inner::Udp(state) => {
-                    let target = match dst {
-                        Some(to) => IpEndpoint::new(self.peer_addr(to.addr)?, to.port),
-                        None => state.peer.ok_or(EINVAL)?,
-                    };
-                    let socket = stack.sockets.get_mut::<udp::Socket>(state.handle);
-                    // 没 bind 过的 UDP socket 没有本地端口，smoltcp 会拒绝发送。
-                    if socket.endpoint().port == 0 {
-                        socket
-                            .bind(listen_endpoint(self.any_addr(), next_port()))
-                            .map_err(|_| EADDRINUSE)?;
+            };
+            let (bound_port, bound_addr, target) = udp_plan;
+            let port = match bound_port {
+                Some(p) => p,
+                None => {
+                    let any = self.any_addr();
+                    let p = attach_udp_port(stack, self, any, 0)?;
+                    if let Inner::Udp(state) = &mut *self.inner.borrow_mut() {
+                        state.port = Some(p);
+                        state.bound_addr = Some(any);
                     }
-                    socket
-                        .send_slice(src, target)
-                        .map(|()| src.len())
-                        .map_err(|_| EAGAIN)
+                    p
                 }
+            };
+            let handle = stack.udp_ports.get(&port).ok_or(ENETDOWN)?.handle;
+            let local_address = bound_addr
+                .filter(|addr| !addr.is_unspecified())
+                .map(normalize_addr)
+                .filter(|addr| {
+                    matches!(
+                        (addr, target.addr),
+                        (IpAddress::Ipv4(_), IpAddress::Ipv4(_))
+                            | (IpAddress::Ipv6(_), IpAddress::Ipv6(_))
+                    )
+                });
+            let meta = udp::UdpMetadata {
+                endpoint: target,
+                local_address,
+                meta: Default::default(),
+            };
+            if !stack.sockets.get::<udp::Socket>(handle).can_send() {
+                let stamp = now();
+                let _ = stack
+                    .iface
+                    .poll_egress(stamp, &mut stack.device, &mut stack.sockets);
             }
+            stack
+                .sockets
+                .get_mut::<udp::Socket>(handle)
+                .send_slice(src, meta)
+                .map(|()| src.len())
+                .map_err(|_| EAGAIN)
         })
     }
 
@@ -679,7 +986,12 @@ impl Socket {
                     }
                 }
                 Inner::Udp(state) if state.peer.is_none() => return Err(ENOTCONN),
-                Inner::Udp(_) => {}
+                Inner::Udp(state) => {
+                    if how != 1 {
+                        state.rx_queue.clear();
+                        state.rx_bytes = 0;
+                    }
+                }
             }
             if how != 1 {
                 self.shut_read.set(true);
@@ -741,14 +1053,16 @@ impl Socket {
                     .or_else(|| state.local.map(|(addr, port)| IpEndpoint::new(addr, port)))
                     .unwrap_or_else(|| IpEndpoint::new(self.any_addr(), 0)),
                 Inner::Udp(state) => {
-                    let endpoint = stack.sockets.get::<udp::Socket>(state.handle).endpoint();
-                    IpEndpoint::new(
-                        state
-                            .bound_addr
-                            .or(endpoint.addr)
-                            .unwrap_or_else(|| self.any_addr()),
-                        endpoint.port,
-                    )
+                    let addr = match (state.bound_addr, state.peer) {
+                        (Some(a), _) if !a.is_unspecified() => a,
+                        (_, Some(peer)) => match peer.addr {
+                            IpAddress::Ipv4(_) => IpAddress::v4(127, 0, 0, 1),
+                            IpAddress::Ipv6(_) => IpAddress::v6(0, 0, 0, 0, 0, 0, 0, 1),
+                        },
+                        (Some(a), None) => a,
+                        (None, None) => self.any_addr(),
+                    };
+                    IpEndpoint::new(addr, state.port.unwrap_or(0))
                 }
             })
         })
@@ -776,26 +1090,28 @@ impl Socket {
     }
 
     /// 关闭时把监听槽和还没被接受走的连接一起回收。
-    fn take_handles(&self) -> (bool, Option<SocketHandle>, Vec<SocketHandle>) {
+    fn take_handles(&self) -> (bool, Option<SocketHandle>, Vec<SocketHandle>, Option<u16>) {
         let mut inner = self.inner.borrow_mut();
         match &mut *inner {
             Inner::Tcp(state) => {
                 if state.removed {
-                    return (true, None, Vec::new());
+                    return (true, None, Vec::new(), None);
                 }
                 state.removed = true;
                 let queued: Vec<SocketHandle> = core::mem::take(&mut state.pending)
                     .into_iter()
                     .map(|entry| entry.handle)
                     .collect();
-                (true, Some(state.handle), queued)
+                (true, Some(state.handle), queued, None)
             }
             Inner::Udp(state) => {
                 if state.removed {
-                    return (false, None, Vec::new());
+                    return (false, None, Vec::new(), None);
                 }
                 state.removed = true;
-                (false, Some(state.handle), Vec::new())
+                state.rx_queue.clear();
+                state.rx_bytes = 0;
+                (false, None, Vec::new(), state.port.take())
             }
         }
     }
@@ -803,15 +1119,15 @@ impl Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        let (tcp_kind, handle, queued) = self.take_handles();
-        let Some(handle) = handle else {
-            return;
-        };
+        let (tcp_kind, handle, queued, udp_port) = self.take_handles();
         let mut guard = STACK.lock();
         let Some(stack) = guard.as_mut() else {
             return;
         };
         if tcp_kind {
+            let Some(handle) = handle else {
+                return;
+            };
             if let Inner::Tcp(state) = self.inner.get_mut()
                 && let Some(local) = state.local.take()
             {
@@ -821,8 +1137,25 @@ impl Drop for Socket {
                 close_and_remove(stack, pending);
             }
             close_and_remove(stack, handle);
-        } else {
-            stack.sockets.remove(handle);
+        } else if let Some(port) = udp_port
+            && let Some(entry) = stack.udp_ports.get_mut(&port)
+        {
+            entry.members.retain(|m| m.0.strong_count() > 0);
+            let stamp = now();
+            for _ in 0..DRAIN_POLLS {
+                if stack
+                    .iface
+                    .poll_egress(stamp, &mut stack.device, &mut stack.sockets)
+                    == smoltcp::iface::PollResult::None
+                {
+                    break;
+                }
+            }
+            if entry.members.is_empty()
+                && let Some(removed) = stack.udp_ports.remove(&port)
+            {
+                stack.sockets.remove(removed.handle);
+            }
         }
     }
 }
@@ -849,19 +1182,7 @@ pub fn socket(domain: usize, sock_type: usize, protocol: usize) -> Result<Rc<Soc
         let socket = if kind == SOCK_STREAM {
             Socket::tcp(stack.sockets.add(new_tcp()), domain == AF_INET6, false)
         } else {
-            Socket::udp(
-                stack.sockets.add(udp::Socket::new(
-                    udp::PacketBuffer::new(
-                        vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
-                        vec![0; UDP_SIZE],
-                    ),
-                    udp::PacketBuffer::new(
-                        vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
-                        vec![0; UDP_SIZE],
-                    ),
-                )),
-                domain == AF_INET6,
-            )
+            Socket::udp(domain == AF_INET6)
         };
         Ok(Rc::new(socket))
     })
@@ -882,34 +1203,37 @@ fn tcp_port(stack: &Stack, addr: IpAddress, port: u16) -> Result<u16, isize> {
         .ok_or(EADDRINUSE)
 }
 
-pub fn bind(socket: &Socket, addr: IpAddress, port: u16) -> Result<(), isize> {
+pub fn bind(socket: &Rc<Socket>, addr: IpAddress, port: u16) -> Result<(), isize> {
     if socket.ipv6 != matches!(addr, IpAddress::Ipv6(_)) {
         return Err(EINVAL);
     }
     with_stack(|stack| {
-        let mut inner = socket.inner.borrow_mut();
-        match &mut *inner {
-            Inner::Tcp(state) => {
-                if state.listening || state.local.is_some() || state.connected || state.connecting {
-                    return Err(EINVAL);
-                }
-                // 只保留本地端点，主动连接仍需要 Closed 状态。
-                let local = (addr, tcp_port(stack, addr, port)?);
-                stack.bound_tcp.push(local);
-                state.local = Some(local);
-                Ok(())
+        let is_udp = matches!(&*socket.inner.borrow(), Inner::Udp(_));
+        if is_udp {
+            if let Inner::Udp(state) = &*socket.inner.borrow()
+                && state.port.is_some()
+            {
+                return Err(EINVAL);
             }
-            Inner::Udp(state) => {
-                let port = if port == 0 { next_port() } else { port };
-                stack
-                    .sockets
-                    .get_mut::<udp::Socket>(state.handle)
-                    .bind(listen_endpoint(addr, port))
-                    .map_err(|_| EADDRINUSE)?;
+            let bound = attach_udp_port(stack, socket, addr, port)?;
+            if let Inner::Udp(state) = &mut *socket.inner.borrow_mut() {
+                state.port = Some(bound);
                 state.bound_addr = Some(addr);
-                Ok(())
             }
+            return Ok(());
         }
+        let mut inner = socket.inner.borrow_mut();
+        let Inner::Tcp(state) = &mut *inner else {
+            unreachable!()
+        };
+        if state.listening || state.local.is_some() || state.connected || state.connecting {
+            return Err(EINVAL);
+        }
+        // 只保留本地端点，主动连接仍需要 Closed 状态。
+        let local = (addr, tcp_port(stack, addr, port)?);
+        stack.bound_tcp.push(local);
+        state.local = Some(local);
+        Ok(())
     })
 }
 
@@ -941,7 +1265,7 @@ pub fn listen(socket: &Rc<Socket>, backlog: usize) -> Result<(), isize> {
                 state.local = Some((addr, port));
             }
             state.listening = true;
-            LISTENERS.lock().push(ListenerEntry(Rc::downgrade(socket)));
+            LISTENERS.lock().push(SocketEntry(Rc::downgrade(socket)));
         }
         state.backlog = backlog.clamp(1, MAX_LISTEN_SLOTS);
         Ok(())
@@ -949,30 +1273,66 @@ pub fn listen(socket: &Rc<Socket>, backlog: usize) -> Result<(), isize> {
 }
 
 pub fn connect(
-    socket: &Socket,
+    socket: &Rc<Socket>,
     addr: IpAddress,
     port: u16,
     nonblocking: bool,
 ) -> Result<(), isize> {
     let addr = socket.peer_addr(addr)?;
+    let is_udp = matches!(&*socket.inner.borrow(), Inner::Udp(_));
+    if is_udp {
+        let peer = IpEndpoint::new(addr, port);
+        return with_stack(|stack| {
+            let (bound_port, stray) = {
+                let mut inner = socket.inner.borrow_mut();
+                let Inner::Udp(state) = &mut *inner else {
+                    unreachable!()
+                };
+                state.peer = Some(peer);
+                let mut kept = VecDeque::new();
+                let mut stray = Vec::new();
+                let mut kept_bytes = 0usize;
+                while let Some(pkt) = state.rx_queue.pop_front() {
+                    if pkt.from == peer {
+                        kept_bytes += pkt.data.len();
+                        kept.push_back(pkt);
+                    } else {
+                        stray.push(pkt);
+                    }
+                }
+                state.rx_queue = kept;
+                state.rx_bytes = kept_bytes;
+                if state.rx_queue.is_empty() {
+                    socket.drained();
+                }
+                (state.port, stray)
+            };
+            let local_port = match bound_port {
+                Some(p) => p,
+                None => {
+                    let any = socket.any_addr();
+                    let p = attach_udp_port(stack, socket, any, 0)?;
+                    if let Inner::Udp(state) = &mut *socket.inner.borrow_mut() {
+                        state.port = Some(p);
+                        state.bound_addr = Some(any);
+                    }
+                    p
+                }
+            };
+            if !stray.is_empty()
+                && let Some(entry) = stack.udp_ports.get(&local_port)
+            {
+                let self_ptr = Rc::as_ptr(socket);
+                for pkt in stray {
+                    deliver_udp_packet(&entry.members, Some(self_ptr), pkt.dst, pkt.from, pkt.data);
+                }
+            }
+            Ok(())
+        });
+    }
     let mut inner = socket.inner.borrow_mut();
     match &mut *inner {
-        Inner::Udp(state) => {
-            state.peer = Some(IpEndpoint::new(addr, port));
-            let handle = state.handle;
-            let local = socket.any_addr();
-            drop(inner);
-            with_stack(|stack| {
-                let socket = stack.sockets.get_mut::<udp::Socket>(handle);
-                // 已连接的 UDP socket 必须有本地端口，否则对端回包没有目标。
-                if socket.endpoint().port == 0 {
-                    socket
-                        .bind(listen_endpoint(local, next_port()))
-                        .map_err(|_| EADDRINUSE)?;
-                }
-                Ok(())
-            })
-        }
+        Inner::Udp(_) => unreachable!(),
         Inner::Tcp(state) => {
             if state.listening {
                 return Err(EINVAL);
@@ -1379,5 +1739,79 @@ mod tests {
         assert!(is_acceptable(tcp::State::CloseWait));
         assert!(is_acceptable(tcp::State::FinWait1));
         assert!(is_acceptable(tcp::State::LastAck));
+    }
+
+    /// 同端口并行 UDP：未开复用被 EADDRINUSE 拒绝；开启 SO_REUSEADDR 后按四元组分流、
+    /// connect 重路由已入队串包且全部关闭后释放端口。
+    #[test]
+    fn udp_parallel_same_port_demux_and_stray_redelivery() {
+        init(1_000_000);
+        let any_v6 = IpAddress::v6(0, 0, 0, 0, 0, 0, 0, 0);
+        let v4 = IpAddress::v4(127, 0, 0, 1);
+        let port = 39120u16;
+
+        let s0 = socket(10, 2, 17).unwrap();
+        let s1 = socket(10, 2, 17).unwrap();
+        let s2 = socket(10, 2, 17).unwrap();
+        // 默认未开 SO_REUSEADDR：第二条重复绑定返回 EADDRINUSE。
+        bind(&s0, any_v6, port).unwrap();
+        assert_eq!(bind(&s1, any_v6, port), Err(EADDRINUSE));
+
+        // 双方开启 SO_REUSEADDR 后可共享同一本地端口。
+        s0.set_reuse_addr(true);
+        s1.set_reuse_addr(true);
+        s2.set_reuse_addr(true);
+        bind(&s1, any_v6, port).unwrap();
+        bind(&s2, any_v6, port).unwrap();
+
+        let c0 = socket(2, 2, 17).unwrap();
+        let c1 = socket(2, 2, 17).unwrap();
+        let c2 = socket(2, 2, 17).unwrap();
+        let dst = Some(IpEndpoint::new(v4, port));
+        assert_eq!(c0.write(b"h0", dst), Ok(2));
+        assert_eq!(c1.write(b"h1", dst), Ok(2));
+        assert_eq!(c2.write(b"h2", dst), Ok(2));
+        poll();
+        poll();
+
+        // s0 先收到全部 3 个未连接握手包中的第一包；随后 connect 到 c0，其余串包重路由给 s1。
+        let mut buf = [0u8; 8];
+        let (n, ep0) = s0.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"h0");
+        let ep0 = ep0.unwrap();
+        connect(&s0, ep0.addr, ep0.port, false).unwrap();
+
+        let (n, ep1) = s1.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"h1");
+        let ep1 = ep1.unwrap();
+        connect(&s1, ep1.addr, ep1.port, false).unwrap();
+
+        let (n, ep2) = s2.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"h2");
+        let ep2 = ep2.unwrap();
+        connect(&s2, ep2.addr, ep2.port, false).unwrap();
+
+        // 建连后三路并发发包，各自只收到对应对端报文、零串流。
+        assert_eq!(c0.write(b"p0", dst), Ok(2));
+        assert_eq!(c1.write(b"p1", dst), Ok(2));
+        assert_eq!(c2.write(b"p2", dst), Ok(2));
+        poll();
+        poll();
+        let (n, _) = s0.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"p0");
+        let (n, _) = s1.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"p1");
+        let (n, _) = s2.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"p2");
+        assert_eq!(s0.recv_from(&mut buf), Err(EAGAIN));
+        assert_eq!(s1.recv_from(&mut buf), Err(EAGAIN));
+        assert_eq!(s2.recv_from(&mut buf), Err(EAGAIN));
+
+        drop(s0);
+        drop(s1);
+        drop(s2);
+        // 全部关闭后底层共享端口被回收，未设 SO_REUSEADDR 的新 socket 可重新绑定。
+        let fresh = socket(2, 2, 17).unwrap();
+        bind(&fresh, v4, port).unwrap();
     }
 }
