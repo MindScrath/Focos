@@ -235,6 +235,53 @@ probe "export TERM=vt100; vim -Nu NONE -i NONE -n edit.txt; echo VIM_SERIAL=\$?;
 - QEMU `process_smoke.py` `check_console` 验证默认规范行编辑（`ab\x7fc\r` → `ac\n`）、原始模式保留 `\r`、`VMIN=0, VTIME=1` 超时返回 `0`、`FIONREAD`/`TCFLSH`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TIOCGPGRP`/`TIOCSPGRP` 及非终端 `-ENOTTY`。
 - 2025 冻结比赛盘（`sdcard-rv.img`）`BusyBox` 实测：`./busybox tty` 输出 `/dev/console`（`RC=0`），`./busybox stty -a` 正常打印速度 `115200 baud`、`rows 24; columns 80` 与全部行规程标志（`RC=0`），`./busybox stty raw -echo` / `sane` 生效，串口成批输入 `./busybox vi`（界面就绪后成批送入 `iFOCOS-VI-FINAL`、单键 `Esc` 后成批 `:wq\r`，无需逐键慢发）保存退出后重读内容与十六进制 `46 4f 43 4f 53 2d 56 49 2d 46 49 4e 41 4c 0a` 精确一致。
 
+## TCP 串口驱动完整 Vim 与 make 增量闭环（2026-12-14）
+
+Alpine 工具盘上的完整 `vim` 在**宿主用管道接 `-serial stdio`** 时不稳定：宿主按批送入 `iFOCOS-VIM`、`0x1b`、`:wq\r` 三批，raw 读取在观察窗口内收不齐，Vim 卡在插入模式。改成宿主只监听 `127.0.0.1` 的临时端口、QEMU 用 `-serial tcp:` 连过来之后就稳定复现。**TCP 只承载串口，客体仍走 UART 与 TTY**；`stdio` 那条属于宿主侧管道读取问题，单独保留，不影响下面的结论。
+
+仓库里自带驱动，队友不需要本机临时文件：
+
+```bash
+# 在仓库根目录，先按上文双盘命令构建内核
+python -B scripts/vim_tcp_probe.py --mode p0    # 成批输入、保存、重开、独立预期比对
+python -B scripts/vim_tcp_probe.py --mode p1    # 用同一个 Vim 改 b.c，核对增量构建
+```
+
+脚本自己起 QEMU（双盘、`-snapshot`、`root=/dev/vda init=/bin/sh cwd=/root`），把原始串口写到 `../work/tools-25/tcp-<mode>-<时间戳>/console.log`，并按下表逐项断言。
+
+| 项 | 值 |
+|---|---|
+| 内核提交 | `8658a62290933dcec1b06ee43380e9a843be9f2e` |
+| 内核 ELF SHA-256 | `0a8612dc4293583f734eddc7212208a60742c9c9f173aa46d7a8f0b71eec8396` |
+| 工具盘 `alpine-tools-rv64.img` | `d547220caf7b3ce4c1d67560bbed66f4ee491d10718d1ea3e55741019aef5eb4` |
+| 工程盘 `work/tools-25/proj.tar` | `9ac524f02686e6e396e8247fc381a46a3498eb4e86dafe540b0f0a41d473e0d9` |
+
+`p0` 沿用第 19 轮的验收口径，参数保持 `TERM=vt100`、`vim -Nu NONE -i NONE -n edit.txt`，不代答 DSR、不补发 Esc 或 CR：
+
+| 检查 | 结果 |
+|---|---|
+| `tty` | `/dev/console`，`TTY=0` |
+| `stty -a` | `speed 115200 baud; rows 24; columns 80`，`BEFORE=0` |
+| 成批输入后保存 | `VIM=0` |
+| 第二个 Vim 另存副本 | `REOPEN=0` |
+| 原件/副本各自与独立预期比对 | `ORIGINAL=0`、`COPY=0` |
+| 副本十六进制 | `46 4f 43 4f 53 2d 56 49 4d 0a`（10 字节） |
+| 退出后终端状态 | `AFTER=0` |
+
+`p1` 在同一工程上闭环：
+
+| 步骤 | 串口输出 | 退出码/返回值 |
+|---|---|---|
+| 全量构建 | `cc -c a.c`、`cc -c b.c`、`cc -o app` | `FULL=0`，程序 `RUN9=9` |
+| 完整 Vim 改 `b.c` | `:s/9/11/` 后 `:wq`，提示 `"b.c" 1L, 24B written` | `VIMB=0` |
+| 增量构建 | **只有** `cc -c b.c` 与 `cc -o app a.o b.o`，`a.c` 未重编 | `INC=0`，程序 `RUN11=11` |
+| 清理 | `rm -f app a.o b.o`，`ls` 只剩 `Makefile`、`a.c`、`b.c` | `CLEAN=0` |
+| 清理后重建 | 两个源文件都重编 | `REBUILD=0`，程序 `RUN11B=11` |
+
+两次 `p0`、三次 `p1` 均出现 `FocOS init exit=0`、`FOCOS_BOOT_OK`，无 panic；`make` 的成功退出码与程序预期的 `9`/`11` 分开记录。
+
+复跑时注意两点：工程盘的 `Makefile` 必须含真实制表符（经命令行转义会变成 `/n/trm`，`make clean` 直接报 `No rule to make target`），本仓库脚本用 Python `tarfile` 打包规避；`b.c` 修改前要跨过一秒时间戳粒度，`p1` 里在启动 Vim 前 `sleep 1`。
+
 ## 未完成
 
-- VisionFive2 物理存储上的编辑、编译、运行及增量重建仍待 #2、#3、#6 联调；Alpine 工具盘上的完整 `vim` 交互复测可按上节双盘命令在新内核上直接复跑。
+- VisionFive2 物理存储上的编辑、编译、运行及增量重建仍待 #2、#3、#6 联调；Alpine 工具盘上已用 TCP 串口跑通（见上节），但 `-serial stdio` 管道下的读取问题仍未定位，属宿主侧独立问题。
