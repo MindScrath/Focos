@@ -84,6 +84,7 @@ CASES = (
         "udp_par: handshake ok": 5,
         "udp_par: demux ok": 5,
         "udp_par: reclaim ok": 1,
+        "udp_par: reuseport dist ok": 1,
         "udp_par: PASS": 1,
     }),
 )

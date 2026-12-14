@@ -27,6 +27,7 @@ pub const EOPNOTSUPP: isize = 95;
 pub const EAFNOSUPPORT: isize = 97;
 pub const EADDRINUSE: isize = 98;
 pub const ENETDOWN: isize = 100;
+pub const ENETUNREACH: isize = 101;
 pub const ENOTCONN: isize = 107;
 pub const ECONNREFUSED: isize = 111;
 pub const EINPROGRESS: isize = 115;
@@ -436,6 +437,22 @@ fn udp_local_match_score(
     }
 }
 
+/// 校验已绑定的具体本地地址与目标地址的协议族兼容性；通配/未绑定返回 `Ok(None)`。
+fn udp_local_for_target(
+    bound_addr: Option<IpAddress>,
+    target_addr: IpAddress,
+) -> Result<Option<IpAddress>, isize> {
+    let Some(bound) = bound_addr.filter(|addr| !addr.is_unspecified()) else {
+        return Ok(None);
+    };
+    match (normalize_addr(bound), normalize_addr(target_addr)) {
+        (IpAddress::Ipv4(local), IpAddress::Ipv4(_)) => Ok(Some(IpAddress::Ipv4(local))),
+        (IpAddress::Ipv6(local), IpAddress::Ipv6(_)) => Ok(Some(IpAddress::Ipv6(local))),
+        (IpAddress::Ipv6(_), IpAddress::Ipv4(_)) => Err(ENETUNREACH),
+        (IpAddress::Ipv4(_), IpAddress::Ipv6(_)) => Err(EAFNOSUPPORT),
+    }
+}
+
 fn udp_flow_hash(dst: Option<IpAddress>, from: IpEndpoint) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut mix = |bytes: &[u8]| {
@@ -539,6 +556,13 @@ fn deliver_udp_packet(
     }
     state.rx_bytes += data.len();
     state.rx_queue.push_back(UdpPacket { data, dst, from });
+    // 对齐 Linux sk_data_ready：队列非空时新到达或重路由入队的报文仍推进读代数以触发 EPOLLET。
+    let (r, w, h) = target.generations.get();
+    target.generations.set((r.wrapping_add(1), w, h));
+    target.last_events.set(Events {
+        readable: true,
+        ..target.last_events.get()
+    });
 }
 
 /// 把各共享 UDP 端口底层 `smoltcp` socket 收到的入站包分流到各自成员的独立队列。
@@ -967,6 +991,7 @@ impl Socket {
                 }
             };
             let (bound_port, bound_addr, target) = udp_plan;
+            let local_address = udp_local_for_target(bound_addr, target.addr)?;
             let port = match bound_port {
                 Some(p) => p,
                 None => {
@@ -980,16 +1005,6 @@ impl Socket {
                 }
             };
             let handle = stack.udp_ports.get(&port).ok_or(ENETDOWN)?.handle;
-            let local_address = bound_addr
-                .filter(|addr| !addr.is_unspecified())
-                .map(normalize_addr)
-                .filter(|addr| {
-                    matches!(
-                        (addr, target.addr),
-                        (IpAddress::Ipv4(_), IpAddress::Ipv4(_))
-                            | (IpAddress::Ipv6(_), IpAddress::Ipv6(_))
-                    )
-                });
             let meta = udp::UdpMetadata {
                 endpoint: target,
                 local_address,
@@ -1005,8 +1020,13 @@ impl Socket {
                 .sockets
                 .get_mut::<udp::Socket>(handle)
                 .send_slice(src, meta)
-                .map(|()| src.len())
-                .map_err(|_| EAGAIN)
+                .map_err(|_| EAGAIN)?;
+            // 立即将刚发出的报文推入回环设备队列，确保紧随其后的非阻塞读或 poll(0) 首次即可收到。
+            let stamp = now();
+            let _ = stack
+                .iface
+                .poll_egress(stamp, &mut stack.device, &mut stack.sockets);
+            Ok(src.len())
         })
     }
 
@@ -1326,7 +1346,28 @@ pub fn connect(
     if is_udp {
         let peer = IpEndpoint::new(addr, port);
         return with_stack(|stack| {
-            let (bound_port, stray) = {
+            let (bound_port, bound_addr) = {
+                let inner = socket.inner.borrow();
+                let Inner::Udp(state) = &*inner else {
+                    unreachable!()
+                };
+                (state.port, state.bound_addr)
+            };
+            // 先校验具体绑定地址与对端地址族兼容性，再完成端口分配，避免失败时污染状态或丢包。
+            udp_local_for_target(bound_addr, peer.addr)?;
+            let local_port = match bound_port {
+                Some(p) => p,
+                None => {
+                    let any = socket.any_addr();
+                    let p = attach_udp_port(stack, socket, any, 0)?;
+                    if let Inner::Udp(state) = &mut *socket.inner.borrow_mut() {
+                        state.port = Some(p);
+                        state.bound_addr = Some(any);
+                    }
+                    p
+                }
+            };
+            let stray = {
                 let mut inner = socket.inner.borrow_mut();
                 let Inner::Udp(state) = &mut *inner else {
                     unreachable!()
@@ -1348,19 +1389,7 @@ pub fn connect(
                 if state.rx_queue.is_empty() {
                     socket.drained();
                 }
-                (state.port, stray)
-            };
-            let local_port = match bound_port {
-                Some(p) => p,
-                None => {
-                    let any = socket.any_addr();
-                    let p = attach_udp_port(stack, socket, any, 0)?;
-                    if let Inner::Udp(state) = &mut *socket.inner.borrow_mut() {
-                        state.port = Some(p);
-                        state.bound_addr = Some(any);
-                    }
-                    p
-                }
+                stray
             };
             if !stray.is_empty()
                 && let Some(entry) = stack.udp_ports.get(&local_port)
@@ -1901,5 +1930,51 @@ mod tests {
         }
         assert_eq!(per_worker.iter().sum::<usize>(), 24);
         assert!(per_worker.iter().all(|&count| count > 0));
+    }
+
+    #[test]
+    fn udp_immediate_egress_read_gen_and_bound_family_mismatch() {
+        init(1_000_000);
+        let v4 = IpAddress::v4(127, 0, 0, 1);
+        let v6_lo = IpAddress::v6(0, 0, 0, 0, 0, 0, 0, 1);
+        let v4_mapped = IpAddress::v6(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001);
+
+        // 1. 绑定 [::1] 发往/连接 IPv4-mapped 返回 ENETUNREACH；绑定 IPv4-mapped 发往/连接 [::1] 返回 EAFNOSUPPORT。
+        let s_v6 = socket(10, 2, 17).unwrap();
+        bind(&s_v6, v6_lo, 39122).unwrap();
+        assert_eq!(
+            s_v6.write(b"x", Some(IpEndpoint::new(v4_mapped, 39123))),
+            Err(ENETUNREACH)
+        );
+        assert_eq!(connect(&s_v6, v4_mapped, 39123, false), Err(ENETUNREACH));
+
+        let s_v4m = socket(10, 2, 17).unwrap();
+        bind(&s_v4m, v4_mapped, 39123).unwrap();
+        assert_eq!(
+            s_v4m.write(b"x", Some(IpEndpoint::new(v6_lo, 39122))),
+            Err(EAFNOSUPPORT)
+        );
+        assert_eq!(connect(&s_v4m, v6_lo, 39122, false), Err(EAFNOSUPPORT));
+
+        // 2. UDP write 立即推入回环设备队列，接收端无需额外 poll 首次即可收到；
+        // 且队列非空时再到达新报文仍推进 read_gen（供 EPOLLET 再次触发）。
+        let rx = socket(2, 2, 17).unwrap();
+        let tx = socket(2, 2, 17).unwrap();
+        bind(&rx, v4, 39124).unwrap();
+        let dst = Some(IpEndpoint::new(v4, 39124));
+        assert_eq!(tx.write(b"first", dst), Ok(5));
+        assert!(rx.read_ready());
+        let g1 = rx.event_generations().0;
+        assert!(g1 > 0);
+        // 不读出 first，继续发 second，read_gen 必须继续推进。
+        assert_eq!(tx.write(b"second", dst), Ok(6));
+        assert!(rx.read_ready());
+        let g2 = rx.event_generations().0;
+        assert!(g2 > g1);
+        let mut buf = [0u8; 16];
+        let (n, _) = rx.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"first");
+        let (n, _) = rx.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"second");
     }
 }
