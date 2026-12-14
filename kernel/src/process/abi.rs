@@ -317,6 +317,32 @@ impl Timeval {
     }
 }
 
+/// RV64 Linux `struct timezone`（`include/uapi/linux/time.h`，8 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Timezone {
+    pub tz_minuteswest: i32,
+    pub tz_dsttime: i32,
+}
+const _: () = assert!(core::mem::size_of::<Timezone>() == 8);
+const _: () = assert!(core::mem::offset_of!(Timezone, tz_minuteswest) == 0);
+const _: () = assert!(core::mem::offset_of!(Timezone, tz_dsttime) == 4);
+
+impl Timezone {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub fn from_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        Self {
+            tz_minuteswest: i32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            tz_dsttime: i32::from_le_bytes(raw[4..8].try_into().unwrap()),
+        }
+    }
+
+    pub const fn is_valid(self) -> bool {
+        self.tz_minuteswest >= -15 * 60 && self.tz_minuteswest <= 15 * 60
+    }
+}
+
 /// RV64 Linux `struct epoll_event`（`include/uapi/linux/eventpoll.h`，非 packed，16 字节）。
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]

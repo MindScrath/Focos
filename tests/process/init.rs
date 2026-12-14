@@ -12223,6 +12223,12 @@ fn check_ltp_signal_cap_edge() {
     }
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
+    struct Timezone {
+        tz_minuteswest: i32,
+        tz_dsttime: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
     struct CapHeader {
         version: u32,
         pid: i32,
@@ -12255,6 +12261,7 @@ fn check_ltp_signal_cap_edge() {
     const NR_KILL: usize = 129;
     const NR_RT_SIGACTION: usize = 134;
     const NR_SETUID: usize = 146;
+    const NR_PRCTL: usize = 167;
     const NR_SETTIMEOFDAY: usize = 170;
     const NR_GETPID: usize = 172;
     const NR_SOCKETPAIR: usize = 199;
@@ -12394,6 +12401,24 @@ fn check_ltp_signal_cap_edge() {
             tv_sec: 1_700_000_000,
             tv_usec: 0,
         };
+        // 坏 tz 指针必须优先返回 -EFAULT(-14)，越界 tz_minuteswest 返回 -EINVAL(-22)。
+        assert_eq!(
+            call(NR_SETTIMEOFDAY, (&tv as *const Timeval) as usize, 0x1000, 0),
+            -14
+        );
+        let bad_tz = Timezone {
+            tz_minuteswest: 2000,
+            tz_dsttime: 0,
+        };
+        assert_eq!(
+            call(
+                NR_SETTIMEOFDAY,
+                (&tv as *const Timeval) as usize,
+                (&bad_tz as *const Timezone) as usize,
+                0
+            ),
+            -22
+        );
         assert_eq!(
             call(NR_SETTIMEOFDAY, (&tv as *const Timeval) as usize, 0, 0),
             -1
@@ -12419,6 +12444,47 @@ fn check_ltp_signal_cap_edge() {
             ),
             -1
         );
+
+        // 同 UID/GID 但目标设了 PR_SET_DUMPABLE(0) 时，无 CAP_SYS_PTRACE 必须返回 -EPERM(-1)。
+        let mut sync_pipe = [-1i32; 2];
+        let mut done_pipe = [-1i32; 2];
+        assert_eq!(call(NR_PIPE2, sync_pipe.as_mut_ptr() as usize, 0, 0), 0);
+        assert_eq!(call(NR_PIPE2, done_pipe.as_mut_ptr() as usize, 0, 0), 0);
+        let nondump = fork();
+        if nondump == 0 {
+            assert_eq!(call(57, sync_pipe[0] as usize, 0, 0), 0);
+            assert_eq!(call(57, done_pipe[1] as usize, 0, 0), 0);
+            assert_eq!(syscall(NR_PRCTL, [4, 0, 0, 0, 0, 0]), 0); // PR_SET_DUMPABLE(0)
+            let b = [1u8];
+            assert_eq!(call(64, sync_pipe[1] as usize, b.as_ptr() as usize, 1), 1);
+            assert_eq!(call(57, sync_pipe[1] as usize, 0, 0), 0);
+            let mut hold = [0u8; 1];
+            assert_eq!(
+                call(63, done_pipe[0] as usize, hold.as_mut_ptr() as usize, 1),
+                0
+            );
+            assert_eq!(call(57, done_pipe[0] as usize, 0, 0), 0);
+            exit(0);
+        }
+        assert_eq!(call(57, sync_pipe[1] as usize, 0, 0), 0);
+        assert_eq!(call(57, done_pipe[0] as usize, 0, 0), 0);
+        let mut ready = [0u8; 1];
+        assert_eq!(
+            call(63, sync_pipe[0] as usize, ready.as_mut_ptr() as usize, 1),
+            1
+        );
+        assert_eq!(
+            call(
+                NR_GET_ROBUST_LIST,
+                nondump as usize,
+                (&mut head as *mut usize) as usize,
+                (&mut len as *mut usize) as usize
+            ),
+            -1
+        );
+        assert_eq!(call(57, sync_pipe[0] as usize, 0, 0), 0);
+        assert_eq!(call(57, done_pipe[1] as usize, 0, 0), 0);
+        assert_eq!(wait(nondump), 0);
         exit(0);
     }
     assert_eq!(wait(cap_child), 0);

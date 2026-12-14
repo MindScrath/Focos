@@ -1498,6 +1498,13 @@ impl Scheduler {
                 } else {
                     None
                 };
+                if b != 0 {
+                    let mut raw = [0u8; abi::Timezone::SIZE];
+                    task.memory.borrow().read(b, &mut raw)?;
+                    if !abi::Timezone::from_bytes(&raw).is_valid() {
+                        return Err(EINVAL);
+                    }
+                }
                 if task.creds.cap_effective & abi::CAP_SYS_TIME == 0 {
                     return Err(EPERM);
                 }
@@ -2517,13 +2524,14 @@ impl Scheduler {
                     task.robust_list
                 } else {
                     let target = self.live().find(|t| t.pid as i32 == tid).ok_or(ESRCH)?;
-                    let same_creds = task.creds.uid == target.creds.uid
-                        && task.creds.euid == target.creds.euid
-                        && task.creds.suid == target.creds.suid
-                        && task.creds.gid == target.creds.gid
-                        && task.creds.egid == target.creds.egid
-                        && task.creds.sgid == target.creds.sgid;
-                    if !same_creds && task.creds.cap_effective & abi::CAP_SYS_PTRACE == 0 {
+                    let allowed = target.tgid == task.tgid
+                        || task.creds.cap_effective & abi::CAP_SYS_PTRACE != 0
+                        || (target.dumpable == 1
+                            && [target.creds.uid, target.creds.euid, target.creds.suid]
+                                == [task.creds.uid; 3]
+                            && [target.creds.gid, target.creds.egid, target.creds.sgid]
+                                == [task.creds.gid; 3]);
+                    if !allowed {
                         return Err(EPERM);
                     }
                     target.robust_list
