@@ -141,7 +141,6 @@ fn check_parallel_demux() {
     for slot in &mut servers {
         let s = fd(sys(198, AF_INET6, DGRAM, 17));
         set_opt_i32(s, SO_REUSEADDR, 1);
-        set_opt_i32(s, SO_REUSEPORT, 1);
         assert_eq!(sys(200, s, any_v6.as_ptr() as usize, 28), 0);
         *slot = s;
     }
@@ -268,10 +267,82 @@ fn check_parallel_demux() {
     print("udp_par: reclaim ok\n");
 }
 
+fn check_reuseport_distribution() {
+    const WORKERS: usize = 3;
+    const FLOWS: usize = 12;
+    const RP_PORT: u16 = 5281;
+    let any_v6 = addr(AF_INET6, RP_PORT, true);
+    let mut workers = [0usize; WORKERS];
+    for slot in &mut workers {
+        let s = fd(sys(198, AF_INET6, DGRAM, 17));
+        set_opt_i32(s, SO_REUSEPORT, 1);
+        assert_eq!(sys(200, s, any_v6.as_ptr() as usize, 28), 0);
+        *slot = s;
+    }
+
+    let dst = addr(AF_INET, RP_PORT, false);
+    let mut clients = [0usize; FLOWS];
+    for (i, slot) in clients.iter_mut().enumerate() {
+        let c = fd(sys(198, AF_INET, DGRAM, 17));
+        let p0 = [i as u8, 0];
+        let p1 = [i as u8, 1];
+        assert_eq!(
+            call(
+                206,
+                [c, p0.as_ptr() as usize, 2, 0, dst.as_ptr() as usize, 16]
+            ),
+            2
+        );
+        assert_eq!(
+            call(
+                206,
+                [c, p1.as_ptr() as usize, 2, 0, dst.as_ptr() as usize, 16]
+            ),
+            2
+        );
+        *slot = c;
+    }
+
+    let mut owner = [usize::MAX; FLOWS];
+    let mut per_worker = [0usize; WORKERS];
+    for (wi, &w) in workers.iter().enumerate() {
+        loop {
+            let mut buf = [0u8; 4];
+            let got = call(207, [w, buf.as_mut_ptr() as usize, 4, DONTWAIT, 0, 0]);
+            if got == EAGAIN {
+                break;
+            }
+            assert_eq!(got, 2);
+            let cid = buf[0] as usize;
+            assert!(cid < FLOWS);
+            if owner[cid] == usize::MAX {
+                owner[cid] = wi;
+            } else {
+                assert_eq!(owner[cid], wi);
+            }
+            per_worker[wi] += 1;
+        }
+    }
+    let total: usize = per_worker.iter().sum();
+    assert_eq!(total, FLOWS * 2);
+    for count in per_worker {
+        assert!(count > 0);
+    }
+
+    for c in clients {
+        close(c);
+    }
+    for w in workers {
+        close(w);
+    }
+    print("udp_par: reuseport dist ok\n");
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn start() -> ! {
     check_reuse_conflict();
     check_parallel_demux();
+    check_reuseport_distribution();
     print("udp_par: PASS\n");
     exit(0)
 }

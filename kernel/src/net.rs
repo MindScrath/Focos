@@ -436,7 +436,34 @@ fn udp_local_match_score(
     }
 }
 
-/// 在同端口成员中按四元组精确匹配优先、未连接兜底的规则投递单个入站 UDP 报文。
+fn udp_flow_hash(dst: Option<IpAddress>, from: IpEndpoint) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if let Some(addr) = dst.map(normalize_addr) {
+        match addr {
+            IpAddress::Ipv4(v4) => mix(&v4.octets()),
+            IpAddress::Ipv6(v6) => mix(&v6.octets()),
+        }
+    }
+    match normalize_addr(from.addr) {
+        IpAddress::Ipv4(v4) => mix(&v4.octets()),
+        IpAddress::Ipv6(v6) => mix(&v6.octets()),
+    }
+    mix(&from.port.to_be_bytes());
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// 在同端口成员中按四元组精确匹配优先、未连接兜底的规则投递单个入站 UDP 报文；
+/// 当多个未连接/同分 `SO_REUSEPORT` 成员并列最高分时，按流哈希分发以支持并行收包。
 fn deliver_udp_packet(
     members: &[SocketEntry],
     skip: Option<*const Socket>,
@@ -444,7 +471,8 @@ fn deliver_udp_packet(
     from: IpEndpoint,
     data: Vec<u8>,
 ) {
-    let mut best: Option<(u8, Rc<Socket>)> = None;
+    let mut best_score = 0u8;
+    let mut candidates: Vec<Rc<Socket>> = Vec::new();
     for entry in members {
         let Some(member) = entry.0.upgrade() else {
             continue;
@@ -473,15 +501,30 @@ fn deliver_udp_packet(
         };
         let score = local_score + peer_score;
         drop(inner);
-        if best
-            .as_ref()
-            .is_none_or(|(best_score, _)| score > *best_score)
-        {
-            best = Some((score, member));
+        if candidates.is_empty() || score > best_score {
+            best_score = score;
+            candidates.clear();
+            candidates.push(member);
+        } else if score == best_score {
+            candidates.push(member);
         }
     }
-    let Some((_, target)) = best else {
+    if candidates.is_empty() {
         return;
+    }
+    let target = if candidates.len() == 1 {
+        &candidates[0]
+    } else {
+        let reuseport: Vec<&Rc<Socket>> = candidates
+            .iter()
+            .filter(|member| member.reuse_port.get())
+            .collect();
+        if reuseport.len() > 1 {
+            let idx = (udp_flow_hash(dst, from) as usize) % reuseport.len();
+            reuseport[idx]
+        } else {
+            &candidates[0]
+        }
     };
     let Ok(mut inner) = target.inner.try_borrow_mut() else {
         return;
@@ -1813,5 +1856,50 @@ mod tests {
         // 全部关闭后底层共享端口被回收，未设 SO_REUSEADDR 的新 socket 可重新绑定。
         let fresh = socket(2, 2, 17).unwrap();
         bind(&fresh, v4, port).unwrap();
+    }
+
+    #[test]
+    fn udp_reuseport_distributes_unconnected_flows_by_hash() {
+        init(1_000_000);
+        let any_v6 = IpAddress::v6(0, 0, 0, 0, 0, 0, 0, 0);
+        let v4 = IpAddress::v4(127, 0, 0, 1);
+        let port = 39121u16;
+
+        let workers: Vec<_> = (0..3)
+            .map(|_| {
+                let s = socket(10, 2, 17).unwrap();
+                s.set_reuse_port(true);
+                bind(&s, any_v6, port).unwrap();
+                s
+            })
+            .collect();
+
+        let clients: Vec<_> = (0..12).map(|_| socket(2, 2, 17).unwrap()).collect();
+        let dst = Some(IpEndpoint::new(v4, port));
+        for (i, c) in clients.iter().enumerate() {
+            assert_eq!(c.write(&[i as u8, 0], dst), Ok(2));
+            assert_eq!(c.write(&[i as u8, 1], dst), Ok(2));
+        }
+        poll();
+        poll();
+
+        let mut owner: [Option<usize>; 12] = [None; 12];
+        let mut per_worker = [0usize; 3];
+        let mut buf = [0u8; 8];
+        for (wi, w) in workers.iter().enumerate() {
+            while let Ok((n, _)) = w.recv_from(&mut buf) {
+                assert_eq!(n, 2);
+                let cid = buf[0] as usize;
+                assert!(cid < 12);
+                if let Some(prev) = owner[cid] {
+                    assert_eq!(prev, wi);
+                } else {
+                    owner[cid] = Some(wi);
+                }
+                per_worker[wi] += 1;
+            }
+        }
+        assert_eq!(per_worker.iter().sum::<usize>(), 24);
+        assert!(per_worker.iter().all(|&count| count > 0));
     }
 }
