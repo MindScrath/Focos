@@ -28,6 +28,10 @@ const DEV_LOOP_INO_BASE: u64 = 0x1000;
 
 /// 控制台 I/O 回调接口，用于隔离 `/dev/console` 与底层架构/驱动。
 pub trait ConsoleIo: Send + Sync {
+    /// 若该控制台具备完整的 `termios`/`winsize` 行规程状态，则返回 [`TtyConsole`] 引用。
+    fn tty(&self) -> Option<&super::tty::TtyConsole> {
+        None
+    }
     /// 查询不能消耗下一次 read 可取得的字节。
     fn read_ready(&self) -> bool;
     fn read(&self, buf: &mut [u8]) -> Result<usize, FsError>;

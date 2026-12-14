@@ -19,7 +19,8 @@ use focos_kernel::block::{
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
 use focos_kernel::fs::{
     DevFs, Ext4Filesystem, Ext4Fs, Fat32Fs, FsClock, FsError, MountNamespace, NullConsole,
-    OpenFlags, ProcFs, ProcStateProvider, ProcTaskStatus, SysFs, TmpFs, Vfs, unpack_newc_cpio,
+    OpenFlags, ProcFs, ProcStateProvider, ProcTaskStatus, SerialBackend, SysFs, TmpFs, TtyConsole,
+    Vfs, unpack_newc_cpio,
 };
 use focos_kernel::process;
 use focos_kernel::{hal, mm, net, platform};
@@ -42,43 +43,26 @@ fn kernel_fs_timespec() -> (i64, u32) {
     ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
 }
 
-#[derive(Default)]
-struct KernelConsole {
-    pending: spin::Mutex<Option<u8>>,
-}
+struct KernelSerial;
 
-impl focos_kernel::fs::ConsoleIo for KernelConsole {
-    fn read_ready(&self) -> bool {
-        let mut pending = self.pending.lock();
-        if pending.is_none() {
-            *pending = hal::console_try_read();
-        }
-        pending.is_some()
+impl SerialBackend for KernelSerial {
+    fn try_read_byte(&self) -> Option<u8> {
+        hal::console_try_read()
     }
 
-    fn read(&self, buf: &mut [u8]) -> Result<usize, FsError> {
-        let mut pending = self.pending.lock();
-        let mut n = 0;
-        for out in buf.iter_mut() {
-            let Some(byte) = pending.take().or_else(hal::console_try_read) else {
-                break;
-            };
-            *out = if byte == b'\r' { b'\n' } else { byte };
-            n += 1;
-            if *out == b'\n' {
-                break;
+    fn write_bytes(&self, data: &[u8]) {
+        // OpenSBI legacy console_putchar 遇 '\n' 会自动前置 '\r'，
+        // 若上层 ONLCR 已输出 "\r\n"，此处折叠为单次 '\n' 避免串口出现 "\r\r\n"。
+        let mut i = 0;
+        while i < data.len() {
+            if data[i] == b'\r' && data.get(i + 1) == Some(&b'\n') {
+                hal::console_write_bytes(b"\n");
+                i += 2;
+            } else {
+                hal::console_write_bytes(&data[i..i + 1]);
+                i += 1;
             }
         }
-        if n == 0 && !buf.is_empty() {
-            Err(FsError::WouldBlock)
-        } else {
-            Ok(n)
-        }
-    }
-
-    fn write(&self, data: &[u8]) -> Result<usize, FsError> {
-        hal::console_write_bytes(data);
-        Ok(data.len())
     }
 }
 
@@ -374,7 +358,9 @@ fn disk_nodes(
 
 fn mount_boot_filesystems(vfs: &Vfs, blocks: DevBlocks, bootargs: &str, total_kib: u64) {
     let sys_blocks = blocks.clone();
-    let dev = DevFs::with_block_devices(Arc::new(KernelConsole::default()), blocks);
+    let console = Arc::new(TtyConsole::new(Arc::new(KernelSerial)));
+    process::runtime::register_tty(console.clone());
+    let dev = DevFs::with_block_devices(console, blocks);
     // 没有可信种子就不给 urandom/random 节点，免得把可预测字节当随机数发出去。
     let dev = if process::runtime::seeded() {
         dev.with_rng(process::runtime::fill_urandom)

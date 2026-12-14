@@ -227,7 +227,14 @@ probe "export TERM=vt100; vim -Nu NONE -i NONE -n edit.txt; echo VIM_SERIAL=\$?;
 
 第二次启动等 Vim 显示 `edit.txt`，从 QEMU 串口逐键输入 `iFOCOS-VIM`，按 Esc，等约 1.5 秒，再按两次大写 Z。本次用宿主按约 380 ms 间隔发送各字节。保存退出后第二个 Vim 重新打开文件并另存，`VIM_SERIAL=0`、`REOPEN=0`、`MATCH=0`，读回 `46 4f 43 4f 53 2d 56 49 4d 0a`。三次启动均有 `FocOS init exit=0` 和 `FOCOS_BOOT_OK`。本地原始串口在 `../work/pr-1212/{tools,stamp,vim-reopen}-5792dd6.log`。
 
+## 终端 `termios`/`ioctl` 补齐后的复测（2026-12-14）
+
+`kernel/src/fs/vfs/tty.rs` 补齐架构无关的 `TtyConsole` 行规程、`4 KiB` 主动排空输入缓冲与完整 RV64 `termios`/`termios2`/`winsize`/前台进程组 `ioctl` 后：
+
+- 终端接口与行为规格已同步至 [CORE-001](../specs/CORE-001.md)（含 `TCGETS`/`TCSETS*`/`TCGETS2`/`TCSETS*2`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TIOCGPGRP`/`TIOCSPGRP`/`TIOCGSID`/`TCFLSH`/`FIONREAD`/`TIOCOUTQ`、`ICANON`/`ECHO`/`ICRNL`/`OPOST|ONLCR`/`ISIG` 与非规范 `VMIN`/`VTIME`）。
+- QEMU `process_smoke.py` `check_console` 验证默认规范行编辑（`ab\x7fc\r` → `ac\n`）、原始模式保留 `\r`、`VMIN=0, VTIME=1` 超时返回 `0`、`FIONREAD`/`TCFLSH`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TIOCGPGRP`/`TIOCSPGRP` 及非终端 `-ENOTTY`。
+- 2025 冻结比赛盘（`sdcard-rv.img`）`BusyBox` 实测：`./busybox tty` 输出 `/dev/console`（`RC=0`），`./busybox stty -a` 正常打印速度 `115200 baud`、`rows 24; columns 80` 与全部行规程标志（`RC=0`），`./busybox stty raw -echo` / `sane` 生效，串口成批输入 `./busybox vi`（界面就绪后成批送入 `iFOCOS-VI-FINAL`、单键 `Esc` 后成批 `:wq\r`，无需逐键慢发）保存退出后重读内容与十六进制 `46 4f 43 4f 53 2d 56 49 2d 46 49 4e 41 4c 0a` 精确一致。
+
 ## 未完成
 
-- Vim 仍提示输入和输出未被识别为终端，`stty -a` 返回 1 并报告 `Not a tty`。成批输入和 `:wq` 加回车的尝试超时。还需补终端 `termios` 和 `ioctl` 规格、实际终端验收与输入稳定性验证。
-- VisionFive2 物理存储上的编辑、编译、运行及增量重建仍待 #2、#3、#6 联调。
+- VisionFive2 物理存储上的编辑、编译、运行及增量重建仍待 #2、#3、#6 联调；Alpine 工具盘上的完整 `vim` 交互复测可按上节双盘命令在新内核上直接复跑。

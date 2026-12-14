@@ -120,7 +120,7 @@ impl Scheduler {
                     task.fds.fcntl(a, b, c, task.creds.euid)?
                 }
             }
-            nr::IOCTL => handle_ioctl(task, a, b as u32, c)?,
+            nr::IOCTL => self.handle_ioctl(task, a, b as u32, c)?,
             nr::IOPRIO_SET => {
                 self.ioprio_set(task, a as i32, b as i32, c as i32)?;
                 0
@@ -4050,12 +4050,30 @@ fn io(
             break;
         }
     }
-    if !write && len != 0 && file.socket().is_err() && !file.read_ready() {
-        return if file.flags() & NONBLOCK != 0 {
-            Err(EAGAIN)
-        } else {
-            Ok(Action::Block(Wait::Read(fd)))
-        };
+    if !write && len != 0 && file.socket().is_err() {
+        if let Ok(node) = file.node()
+            && node.readable()
+            && let Some(tty) = node.console_io().and_then(|c| c.tty())
+        {
+            use crate::fs::TtyReadWait;
+            match tty.read_wait_check(cap, file.flags() & NONBLOCK != 0) {
+                TtyReadWait::Ready => {}
+                TtyReadWait::ReturnZero => return Ok(Action::Return(0)),
+                TtyReadWait::Again => return Err(EAGAIN),
+                TtyReadWait::Block => return Ok(Action::Block(Wait::Read(fd))),
+                TtyReadWait::Timed(tenths) => {
+                    let ticks = (u128::from(tenths) * u128::from(frequency)).div_ceil(10) as u64;
+                    let deadline = hal::read_time().saturating_add(ticks.max(1));
+                    return Ok(Action::Block(Wait::TtyTimedRead { fd, deadline }));
+                }
+            }
+        } else if !file.read_ready() {
+            return if file.flags() & NONBLOCK != 0 {
+                Err(EAGAIN)
+            } else {
+                Ok(Action::Block(Wait::Read(fd)))
+            };
+        }
     }
     let n = if write {
         match file.write(&buf[..filled]) {
@@ -5050,392 +5068,509 @@ fn mount_fs(
     )
 }
 
-fn handle_ioctl(task: &Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
-    use crate::fs::{DevFs, LoopConfig, LoopInfo, LoopInfo64};
+impl Scheduler {
+    fn handle_ioctl(&mut self, task: &mut Task, fd: usize, req: u32, arg: usize) -> Result<usize> {
+        use crate::fs::{DevFs, LoopConfig, LoopInfo, LoopInfo64, Termios, Termios2, Winsize};
 
-    const RTC_RD_TIME: u32 = 0x8024_7009;
-    // Loop control ioctls
-    const LOOP_CTL_ADD: u32 = 0x4C80;
-    const LOOP_CTL_REMOVE: u32 = 0x4C81;
-    const LOOP_CTL_GET_FREE: u32 = 0x4C82;
-    // Loop device ioctls
-    const LOOP_SET_FD: u32 = 0x4C00;
-    const LOOP_CLR_FD: u32 = 0x4C01;
-    const LOOP_SET_STATUS: u32 = 0x4C02;
-    const LOOP_GET_STATUS: u32 = 0x4C03;
-    const LOOP_SET_STATUS64: u32 = 0x4C04;
-    const LOOP_GET_STATUS64: u32 = 0x4C05;
-    const LOOP_CHANGE_FD: u32 = 0x4C06;
-    const LOOP_SET_CAPACITY: u32 = 0x4C07;
-    const LOOP_SET_DIRECT_IO: u32 = 0x4C08;
-    const LOOP_SET_BLOCK_SIZE: u32 = 0x4C09;
-    const LOOP_CONFIGURE: u32 = 0x4C0A;
-    // Generic block device ioctls
-    const BLKROSET: u32 = 0x125D;
-    const BLKROGET: u32 = 0x125E;
-    const BLKRRPART: u32 = 0x125F;
-    const BLKGETSIZE: u32 = 0x1260;
-    const BLKFLSBUF: u32 = 0x1261;
-    const BLKSSZGET: u32 = 0x1268;
-    const BLKBSZGET: u32 = 0x8008_1270;
-    const BLKGETSIZE64: u32 = 0x8008_1272;
+        const RTC_RD_TIME: u32 = 0x8024_7009;
+        // TTY ioctls (RV64 Linux asm-generic/ioctls.h)
+        const TCGETS: u32 = 0x5401;
+        const TCSETS: u32 = 0x5402;
+        const TCSETSW: u32 = 0x5403;
+        const TCSETSF: u32 = 0x5404;
+        const TCSBRK: u32 = 0x5409;
+        const TCXONC: u32 = 0x540A;
+        const TCFLSH: u32 = 0x540B;
+        const TIOCSCTTY: u32 = 0x540E;
+        const TIOCGPGRP: u32 = 0x540F;
+        const TIOCSPGRP: u32 = 0x5410;
+        const TIOCOUTQ: u32 = 0x5411;
+        const TIOCGWINSZ: u32 = 0x5413;
+        const TIOCSWINSZ: u32 = 0x5414;
+        const FIONREAD: u32 = 0x541B;
+        const TIOCNOTTY: u32 = 0x5422;
+        const TIOCGSID: u32 = 0x5429;
+        const TCGETS2: u32 = 0x802C_542A;
+        const TCSETS2: u32 = 0x402C_542B;
+        const TCSETSW2: u32 = 0x402C_542C;
+        const TCSETSF2: u32 = 0x402C_542D;
+        const SIGWINCH: usize = 28;
+        // Loop control ioctls
+        const LOOP_CTL_ADD: u32 = 0x4C80;
+        const LOOP_CTL_REMOVE: u32 = 0x4C81;
+        const LOOP_CTL_GET_FREE: u32 = 0x4C82;
+        // Loop device ioctls
+        const LOOP_SET_FD: u32 = 0x4C00;
+        const LOOP_CLR_FD: u32 = 0x4C01;
+        const LOOP_SET_STATUS: u32 = 0x4C02;
+        const LOOP_GET_STATUS: u32 = 0x4C03;
+        const LOOP_SET_STATUS64: u32 = 0x4C04;
+        const LOOP_GET_STATUS64: u32 = 0x4C05;
+        const LOOP_CHANGE_FD: u32 = 0x4C06;
+        const LOOP_SET_CAPACITY: u32 = 0x4C07;
+        const LOOP_SET_DIRECT_IO: u32 = 0x4C08;
+        const LOOP_SET_BLOCK_SIZE: u32 = 0x4C09;
+        const LOOP_CONFIGURE: u32 = 0x4C0A;
+        // Generic block device ioctls
+        const BLKROSET: u32 = 0x125D;
+        const BLKROGET: u32 = 0x125E;
+        const BLKRRPART: u32 = 0x125F;
+        const BLKGETSIZE: u32 = 0x1260;
+        const BLKFLSBUF: u32 = 0x1261;
+        const BLKSSZGET: u32 = 0x1268;
+        const BLKBSZGET: u32 = 0x8008_1270;
+        const BLKGETSIZE64: u32 = 0x8008_1272;
 
-    let file = task.fds.get(fd)?;
-    if file.is_path_only() {
-        return Err(EBADF);
-    }
-    if req == RTC_RD_TIME {
-        let meta = file.metadata()?;
-        if DevFs::is_rtc_node(&meta) {
-            let secs = super::runtime::realtime_ns().unwrap_or(0) / 1_000_000_000;
-            let rtc = encode_rtc_time(secs as i64);
-            task.memory.borrow().write(arg, &rtc)?;
-            return Ok(0);
+        let file = task.fds.get(fd)?;
+        if file.is_path_only() {
+            return Err(EBADF);
         }
-    }
-    let Ok(node) = file.node() else {
-        return Err(ENOTTY);
-    };
-    let (fs_key, ino) = node.identity();
-    if let Some(ctl) = node.loop_control() {
-        let vfs = task.vfs();
-        return match req {
-            LOOP_CTL_ADD => {
-                if task.creds.euid != 0 {
-                    return Err(EPERM);
-                }
-                let nr = i32::try_from(arg as isize)
-                    .ok()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .ok_or(EINVAL)?;
-                let added = ctl.ctl_add(nr).map_err(FsError::to_errno)?;
-                Ok(added as usize)
-            }
-            LOOP_CTL_REMOVE => {
-                if task.creds.euid != 0 {
-                    return Err(EPERM);
-                }
-                let nr = i32::try_from(arg as isize)
-                    .ok()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .ok_or(EINVAL)?;
-                vfs.with_op_lock(|| -> Result<()> {
-                    let removed_key = ctl
-                        .ctl_remove(nr, |n, key| {
-                            vfs.is_backing_dev_mounted(key)
-                                || vfs.open_inode_count(fs_key, DevFs::loop_ino(n)) > 0
-                        })
-                        .map_err(FsError::to_errno)?;
-                    vfs.unregister_loop_autoclear(removed_key);
-                    Ok(())
-                })?;
-                Ok(0)
-            }
-            LOOP_CTL_GET_FREE => {
-                if task.creds.euid != 0 {
-                    return Err(EPERM);
-                }
-                let nr = ctl
-                    .ctl_get_free(|_, key| vfs.is_backing_dev_mounted(key))
-                    .map_err(FsError::to_errno)?;
-                Ok(nr as usize)
-            }
-            _ => Err(ENOTTY),
-        };
-    }
-    if let Some(loop_dev) = node.loop_device() {
-        let map_loop_err = |e: FsError| match e {
-            FsError::NoDevice => ENXIO,
-            other => other.to_errno(),
-        };
-        let vfs = task.vfs();
-        let can_modify_loop = node.writable() || task.creds.euid == 0;
-        match req {
-            LOOP_SET_FD => {
-                if !can_modify_loop {
-                    return Err(EPERM);
-                }
-                let bfd = i32::try_from(arg as isize)
-                    .ok()
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or(EBADF)?;
-                let backing_file = task.fds.get(bfd)?;
-                if backing_file.is_path_only() {
-                    return Err(EBADF);
-                }
-                let backing_node = backing_file.node().map_err(|_| EINVAL)?.clone();
-                if !backing_node.readable() {
-                    return Err(EBADF);
-                }
-                if backing_node.kind() != NodeKind::RegularFile {
-                    return Err(EINVAL);
-                }
-                let backing_ro = !backing_node.writable() || backing_node.is_read_only();
-                let read_only = backing_ro || !node.writable();
-                let name = backing_file.path().unwrap_or("");
-                loop_dev
-                    .set_fd(backing_node, backing_ro, read_only, name)
-                    .map_err(map_loop_err)?;
+        if req == RTC_RD_TIME {
+            let meta = file.metadata()?;
+            if DevFs::is_rtc_node(&meta) {
+                let secs = super::runtime::realtime_ns().unwrap_or(0) / 1_000_000_000;
+                let rtc = encode_rtc_time(secs as i64);
+                task.memory.borrow().write(arg, &rtc)?;
                 return Ok(0);
             }
-            LOOP_CLR_FD => {
-                if !can_modify_loop {
-                    return Err(EPERM);
-                }
-                // 在 op_lock 内原子判占用并取出旧 backing，锁外再 drop 避免重入 op_lock 死锁。
-                let old_backing = vfs.with_op_lock(|| {
-                    if !loop_dev.is_bound() {
-                        return Err(ENXIO);
-                    }
-                    // 对齐 Linux `loop_clr_fd`：挂载占用或存在其他打开描述符时均置 AUTOCLEAR 并返 0。
-                    if vfs.is_backing_dev_mounted(loop_dev.dev_key())
-                        || vfs.open_inode_count(fs_key, ino) > 1
-                    {
-                        loop_dev.set_autoclear(true);
-                        vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
-                        return Ok(None);
-                    }
-                    let old = loop_dev.take_backing().map_err(map_loop_err)?;
-                    vfs.unregister_loop_autoclear(loop_dev.dev_key());
-                    Ok(old)
-                })?;
-                drop(old_backing);
-                return Ok(0);
-            }
-            LOOP_GET_STATUS64 => {
-                let info = loop_dev.get_status64().map_err(map_loop_err)?;
-                task.memory.borrow().write(arg, &info.to_bytes())?;
-                return Ok(0);
-            }
-            LOOP_SET_STATUS64 => {
-                if !can_modify_loop {
-                    return Err(EPERM);
-                }
-                let mut raw = [0u8; LoopInfo64::SIZE];
-                task.memory.borrow().read(arg, &mut raw)?;
-                let info = LoopInfo64::from_bytes(&raw);
-                vfs.with_op_lock(|| -> Result<()> {
-                    let mounted = vfs.is_backing_dev_mounted(loop_dev.dev_key());
-                    loop_dev
-                        .set_status64(&info, mounted)
-                        .map_err(map_loop_err)?;
-                    if loop_dev.autoclear_enabled() {
-                        vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
-                    } else {
-                        vfs.unregister_loop_autoclear(loop_dev.dev_key());
-                    }
-                    Ok(())
-                })?;
-                return Ok(0);
-            }
-            LOOP_GET_STATUS => {
-                let info = loop_dev.get_status32().map_err(map_loop_err)?;
-                task.memory.borrow().write(arg, &info.to_bytes())?;
-                return Ok(0);
-            }
-            LOOP_SET_STATUS => {
-                if !can_modify_loop {
-                    return Err(EPERM);
-                }
-                let mut raw = [0u8; LoopInfo::SIZE];
-                task.memory.borrow().read(arg, &mut raw)?;
-                let info = LoopInfo::from_bytes(&raw);
-                vfs.with_op_lock(|| -> Result<()> {
-                    let mounted = vfs.is_backing_dev_mounted(loop_dev.dev_key());
-                    loop_dev
-                        .set_status32(&info, mounted)
-                        .map_err(map_loop_err)?;
-                    if loop_dev.autoclear_enabled() {
-                        vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
-                    } else {
-                        vfs.unregister_loop_autoclear(loop_dev.dev_key());
-                    }
-                    Ok(())
-                })?;
-                return Ok(0);
-            }
-            LOOP_CHANGE_FD => {
-                if !can_modify_loop {
-                    return Err(EPERM);
-                }
-                if !loop_dev.is_bound() {
-                    return Err(ENXIO);
-                }
-                if !crate::block::SharedBlockDevice::read_only(loop_dev.as_ref()) {
-                    return Err(EINVAL);
-                }
-                let bfd = i32::try_from(arg as isize)
-                    .ok()
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or(EBADF)?;
-                let backing_file = task.fds.get(bfd)?;
-                if backing_file.is_path_only() {
-                    return Err(EBADF);
-                }
-                let backing_node = backing_file.node().map_err(|_| EINVAL)?.clone();
-                if !backing_node.readable() {
-                    return Err(EBADF);
-                }
-                if backing_node.kind() != NodeKind::RegularFile {
-                    return Err(EINVAL);
-                }
-                let new_backing_ro = !backing_node.writable() || backing_node.is_read_only();
-                let name = backing_file.path().unwrap_or("");
-                loop_dev
-                    .change_fd(backing_node, new_backing_ro, name)
-                    .map_err(map_loop_err)?;
-                return Ok(0);
-            }
-            LOOP_SET_CAPACITY => {
-                if !can_modify_loop {
-                    return Err(EPERM);
-                }
-                loop_dev.set_capacity().map_err(map_loop_err)?;
-                return Ok(0);
-            }
-            LOOP_SET_DIRECT_IO => {
-                if !can_modify_loop {
-                    return Err(EPERM);
-                }
-                loop_dev.set_direct_io(arg != 0).map_err(map_loop_err)?;
-                return Ok(0);
-            }
-            LOOP_SET_BLOCK_SIZE => {
-                if !can_modify_loop {
-                    return Err(EPERM);
-                }
-                vfs.with_op_lock(|| {
-                    if !loop_dev.is_bound() {
-                        return Err(ENXIO);
-                    }
-                    if vfs.is_backing_dev_mounted(loop_dev.dev_key()) {
-                        return Err(EBUSY);
-                    }
-                    let sz = u32::try_from(arg).map_err(|_| EINVAL)?;
-                    loop_dev.set_block_size(sz).map_err(map_loop_err)
-                })?;
-                return Ok(0);
-            }
-            LOOP_CONFIGURE => {
-                if !can_modify_loop {
-                    return Err(EPERM);
-                }
-                let mut raw = [0u8; LoopConfig::SIZE];
-                task.memory.borrow().read(arg, &mut raw)?;
-                let cfg = LoopConfig::from_bytes(&raw);
-                cfg.validate_params().map_err(map_loop_err)?;
-                let bfd = usize::try_from(cfg.fd as i32).map_err(|_| EBADF)?;
-                let backing_file = task.fds.get(bfd)?;
-                if backing_file.is_path_only() {
-                    return Err(EBADF);
-                }
-                let backing_node = backing_file.node().map_err(|_| EINVAL)?.clone();
-                if !backing_node.readable() {
-                    return Err(EBADF);
-                }
-                if backing_node.kind() != NodeKind::RegularFile {
-                    return Err(EINVAL);
-                }
-                let backing_ro = !backing_node.writable() || backing_node.is_read_only();
-                let read_only = backing_ro || !node.writable();
-                let name = backing_file.path().unwrap_or("");
-                vfs.with_op_lock(|| -> Result<()> {
-                    loop_dev
-                        .configure(backing_node, backing_ro, read_only, name, &cfg)
-                        .map_err(map_loop_err)?;
-                    if loop_dev.autoclear_enabled() {
-                        vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
-                    }
-                    Ok(())
-                })?;
-                return Ok(0);
-            }
-            _ => {}
         }
-    }
-    if let Some(blk) = node.block_device() {
-        let sector_size: u32 = node
-            .loop_device()
-            .map_or(crate::block::BLOCK_SIZE as u32, |l| l.block_size());
-        let mem = task.memory.borrow();
-        return match req {
-            BLKROSET => {
-                if task.creds.euid != 0 {
-                    return Err(EACCES);
+        let Ok(node) = file.node() else {
+            return Err(ENOTTY);
+        };
+        if let Some(tty) = node.console_io().and_then(|c| c.tty()) {
+            match req {
+                TCGETS => {
+                    let raw = tty.termios().to_bytes();
+                    task.memory.borrow().write(arg, &raw)?;
+                    return Ok(0);
                 }
-                let mut raw = [0u8; 4];
-                mem.read(arg, &mut raw)?;
-                let ro = i32::from_le_bytes(raw) != 0;
-                if let Some(loop_dev) = node.loop_device() {
-                    let vfs = task.vfs();
-                    vfs.with_op_lock(|| {
-                        if vfs.is_backing_dev_mounted(loop_dev.dev_key())
-                            && ro != crate::block::SharedBlockDevice::read_only(loop_dev.as_ref())
-                        {
-                            return Err(EBUSY);
-                        }
-                        loop_dev.set_read_only(ro).map_err(FsError::to_errno)
+                TCSETS | TCSETSW | TCSETSF => {
+                    let mut raw = [0u8; Termios::SIZE];
+                    task.memory.borrow().read(arg, &mut raw)?;
+                    tty.set_termios(Termios::from_bytes(&raw), req == TCSETSF);
+                    return Ok(0);
+                }
+                TCGETS2 => {
+                    let raw = tty.termios2().to_bytes();
+                    task.memory.borrow().write(arg, &raw)?;
+                    return Ok(0);
+                }
+                TCSETS2 | TCSETSW2 | TCSETSF2 => {
+                    let mut raw = [0u8; Termios2::SIZE];
+                    task.memory.borrow().read(arg, &mut raw)?;
+                    tty.set_termios2(Termios2::from_bytes(&raw), req == TCSETSF2);
+                    return Ok(0);
+                }
+                TIOCGWINSZ => {
+                    let raw = tty.winsize().to_bytes();
+                    task.memory.borrow().write(arg, &raw)?;
+                    return Ok(0);
+                }
+                TIOCSWINSZ => {
+                    let mut raw = [0u8; Winsize::SIZE];
+                    task.memory.borrow().read(arg, &mut raw)?;
+                    let (changed, fg_pgrp) = tty.set_winsize(Winsize::from_bytes(&raw));
+                    if changed {
+                        self.send_group_signal(fg_pgrp, SIGWINCH, Some(task));
+                    }
+                    return Ok(0);
+                }
+                TIOCGPGRP => {
+                    let pgrp = tty.fg_pgrp() as i32;
+                    task.memory.borrow().write(arg, &pgrp.to_le_bytes())?;
+                    return Ok(0);
+                }
+                TIOCSPGRP => {
+                    let mut raw = [0u8; 4];
+                    task.memory.borrow().read(arg, &mut raw)?;
+                    let pgid = i32::from_le_bytes(raw);
+                    if pgid <= 0 {
+                        return Err(EINVAL);
+                    }
+                    let target = pgid as usize;
+                    let exists = task.group == target
+                        || self.live().any(|t| t.group == target)
+                        || self.zombies.iter().any(|z| z.group == target);
+                    if !exists {
+                        return Err(ESRCH);
+                    }
+                    tty.set_fg_pgrp(target);
+                    return Ok(0);
+                }
+                TIOCGSID => {
+                    let sid = tty.session_id() as i32;
+                    task.memory.borrow().write(arg, &sid.to_le_bytes())?;
+                    return Ok(0);
+                }
+                TIOCSCTTY => {
+                    tty.set_session_id(task.group);
+                    tty.set_fg_pgrp(task.group);
+                    return Ok(0);
+                }
+                TIOCNOTTY => return Ok(0),
+                TCFLSH => {
+                    match arg {
+                        0 | 2 => tty.flush_input(),
+                        1 => {}
+                        _ => return Err(EINVAL),
+                    }
+                    return Ok(0);
+                }
+                TCSBRK | TCXONC => return Ok(0),
+                FIONREAD => {
+                    let avail = tty.readable_bytes().min(i32::MAX as usize) as i32;
+                    task.memory.borrow().write(arg, &avail.to_le_bytes())?;
+                    return Ok(0);
+                }
+                TIOCOUTQ => {
+                    task.memory.borrow().write(arg, &0i32.to_le_bytes())?;
+                    return Ok(0);
+                }
+                _ => return Err(ENOTTY),
+            }
+        }
+        let (fs_key, ino) = node.identity();
+        if let Some(ctl) = node.loop_control() {
+            let vfs = task.vfs();
+            return match req {
+                LOOP_CTL_ADD => {
+                    if task.creds.euid != 0 {
+                        return Err(EPERM);
+                    }
+                    let nr = i32::try_from(arg as isize)
+                        .ok()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or(EINVAL)?;
+                    let added = ctl.ctl_add(nr).map_err(FsError::to_errno)?;
+                    Ok(added as usize)
+                }
+                LOOP_CTL_REMOVE => {
+                    if task.creds.euid != 0 {
+                        return Err(EPERM);
+                    }
+                    let nr = i32::try_from(arg as isize)
+                        .ok()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or(EINVAL)?;
+                    vfs.with_op_lock(|| -> Result<()> {
+                        let removed_key = ctl
+                            .ctl_remove(nr, |n, key| {
+                                vfs.is_backing_dev_mounted(key)
+                                    || vfs.open_inode_count(fs_key, DevFs::loop_ino(n)) > 0
+                            })
+                            .map_err(FsError::to_errno)?;
+                        vfs.unregister_loop_autoclear(removed_key);
+                        Ok(())
                     })?;
                     Ok(0)
-                } else if ro == blk.read_only() {
+                }
+                LOOP_CTL_GET_FREE => {
+                    if task.creds.euid != 0 {
+                        return Err(EPERM);
+                    }
+                    let nr = ctl
+                        .ctl_get_free(|_, key| vfs.is_backing_dev_mounted(key))
+                        .map_err(FsError::to_errno)?;
+                    Ok(nr as usize)
+                }
+                _ => Err(ENOTTY),
+            };
+        }
+        if let Some(loop_dev) = node.loop_device() {
+            let map_loop_err = |e: FsError| match e {
+                FsError::NoDevice => ENXIO,
+                other => other.to_errno(),
+            };
+            let vfs = task.vfs();
+            let can_modify_loop = node.writable() || task.creds.euid == 0;
+            match req {
+                LOOP_SET_FD => {
+                    if !can_modify_loop {
+                        return Err(EPERM);
+                    }
+                    let bfd = i32::try_from(arg as isize)
+                        .ok()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or(EBADF)?;
+                    let backing_file = task.fds.get(bfd)?;
+                    if backing_file.is_path_only() {
+                        return Err(EBADF);
+                    }
+                    let backing_node = backing_file.node().map_err(|_| EINVAL)?.clone();
+                    if !backing_node.readable() {
+                        return Err(EBADF);
+                    }
+                    if backing_node.kind() != NodeKind::RegularFile {
+                        return Err(EINVAL);
+                    }
+                    let backing_ro = !backing_node.writable() || backing_node.is_read_only();
+                    let read_only = backing_ro || !node.writable();
+                    let name = backing_file.path().unwrap_or("");
+                    loop_dev
+                        .set_fd(backing_node, backing_ro, read_only, name)
+                        .map_err(map_loop_err)?;
+                    return Ok(0);
+                }
+                LOOP_CLR_FD => {
+                    if !can_modify_loop {
+                        return Err(EPERM);
+                    }
+                    // 在 op_lock 内原子判占用并取出旧 backing，锁外再 drop 避免重入 op_lock 死锁。
+                    let old_backing = vfs.with_op_lock(|| {
+                        if !loop_dev.is_bound() {
+                            return Err(ENXIO);
+                        }
+                        // 对齐 Linux `loop_clr_fd`：挂载占用或存在其他打开描述符时均置 AUTOCLEAR 并返 0。
+                        if vfs.is_backing_dev_mounted(loop_dev.dev_key())
+                            || vfs.open_inode_count(fs_key, ino) > 1
+                        {
+                            loop_dev.set_autoclear(true);
+                            vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
+                            return Ok(None);
+                        }
+                        let old = loop_dev.take_backing().map_err(map_loop_err)?;
+                        vfs.unregister_loop_autoclear(loop_dev.dev_key());
+                        Ok(old)
+                    })?;
+                    drop(old_backing);
+                    return Ok(0);
+                }
+                LOOP_GET_STATUS64 => {
+                    let info = loop_dev.get_status64().map_err(map_loop_err)?;
+                    task.memory.borrow().write(arg, &info.to_bytes())?;
+                    return Ok(0);
+                }
+                LOOP_SET_STATUS64 => {
+                    if !can_modify_loop {
+                        return Err(EPERM);
+                    }
+                    let mut raw = [0u8; LoopInfo64::SIZE];
+                    task.memory.borrow().read(arg, &mut raw)?;
+                    let info = LoopInfo64::from_bytes(&raw);
+                    vfs.with_op_lock(|| -> Result<()> {
+                        let mounted = vfs.is_backing_dev_mounted(loop_dev.dev_key());
+                        loop_dev
+                            .set_status64(&info, mounted)
+                            .map_err(map_loop_err)?;
+                        if loop_dev.autoclear_enabled() {
+                            vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
+                        } else {
+                            vfs.unregister_loop_autoclear(loop_dev.dev_key());
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(0);
+                }
+                LOOP_GET_STATUS => {
+                    let info = loop_dev.get_status32().map_err(map_loop_err)?;
+                    task.memory.borrow().write(arg, &info.to_bytes())?;
+                    return Ok(0);
+                }
+                LOOP_SET_STATUS => {
+                    if !can_modify_loop {
+                        return Err(EPERM);
+                    }
+                    let mut raw = [0u8; LoopInfo::SIZE];
+                    task.memory.borrow().read(arg, &mut raw)?;
+                    let info = LoopInfo::from_bytes(&raw);
+                    vfs.with_op_lock(|| -> Result<()> {
+                        let mounted = vfs.is_backing_dev_mounted(loop_dev.dev_key());
+                        loop_dev
+                            .set_status32(&info, mounted)
+                            .map_err(map_loop_err)?;
+                        if loop_dev.autoclear_enabled() {
+                            vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
+                        } else {
+                            vfs.unregister_loop_autoclear(loop_dev.dev_key());
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(0);
+                }
+                LOOP_CHANGE_FD => {
+                    if !can_modify_loop {
+                        return Err(EPERM);
+                    }
+                    if !loop_dev.is_bound() {
+                        return Err(ENXIO);
+                    }
+                    if !crate::block::SharedBlockDevice::read_only(loop_dev.as_ref()) {
+                        return Err(EINVAL);
+                    }
+                    let bfd = i32::try_from(arg as isize)
+                        .ok()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or(EBADF)?;
+                    let backing_file = task.fds.get(bfd)?;
+                    if backing_file.is_path_only() {
+                        return Err(EBADF);
+                    }
+                    let backing_node = backing_file.node().map_err(|_| EINVAL)?.clone();
+                    if !backing_node.readable() {
+                        return Err(EBADF);
+                    }
+                    if backing_node.kind() != NodeKind::RegularFile {
+                        return Err(EINVAL);
+                    }
+                    let new_backing_ro = !backing_node.writable() || backing_node.is_read_only();
+                    let name = backing_file.path().unwrap_or("");
+                    loop_dev
+                        .change_fd(backing_node, new_backing_ro, name)
+                        .map_err(map_loop_err)?;
+                    return Ok(0);
+                }
+                LOOP_SET_CAPACITY => {
+                    if !can_modify_loop {
+                        return Err(EPERM);
+                    }
+                    loop_dev.set_capacity().map_err(map_loop_err)?;
+                    return Ok(0);
+                }
+                LOOP_SET_DIRECT_IO => {
+                    if !can_modify_loop {
+                        return Err(EPERM);
+                    }
+                    loop_dev.set_direct_io(arg != 0).map_err(map_loop_err)?;
+                    return Ok(0);
+                }
+                LOOP_SET_BLOCK_SIZE => {
+                    if !can_modify_loop {
+                        return Err(EPERM);
+                    }
+                    vfs.with_op_lock(|| {
+                        if !loop_dev.is_bound() {
+                            return Err(ENXIO);
+                        }
+                        if vfs.is_backing_dev_mounted(loop_dev.dev_key()) {
+                            return Err(EBUSY);
+                        }
+                        let sz = u32::try_from(arg).map_err(|_| EINVAL)?;
+                        loop_dev.set_block_size(sz).map_err(map_loop_err)
+                    })?;
+                    return Ok(0);
+                }
+                LOOP_CONFIGURE => {
+                    if !can_modify_loop {
+                        return Err(EPERM);
+                    }
+                    let mut raw = [0u8; LoopConfig::SIZE];
+                    task.memory.borrow().read(arg, &mut raw)?;
+                    let cfg = LoopConfig::from_bytes(&raw);
+                    cfg.validate_params().map_err(map_loop_err)?;
+                    let bfd = usize::try_from(cfg.fd as i32).map_err(|_| EBADF)?;
+                    let backing_file = task.fds.get(bfd)?;
+                    if backing_file.is_path_only() {
+                        return Err(EBADF);
+                    }
+                    let backing_node = backing_file.node().map_err(|_| EINVAL)?.clone();
+                    if !backing_node.readable() {
+                        return Err(EBADF);
+                    }
+                    if backing_node.kind() != NodeKind::RegularFile {
+                        return Err(EINVAL);
+                    }
+                    let backing_ro = !backing_node.writable() || backing_node.is_read_only();
+                    let read_only = backing_ro || !node.writable();
+                    let name = backing_file.path().unwrap_or("");
+                    vfs.with_op_lock(|| -> Result<()> {
+                        loop_dev
+                            .configure(backing_node, backing_ro, read_only, name, &cfg)
+                            .map_err(map_loop_err)?;
+                        if loop_dev.autoclear_enabled() {
+                            vfs.register_loop_autoclear(fs_key, ino, &loop_dev);
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(0);
+                }
+                _ => {}
+            }
+        }
+        if let Some(blk) = node.block_device() {
+            let sector_size: u32 = node
+                .loop_device()
+                .map_or(crate::block::BLOCK_SIZE as u32, |l| l.block_size());
+            let mem = task.memory.borrow();
+            return match req {
+                BLKROSET => {
+                    if task.creds.euid != 0 {
+                        return Err(EACCES);
+                    }
+                    let mut raw = [0u8; 4];
+                    mem.read(arg, &mut raw)?;
+                    let ro = i32::from_le_bytes(raw) != 0;
+                    if let Some(loop_dev) = node.loop_device() {
+                        let vfs = task.vfs();
+                        vfs.with_op_lock(|| {
+                            if vfs.is_backing_dev_mounted(loop_dev.dev_key())
+                                && ro
+                                    != crate::block::SharedBlockDevice::read_only(loop_dev.as_ref())
+                            {
+                                return Err(EBUSY);
+                            }
+                            loop_dev.set_read_only(ro).map_err(FsError::to_errno)
+                        })?;
+                        Ok(0)
+                    } else if ro == blk.read_only() {
+                        Ok(0)
+                    } else if !ro && blk.read_only() {
+                        Err(EACCES)
+                    } else {
+                        Err(EOPNOTSUPP)
+                    }
+                }
+                BLKROGET => {
+                    let ro: i32 = i32::from(blk.read_only());
+                    mem.write(arg, &ro.to_le_bytes())?;
                     Ok(0)
-                } else if !ro && blk.read_only() {
-                    Err(EACCES)
-                } else {
-                    Err(EOPNOTSUPP)
                 }
-            }
-            BLKROGET => {
-                let ro: i32 = i32::from(blk.read_only());
-                mem.write(arg, &ro.to_le_bytes())?;
-                Ok(0)
-            }
-            BLKRRPART => {
-                if task.creds.euid != 0 {
-                    return Err(EACCES);
+                BLKRRPART => {
+                    if task.creds.euid != 0 {
+                        return Err(EACCES);
+                    }
+                    let blk_key = Arc::as_ptr(&blk) as *const () as usize;
+                    if task.vfs().is_backing_dev_mounted(blk_key) {
+                        return Err(EBUSY);
+                    }
+                    // 未实现分区表解析与 `/dev/loop<n>p<m>` 节点，不静默返回成功。
+                    Err(EINVAL)
                 }
-                let blk_key = Arc::as_ptr(&blk) as *const () as usize;
-                if task.vfs().is_backing_dev_mounted(blk_key) {
-                    return Err(EBUSY);
+                BLKGETSIZE => {
+                    let sectors = blk.block_count() as usize;
+                    mem.write(arg, &sectors.to_le_bytes())?;
+                    Ok(0)
                 }
-                // 未实现分区表解析与 `/dev/loop<n>p<m>` 节点，不静默返回成功。
-                Err(EINVAL)
-            }
-            BLKGETSIZE => {
-                let sectors = blk.block_count() as usize;
-                mem.write(arg, &sectors.to_le_bytes())?;
-                Ok(0)
-            }
-            BLKGETSIZE64 => {
-                let bytes = blk
-                    .block_count()
-                    .saturating_mul(crate::block::BLOCK_SIZE as u64);
-                mem.write(arg, &bytes.to_le_bytes())?;
-                Ok(0)
-            }
-            BLKSSZGET => {
-                mem.write(arg, &(sector_size as i32).to_le_bytes())?;
-                Ok(0)
-            }
-            BLKBSZGET => {
-                // Linux `blkdev_common_ioctl` 使用 `put_int` 写入 4 字节 `i32`。
-                let bsz = (sector_size as i32).max(crate::mm::PAGE_SIZE as i32);
-                mem.write(arg, &bsz.to_le_bytes())?;
-                Ok(0)
-            }
-            BLKFLSBUF => {
-                if task.creds.euid != 0 {
-                    return Err(EACCES);
+                BLKGETSIZE64 => {
+                    let bytes = blk
+                        .block_count()
+                        .saturating_mul(crate::block::BLOCK_SIZE as u64);
+                    mem.write(arg, &bytes.to_le_bytes())?;
+                    Ok(0)
                 }
-                match blk.flush() {
-                    Ok(()) | Err(crate::block::BlockError::Unsupported) => Ok(0),
-                    Err(e) => Err(FsError::from(e).to_errno()),
+                BLKSSZGET => {
+                    mem.write(arg, &(sector_size as i32).to_le_bytes())?;
+                    Ok(0)
                 }
-            }
-            _ => Err(ENOTTY),
-        };
+                BLKBSZGET => {
+                    // Linux `blkdev_common_ioctl` 使用 `put_int` 写入 4 字节 `i32`。
+                    let bsz = (sector_size as i32).max(crate::mm::PAGE_SIZE as i32);
+                    mem.write(arg, &bsz.to_le_bytes())?;
+                    Ok(0)
+                }
+                BLKFLSBUF => {
+                    if task.creds.euid != 0 {
+                        return Err(EACCES);
+                    }
+                    match blk.flush() {
+                        Ok(()) | Err(crate::block::BlockError::Unsupported) => Ok(0),
+                        Err(e) => Err(FsError::from(e).to_errno()),
+                    }
+                }
+                _ => Err(ENOTTY),
+            };
+        }
+        Err(ENOTTY)
     }
-    Err(ENOTTY)
 }
 
 /// 将 Unix 秒数转为 Linux `struct rtc_time`（9 * i32 = 36 字节，UTC）。

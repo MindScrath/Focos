@@ -266,8 +266,47 @@ struct PollFd {
     revents: i16,
 }
 
-/// 宿主在每个等待点从 QEMU 串口送入一个字节。
+/// 宿主在每个等待点从 QEMU 串口送入字节，验证规范行编辑、原始模式与 termios/ioctl。
 fn check_console() {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Termios {
+        c_iflag: u32,
+        c_oflag: u32,
+        c_cflag: u32,
+        c_lflag: u32,
+        c_line: u8,
+        c_cc: [u8; 19],
+    }
+    const _: () = assert!(core::mem::size_of::<Termios>() == 36);
+    const _: () = assert!(core::mem::offset_of!(Termios, c_cc) == 17);
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Winsize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+    const _: () = assert!(core::mem::size_of::<Winsize>() == 8);
+
+    const NR_IOCTL: usize = 29;
+    const TCGETS: usize = 0x5401;
+    const TCSETS: usize = 0x5402;
+    const TCSETSW: usize = 0x5403;
+    const TCFLSH: usize = 0x540B;
+    const TIOCGPGRP: usize = 0x540F;
+    const TIOCSPGRP: usize = 0x5410;
+    const TIOCGWINSZ: usize = 0x5413;
+    const TIOCSWINSZ: usize = 0x5414;
+    const FIONREAD: usize = 0x541B;
+    const ICRNL: u32 = 0x0100;
+    const ICANON: u32 = 0x0002;
+    const ECHO: u32 = 0x0008;
+    const VTIME: usize = 5;
+    const VMIN: usize = 6;
+
     let open = |name: &core::ffi::CStr, flags| {
         let fd = call(56, (-100isize) as usize, name.as_ptr() as usize, flags);
         assert!(fd >= 0);
@@ -275,6 +314,98 @@ fn check_console() {
     };
     let tty = open(c"/dev/tty", 2);
     let console = open(c"/dev/console", 0x800);
+    let null = open(c"/dev/null", 2);
+
+    // 1. termios / winsize / pgrp ioctl 校验与非 tty -ENOTTY (-25)
+    let mut saved = Termios::default();
+    assert_eq!(
+        call(NR_IOCTL, tty, TCGETS, (&mut saved as *mut Termios) as usize),
+        0
+    );
+    assert_ne!(saved.c_lflag & ICANON, 0);
+    assert_ne!(saved.c_lflag & ECHO, 0);
+    assert_ne!(saved.c_iflag & ICRNL, 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            null,
+            TCGETS,
+            (&mut saved as *mut Termios) as usize
+        ),
+        -25
+    );
+    assert_eq!(call(NR_IOCTL, tty, TCGETS, 1), -14);
+
+    let mut ws = Winsize::default();
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            console,
+            TIOCGWINSZ,
+            (&mut ws as *mut Winsize) as usize
+        ),
+        0
+    );
+    assert_eq!((ws.ws_row, ws.ws_col), (24, 80));
+    let new_ws = Winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            tty,
+            TIOCSWINSZ,
+            (&new_ws as *const Winsize) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(NR_IOCTL, 0, TIOCGWINSZ, (&mut ws as *mut Winsize) as usize),
+        0
+    );
+    assert_eq!((ws.ws_row, ws.ws_col), (30, 100));
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            null,
+            TIOCGWINSZ,
+            (&mut ws as *mut Winsize) as usize
+        ),
+        -25
+    );
+
+    let mut pgrp = 0i32;
+    assert_eq!(
+        call(NR_IOCTL, tty, TIOCGPGRP, (&mut pgrp as *mut i32) as usize),
+        0
+    );
+    assert_eq!(pgrp, 1);
+    let bad_pgrp = -1i32;
+    assert_eq!(
+        call(NR_IOCTL, tty, TIOCSPGRP, (&bad_pgrp as *const i32) as usize),
+        -22
+    );
+    let missing_pgrp = 99999i32;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            tty,
+            TIOCSPGRP,
+            (&missing_pgrp as *const i32) as usize
+        ),
+        -3
+    );
+    let my_pgrp = 1i32;
+    assert_eq!(
+        call(NR_IOCTL, tty, TIOCSPGRP, (&my_pgrp as *const i32) as usize),
+        0
+    );
+    assert_eq!(call(NR_IOCTL, tty, TCFLSH, 99), -22);
+    assert_eq!(call(NR_IOCTL, tty, TCFLSH, 0), 0);
+
     let mut byte = [0];
     assert_eq!(read(console, &mut byte), -11);
     assert_eq!(read(1, &mut byte), -9);
@@ -300,11 +431,34 @@ fn check_console() {
     assert_eq!(select(&mut bits, zero_time.as_ptr() as usize), 0);
     assert_eq!(bits, 0);
 
+    // 2. 规范模式退格编辑与 ICRNL（宿主送入 "ab\x7fc\r" -> 读出 "ac\n"）
+    write(1, b"user: tty canon waiting\n");
+    let mut line = [0u8; 8];
+    assert_eq!(read(tty, &mut line), 3);
+    assert_eq!(&line[..3], b"ac\n");
+
+    // 3. 切入原始模式（清 ICANON/ECHO/ICRNL），验证单字节 ppoll/pselect6、FIONREAD、原始 \r 与 VTIME 超时
+    let mut raw = saved;
+    raw.c_iflag &= !ICRNL;
+    raw.c_lflag &= !(ICANON | ECHO);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    assert_eq!(
+        call(NR_IOCTL, tty, TCSETS, (&raw as *const Termios) as usize),
+        0
+    );
+
     write(1, b"user: tty ppoll waiting\n");
     // 只用重新打开的 tty 等待，防止标准输入掩盖丢失的唤醒源。
     assert_eq!(poll(&mut fds[1..2], 0), 1);
     assert_eq!(poll(&mut fds, zero_time.as_ptr() as usize), 3);
     assert_eq!(fds.map(|fd| fd.revents), [1, 1, 1]);
+    let mut avail = 0i32;
+    assert_eq!(
+        call(NR_IOCTL, tty, FIONREAD, (&mut avail as *mut i32) as usize),
+        0
+    );
+    assert_eq!(avail, 1);
     assert_eq!(read(console, &mut byte), 1);
     assert_eq!(byte, *b"P");
     assert_eq!(read(console, &mut byte), -11);
@@ -317,11 +471,23 @@ fn check_console() {
     assert_eq!(byte, *b"S");
 
     write(1, b"user: tty read waiting\n");
-    let mut line = [0; 8];
     assert_eq!(read(tty, &mut line), 1);
-    assert_eq!(line[0], b'\n');
+    assert_eq!(line[0], b'\r');
     assert_eq!(read(console, &mut byte), -11);
-    let null = open(c"/dev/null", 2);
+
+    // 非规范模式 VMIN=0, VTIME=1（100ms）空闲超时返回 0 而非 -EAGAIN
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 1;
+    assert_eq!(
+        call(NR_IOCTL, tty, TCSETSW, (&raw as *const Termios) as usize),
+        0
+    );
+    assert_eq!(read(tty, &mut line), 0);
+    assert_eq!(
+        call(NR_IOCTL, tty, TCSETSW, (&saved as *const Termios) as usize),
+        0
+    );
+
     assert_eq!(read(null, &mut byte), 0);
     let mut block = [0xa5u8; 8192];
     assert_eq!(write(null, &block), 8192);

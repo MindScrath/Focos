@@ -436,6 +436,10 @@ enum Wait {
         fd: usize,
         deadline: u64,
     },
+    TtyTimedRead {
+        fd: usize,
+        deadline: u64,
+    },
     Connect(usize),
     SocketWrite(usize),
     PipeWrite(usize),
@@ -469,7 +473,10 @@ impl Wait {
         match self {
             Self::Futex(f) => f.deadline.is_some(),
             Self::SemOp(s) => s.deadline.is_some(),
-            Self::TimedRead { .. } | Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
+            Self::TimedRead { .. }
+            | Self::TtyTimedRead { .. }
+            | Self::Until(..)
+            | Self::SignalSet(_, _, Some(_)) => true,
             Self::Read(fd) | Self::Connect(fd) | Self::SocketWrite(fd) => {
                 fds.get(*fd).is_ok_and(|f| f.has_external_wakeup())
             }
@@ -757,6 +764,17 @@ impl Scheduler {
                             true
                         } else if hal::read_time() >= *deadline {
                             task.finish(-EAGAIN);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Wait::TtyTimedRead { fd, deadline } => {
+                        // 非规范模式 VMIN=0, VTIME>0：超时无字节返回 0 而非 -EAGAIN。
+                        if !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()) {
+                            true
+                        } else if hal::read_time() >= *deadline {
+                            task.finish(0);
                             true
                         } else {
                             false
@@ -1662,9 +1680,41 @@ impl Scheduler {
         None
     }
 
+    pub(super) fn send_group_signal(
+        &mut self,
+        pgid: usize,
+        sig: usize,
+        running: Option<&mut Task>,
+    ) {
+        if pgid == 0 {
+            return;
+        }
+        let mut sent = alloc::collections::BTreeSet::new();
+        let info = signal::Info::kernel(sig);
+        for t in self
+            .ready
+            .iter_mut()
+            .chain(self.blocked.iter_mut().map(|(t, _)| t))
+            .chain(running)
+        {
+            if t.group == pgid && sent.insert(t.tgid) {
+                let _ = t.queue_group_signal(info);
+            }
+        }
+    }
+
+    fn poll_tty(&mut self) {
+        let (pgid, sigs) = runtime::poll_tty();
+        for sig in sigs {
+            self.send_group_signal(pgid, sig, None);
+        }
+    }
+
     fn run(&mut self) -> Result<i32> {
+        runtime::reset_tty();
         loop {
             crate::net::poll();
+            self.poll_tty();
             while self.wake(None) {}
             let Some(mut task) = self.ready.pop_front() else {
                 if !self.blocked.iter().any(|(task, w)| {
@@ -1702,7 +1752,8 @@ impl Scheduler {
                                     Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
                                     Wait::Futex(f) => f.deadline,
                                     Wait::SemOp(s) => s.deadline,
-                                    Wait::TimedRead { deadline, .. } => Some(*deadline),
+                                    Wait::TimedRead { deadline, .. }
+                                    | Wait::TtyTimedRead { deadline, .. } => Some(*deadline),
                                     Wait::Read(fd) => task
                                         .fds
                                         .get(*fd)

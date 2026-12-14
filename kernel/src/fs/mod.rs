@@ -17,6 +17,6 @@ pub use vfs::{
     FsCreds, FsStats, LoopConfig, LoopControl, LoopDevice, LoopInfo, LoopInfo64, MAY_EXEC,
     MAY_READ, MAY_WRITE, MagicLinkTarget, Metadata, Mount, MountId, MountNamespace, NodeKind,
     NullConsole, OpenFileDescription, OpenFlags, PathBase, ProcFs, ProcStateProvider,
-    ProcTaskStatus, SeekFrom, SharedVfsCore, TmpFs, Vfs, dev_major, dev_minor, stat_bytes,
-    statx_bytes,
+    ProcTaskStatus, SeekFrom, SerialBackend, SharedVfsCore, Termios, Termios2, TmpFs, TtyConsole,
+    TtyReadWait, Vfs, Winsize, dev_major, dev_minor, stat_bytes, statx_bytes,
 };

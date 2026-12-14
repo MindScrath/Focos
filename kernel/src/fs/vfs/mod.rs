@@ -8,6 +8,7 @@ pub mod fd;
 pub mod loopdev;
 pub mod pseudo;
 pub mod tmpfs;
+pub mod tty;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
@@ -27,6 +28,7 @@ pub use fd::{FdTable, OpenFileDescription};
 pub use loopdev::{LoopConfig, LoopControl, LoopDevice, LoopInfo, LoopInfo64};
 pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider, ProcTaskStatus};
 pub use tmpfs::TmpFs;
+pub use tty::{SerialBackend, Termios, Termios2, TtyConsole, TtyReadWait, Winsize};
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 

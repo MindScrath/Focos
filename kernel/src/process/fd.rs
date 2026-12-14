@@ -1107,6 +1107,10 @@ impl OpenFile {
             return (0, 0);
         }
         match &self.kind {
+            Kind::Node(f) => f
+                .console_io()
+                .and_then(|c| c.tty())
+                .map_or((0, 0), |t| (t.read_gen(), 0)),
             Kind::Socket { socket, .. } => {
                 let (read, write, _) = socket.event_generations();
                 (read, write)

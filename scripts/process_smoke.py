@@ -255,7 +255,8 @@ def local_fixture():
         run_qemu(disk, "root=/dev/vda init=/init -- console", "128M", "process-console.log",
                  partial(verify_marker, marker="user: shared console input PASS"),
                  "PASS: reopened console read, ppoll and pselect6",
-                 exchange=((b"user: tty ppoll waiting", b"P"), (b"user: tty pselect waiting", b"S"),
+                 exchange=((b"user: tty canon waiting", b"ab\x7fc\r"),
+                           (b"user: tty ppoll waiting", b"P"), (b"user: tty pselect waiting", b"S"),
                            (b"user: tty read waiting", b"\r")))
         run_qemu(disk, "root=/dev/vda init=/init -- deadlock", "128M", "process-deadlock.log", verify_deadlock,
                  "PASS: scheduler reported deadlock and shut down", deadlock=True)

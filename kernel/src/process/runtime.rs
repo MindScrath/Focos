@@ -1,6 +1,6 @@
 //! ELF 启动随机数、时钟与活跃进程表。平台未提供种子或 RTC 时向调用者报告缺失。
 use super::{Scheduler, Task};
-use crate::fs::{FsError, MountNamespace, ProcTaskStatus};
+use crate::fs::{FsError, MountNamespace, ProcTaskStatus, TtyConsole};
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use rand_chacha::{
@@ -12,6 +12,7 @@ use spin::Mutex;
 static ENTROPY: Mutex<Option<ChaCha20Rng>> = Mutex::new(None);
 static WALL_CLOCK: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
 static WALL_CLOCK_GEN: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_TTY: Mutex<Option<Arc<TtyConsole>>> = Mutex::new(None);
 pub(super) const RUNNING: &str = "R (running)";
 pub(super) const SLEEPING: &str = "S (sleeping)";
 pub(super) const STOPPED: &str = "T (stopped)";
@@ -477,4 +478,25 @@ pub fn set_realtime_ns(ns: u64) {
     let freq = timer_freq();
     *WALL_CLOCK.lock() = Some((ns, ticks, freq));
     WALL_CLOCK_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 登记当前启动卷使用的串口终端，供调度器主动排空硬件 FIFO 并派发 `ISIG` 信号。
+pub fn register_tty(tty: Arc<TtyConsole>) {
+    *ACTIVE_TTY.lock() = Some(tty);
+}
+
+/// 组间清理或新会话开始时复位串口终端状态。
+pub fn reset_tty() {
+    if let Some(tty) = ACTIVE_TTY.lock().as_ref() {
+        tty.reset();
+    }
+}
+
+/// 从串口后端排空所有待读字节，返回需向前台进程组投递的 `(fg_pgrp, signals)`。
+pub(super) fn poll_tty() -> (usize, Vec<usize>) {
+    if let Some(tty) = ACTIVE_TTY.lock().as_ref().cloned() {
+        tty.poll_input()
+    } else {
+        (0, Vec::new())
+    }
 }

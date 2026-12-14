@@ -22,7 +22,7 @@
 - 初始栈始终有 16 字节 `AT_RANDOM`。设备树缺少随机种子时，启动字节仅由时钟生成，熵很低。此时非空 `getrandom` 请求返回 `-ENOSYS`，应用可选择其他随机源。
 - 管道的一次写入（含 `writev`）总长不超过 4096 字节时保持原子性，空间不足时阻塞，非阻塞模式返回 `-EAGAIN`。更大的阻塞写在读端腾出空间后继续，直到写完或出错。非阻塞大写入可返回已写入的字节数。
 - `ppoll` 和 `pselect6` 可等待管道数据、可写空间或超时。最后一个写端关闭会唤醒读者，已有数据仍可读取，读空后返回 0。最后一个读端关闭会唤醒写者。
-- 标准输入、`/dev/tty` 和 `/dev/console` 共用串口输入。空闲时阻塞读等待下一个字节，非阻塞读返回 `-EAGAIN`。`ppoll` 和 `pselect6` 查询就绪状态时保留字节供后续读取。
+- 标准输入、`/dev/tty` 和 `/dev/console` 共用架构无关的串口终端行规程（`TtyConsole`，`4 KiB` 输入缓冲，调度器每轮主动排空串口 FIFO 防止成批输入丢字节）。默认启用规范模式与回显（`ICANON | ECHO | ECHOE | ECHOK | ISIG | IEXTEN`、`ICRNL | IXON`、`OPOST | ONLCR`、`B115200 | CS8 | CREAD`、窗口 `24x80`），支持 `VERASE`/`VKILL`/`VWERASE`/`VEOF` 行编辑、`ISIG` 向前台进程组投递 `SIGINT`/`SIGQUIT`/`SIGTSTP`、原始模式原样保留 `\r` 与非规范 `VMIN`/`VTIME`（`VMIN=0, VTIME>0` 超时返回 `0`），以及 `TCGETS`/`TCSETS*`/`TCGETS2`/`TCSETS*2`/`TIOCGWINSZ`/`TIOCSWINSZ`（尺寸变化发送 `SIGWINCH`）/`TIOCGPGRP`/`TIOCSPGRP`/`TIOCGSID`/`TIOCSCTTY`/`TIOCNOTTY`/`TCFLSH`/`TCSBRK`/`TCXONC`/`FIONREAD`/`TIOCOUTQ`（非终端 fd 统一返回 `-ENOTTY`）。`ppoll`、`pselect6` 与 `epoll(EPOLLET)` 查询就绪状态时保留字节供后续读取。
 - 子进程退出时释放地址空间和描述符。`wait4` 按 PID 或进程组回收。`setpgid` 按进程组长 PID 作用于整个线程组，传入非组长线程号返回 `-EINVAL`。`clone` 的退出信号为 0 时用 `__WCLONE` 或 `__WALL` 等待；任一线程调用 `execve` 成功后将进程退出信号重置为 `SIGCHLD`。对于请求 `SIGCHLD` 的子进程，父进程显式忽略该信号或设置 `SA_NOCLDWAIT` 时自动回收。
 - 硬件异步中断与用户故障分别处理。单核没有就绪任务时，定时器或串口仍能唤醒等待者。所有任务都在等待彼此且没有外部唤醒源时，内核报告死锁并结束本次运行。
 
