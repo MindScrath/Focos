@@ -502,15 +502,44 @@ fn check_console() {
             call(NR_IOCTL, tty, TIOCGSID, (&mut got_sid as *mut i32) as usize),
             -25
         );
+        let mut got_pg = 0i32;
+        assert_eq!(
+            call(NR_IOCTL, tty, TIOCGPGRP, (&mut got_pg as *mut i32) as usize),
+            -25
+        );
+        let parent_pg = 1i32;
+        assert_eq!(
+            call(
+                NR_IOCTL,
+                tty,
+                TIOCSPGRP,
+                (&parent_pg as *const i32) as usize
+            ),
+            -25
+        );
         assert_eq!(call(NR_IOCTL, tty, TIOCNOTTY, 0), -25);
         assert_eq!(call(NR_IOCTL, tty, TIOCSCTTY, 0), -1);
         assert_eq!(call(NR_IOCTL, tty, TIOCSCTTY, 1), 0);
+        // 接管后跨会话 TIOCSPGRP(1) 返回 -EPERM。
+        assert_eq!(
+            call(
+                NR_IOCTL,
+                tty,
+                TIOCSPGRP,
+                (&parent_pg as *const i32) as usize
+            ),
+            -1
+        );
         assert_eq!(
             call(NR_IOCTL, tty, TIOCGSID, (&mut got_sid as *mut i32) as usize),
             0
         );
         assert_eq!(got_sid as isize, sid);
         assert_eq!(call(NR_IOCTL, tty, TIOCNOTTY, 0), 0);
+        assert_eq!(
+            call(NR_IOCTL, tty, TIOCGPGRP, (&mut got_pg as *mut i32) as usize),
+            -25
+        );
         assert_eq!(call(NR_IOCTL, tty, TIOCNOTTY, 0), -25);
         exit(0);
     }

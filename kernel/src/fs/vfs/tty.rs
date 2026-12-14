@@ -333,17 +333,38 @@ impl TtyState {
         self.termios.c_lflag & ECHO != 0
     }
 
+    fn is_ready_locked(&self) -> bool {
+        if self.is_canonical() {
+            !self.ready.is_empty()
+        } else {
+            let vmin = self.termios.c_cc[VMIN] as usize;
+            let vtime = self.termios.c_cc[VTIME];
+            if vmin > 1 && vtime == 0 {
+                self.readable_bytes >= vmin || matches!(self.ready.front(), Some(ReadyUnit::Eof))
+            } else {
+                !self.ready.is_empty()
+            }
+        }
+    }
+
     fn push_ready(&mut self, unit: ReadyUnit) {
         // 允许容纳当前已满的编辑行（含行尾换行符）与已有未读队列，同时保持严格内存上界。
         if self.ready.len() >= MAX_INPUT_BYTES * 2 {
             return;
         }
-        let was_empty = self.ready.is_empty();
         if matches!(unit, ReadyUnit::Byte(_) | ReadyUnit::LineEnd(_)) {
             self.readable_bytes += 1;
         }
         self.ready.push_back(unit);
-        if was_empty {
+        let notify = if self.is_canonical() {
+            matches!(
+                unit,
+                ReadyUnit::LineEnd(_) | ReadyUnit::Flush | ReadyUnit::Eof
+            )
+        } else {
+            self.is_ready_locked()
+        };
+        if notify {
             self.read_gen = self.read_gen.wrapping_add(1);
         }
     }
@@ -800,17 +821,7 @@ impl ConsoleIo for TtyConsole {
     fn read_ready(&self) -> bool {
         let mut st = self.state.lock();
         st.drain_hardware(self.backend.as_ref());
-        if st.is_canonical() {
-            !st.ready.is_empty()
-        } else {
-            let vmin = st.termios.c_cc[VMIN] as usize;
-            let vtime = st.termios.c_cc[VTIME];
-            if vmin > 1 && vtime == 0 {
-                st.readable_bytes >= vmin || matches!(st.ready.front(), Some(ReadyUnit::Eof))
-            } else {
-                !st.ready.is_empty()
-            }
-        }
+        st.is_ready_locked()
     }
 
     fn read(&self, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -1063,5 +1074,37 @@ mod tests {
         assert!(!tty.output_stopped());
         assert_eq!(tty.readable_bytes(), 0);
         assert_eq!(serial.take_tx(), b"hold\r\n");
+    }
+
+    #[test]
+    fn read_gen_tracks_epollet_new_lines_and_vmin_threshold() {
+        let serial = Arc::new(MockSerial::default());
+        let tty = TtyConsole::new(serial.clone());
+
+        // 规范模式：队列非空时再提交新行仍应推进 read_gen 以再次触发 EPOLLET。
+        let g0 = tty.read_gen();
+        serial.push(b"a\n");
+        let g1 = tty.read_gen();
+        assert!(g1 > g0);
+        serial.push(b"b\n");
+        let g2 = tty.read_gen();
+        assert!(g2 > g1);
+
+        // 非规范 VMIN=3, VTIME=0：未凑齐 3 字节时不推进 read_gen，凑齐后及后续新字节推进。
+        let mut t = tty.termios();
+        t.c_lflag &= !(ICANON | ECHO | ISIG);
+        t.c_cc[VMIN] = 3;
+        t.c_cc[VTIME] = 0;
+        tty.set_termios(t, true);
+        let base = tty.read_gen();
+        serial.push(b"12");
+        assert!(!tty.read_ready());
+        assert_eq!(tty.read_gen(), base);
+        serial.push(b"3");
+        assert!(tty.read_ready());
+        let g3 = tty.read_gen();
+        assert!(g3 > base);
+        serial.push(b"4");
+        assert!(tty.read_gen() > g3);
     }
 }

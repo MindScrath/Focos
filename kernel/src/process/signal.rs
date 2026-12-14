@@ -766,9 +766,6 @@ impl Task {
         match wait {
             Wait::Child(_)
             | Wait::Read(_)
-            | Wait::TtyRead {
-                timeout_ticks: 0, ..
-            }
             | Wait::SocketWrite(_)
             | Wait::PipeWrite(_)
             | Wait::FileLock { .. }
@@ -776,6 +773,58 @@ impl Task {
                 if restart =>
             {
                 return;
+            }
+            Wait::TtyRead {
+                fd,
+                timeout_ticks,
+                return_zero_on_timeout,
+                vectors,
+                cap,
+                ..
+            } => {
+                // VMIN>0, VTIME>0 且已缓存部分字节时被信号打断：对齐 Linux n_tty_read 返回已收短读字节。
+                if !*return_zero_on_timeout && *timeout_ticks > 0 {
+                    let file = self.fds.get(*fd).ok();
+                    let console = file
+                        .as_ref()
+                        .and_then(|f| f.node().ok())
+                        .and_then(|n| n.console_io());
+                    if let Some(tty) = console.and_then(|c| c.tty())
+                        && (tty.readable_bytes() > 0 || tty.has_eof_front())
+                    {
+                        let mut buf = alloc::vec![0u8; (*cap).min(4096)];
+                        match file.as_ref().unwrap().read(&mut buf) {
+                            Ok(n) => {
+                                let mut copied = 0usize;
+                                let mem = self.memory.borrow();
+                                for &(addr, size) in vectors.iter() {
+                                    if copied == n {
+                                        break;
+                                    }
+                                    let count = size.min(n - copied);
+                                    if mem.write(addr, &buf[copied..copied + count]).is_err() {
+                                        drop(mem);
+                                        self.finish(-EFAULT);
+                                        return;
+                                    }
+                                    copied += count;
+                                }
+                                drop(mem);
+                                self.finish(n as isize);
+                                return;
+                            }
+                            Err(EAGAIN) => {}
+                            Err(err) => {
+                                self.finish(-err);
+                                return;
+                            }
+                        }
+                    }
+                }
+                // 尚未收到可读字节时遵守 SA_RESTART 自动重启（含 VMIN=0, VTIME>0 与 VMIN>0, VTIME>0）。
+                if restart {
+                    return;
+                }
             }
             Wait::Futex(f) if restart && f.deadline.is_none() => return,
             Wait::Pending(Pending::Write(w)) if w.written() > 0 => {
@@ -897,6 +946,7 @@ impl Task {
         if act.flags & abi::SA_RESETHAND != 0 {
             self.signal_actions.borrow_mut().remove(&sig);
         }
+        self.tty_read_expired = false;
         self.context
             .start_handler(sig, act.handler, base, super::memory::SIGNAL_RETURN);
         None

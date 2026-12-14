@@ -446,6 +446,8 @@ enum Wait {
         deadline: Option<u64>,
         seen_bytes: usize,
         return_zero_on_timeout: bool,
+        vectors: Vec<(usize, usize)>,
+        cap: usize,
     },
     Connect(usize),
     SocketWrite(usize),
@@ -551,6 +553,7 @@ struct Zombie {
     pid: usize,
     parent: usize,
     group: usize,
+    session: usize,
     did_exec: bool,
     exit_signal: usize,
     status: i32,
@@ -783,6 +786,7 @@ impl Scheduler {
                         deadline,
                         seen_bytes,
                         return_zero_on_timeout,
+                        ..
                     } => {
                         let file = task.fds.get(*fd).ok();
                         let console = file
@@ -1724,6 +1728,7 @@ impl Scheduler {
             pid: task.tgid,
             parent: task.parent,
             group: task.group,
+            session: task.session,
             did_exec: task.did_exec,
             exit_signal: task.exit_signal,
             status,

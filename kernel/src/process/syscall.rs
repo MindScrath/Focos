@@ -1866,12 +1866,12 @@ impl Scheduler {
             }
             nr::GETSID => {
                 if a == 0 || a == task.tgid {
-                    task.group
+                    task.session
                 } else if let Some(target) = self
                     .live()
                     .find(|t| t.tgid == a)
-                    .map(|t| t.group)
-                    .or_else(|| self.zombies.iter().find(|z| z.pid == a).map(|z| z.group))
+                    .map(|t| t.session)
+                    .or_else(|| self.zombies.iter().find(|z| z.pid == a).map(|z| z.session))
                 {
                     target
                 } else {
@@ -2871,23 +2871,21 @@ impl Scheduler {
         let pgid = usize::try_from(pgid as i32).map_err(|_| EINVAL)?;
         let pid = if pid == 0 { task.tgid } else { pid };
         let group = if pgid == 0 { pid } else { pgid };
-        let exists = group == pid
-            || group == task.group
-            || self.live().any(|t| t.group == group)
-            || self.zombies.iter().any(|z| z.group == group);
-        if pid != task.tgid {
+        let target_session = if pid == task.tgid {
+            task.session
+        } else {
             if task.pid == pid || self.live().any(|t| t.pid == pid && t.tgid != pid) {
                 return Err(EINVAL);
             }
-            let (parent, did_exec) = self
+            let (parent, did_exec, session) = self
                 .live()
                 .find(|t| t.tgid == pid)
-                .map(|t| (t.parent, t.did_exec))
+                .map(|t| (t.parent, t.did_exec, t.session))
                 .or_else(|| {
                     self.zombies
                         .iter()
                         .find(|z| z.pid == pid)
-                        .map(|z| (z.parent, z.did_exec))
+                        .map(|z| (z.parent, z.did_exec, z.session))
                 })
                 .ok_or(ESRCH)?;
             if parent != task.tgid {
@@ -2896,8 +2894,22 @@ impl Scheduler {
             if did_exec {
                 return Err(EACCES);
             }
+            session
+        };
+        // 会话首进程不得改组，也不能跨会话修改进程组。
+        if pid == 1 || target_session == pid || target_session != task.session {
+            return Err(EPERM);
         }
-        if pid == 1 || !exists {
+        let exists_in_session = group == pid
+            || (group == task.group && task.session == target_session)
+            || self
+                .live()
+                .any(|t| t.group == group && t.session == target_session)
+            || self
+                .zombies
+                .iter()
+                .any(|z| z.group == group && z.session == target_session);
+        if !exists_in_session {
             return Err(EPERM);
         }
         if task.tgid == pid {
@@ -4060,7 +4072,8 @@ fn io(
             && node.readable()
             && let Some(tty) = node.console_io().and_then(|c| c.tty())
         {
-            if !expired {
+            let short_read_ready = expired && (tty.readable_bytes() > 0 || tty.has_eof_front());
+            if !short_read_ready {
                 use crate::fs::TtyReadWait;
                 match tty.read_wait_check(cap, file.flags() & NONBLOCK != 0) {
                     TtyReadWait::Ready => {}
@@ -4074,6 +4087,8 @@ fn io(
                             deadline: None,
                             seen_bytes: 0,
                             return_zero_on_timeout: false,
+                            vectors: vectors.to_vec(),
+                            cap,
                         }));
                     }
                     TtyReadWait::Timed(tenths) => {
@@ -4088,6 +4103,8 @@ fn io(
                             deadline: Some(deadline),
                             seen_bytes: 0,
                             return_zero_on_timeout: true,
+                            vectors: vectors.to_vec(),
+                            cap,
                         }));
                     }
                     TtyReadWait::InterByte { min, tenths } => {
@@ -4103,6 +4120,8 @@ fn io(
                             deadline,
                             seen_bytes: avail,
                             return_zero_on_timeout: false,
+                            vectors: vectors.to_vec(),
+                            cap,
                         }));
                     }
                 }
@@ -5216,6 +5235,10 @@ impl Scheduler {
                     return Ok(0);
                 }
                 TIOCGPGRP => {
+                    let owner_sid = tty.session_id();
+                    if !task.has_ctty || owner_sid == 0 || owner_sid != task.session {
+                        return Err(ENOTTY);
+                    }
                     let pgrp = tty.fg_pgrp() as i32;
                     task.memory.borrow().write(arg, &pgrp.to_le_bytes())?;
                     return Ok(0);
@@ -5228,7 +5251,7 @@ impl Scheduler {
                         return Err(EINVAL);
                     }
                     let owner_sid = tty.session_id();
-                    if owner_sid != 0 && (!task.has_ctty || owner_sid != task.session) {
+                    if !task.has_ctty || owner_sid == 0 || owner_sid != task.session {
                         return Err(ENOTTY);
                     }
                     let target = pgid as usize;
@@ -5237,6 +5260,17 @@ impl Scheduler {
                         || self.zombies.iter().any(|z| z.group == target);
                     if !exists {
                         return Err(ESRCH);
+                    }
+                    let same_session = (task.group == target)
+                        || self
+                            .live()
+                            .any(|t| t.group == target && t.session == task.session)
+                        || self
+                            .zombies
+                            .iter()
+                            .any(|z| z.group == target && z.session == task.session);
+                    if !same_session {
+                        return Err(EPERM);
                     }
                     tty.set_fg_pgrp(target);
                     return Ok(0);
