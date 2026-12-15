@@ -2568,6 +2568,8 @@ impl Scheduler {
                         return Err(EINVAL);
                     }
                     task.pidfd_state.clone()
+                } else if task.tgid == pid_u {
+                    task.pidfd_state.clone()
                 } else if let Some(t) = self.live().find(|t| t.pid == pid_u) {
                     if t.tgid != pid_u {
                         return Err(EINVAL);

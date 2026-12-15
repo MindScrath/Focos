@@ -1412,6 +1412,7 @@ impl Memory {
         address: usize,
         limit: usize,
     ) -> Option<(usize, usize, Flags, bool)> {
+        const STACK_GUARD_GAP: usize = 256 * PAGE_SIZE;
         if address < PAGE_SIZE {
             return None;
         }
@@ -1422,17 +1423,28 @@ impl Memory {
         if address >= old_start {
             return None;
         }
-        let max_bytes = limit.min(STACK_CAPACITY).next_multiple_of(PAGE_SIZE);
-        if area.range.end.saturating_sub(address) > max_bytes {
+        if limit != usize::MAX && area.range.end.saturating_sub(address) > limit {
             return None;
         }
-        let guard_start = address - PAGE_SIZE;
-        let lo = VirtPageNum(guard_start / PAGE_SIZE);
+        let pages = self.pages.borrow();
+        let lo = VirtPageNum(address / PAGE_SIZE);
         let hi = VirtPageNum(old_start / PAGE_SIZE);
-        if self.pages.borrow().range(lo..hi).next().is_some()
-            || self.range_overlaps_anon(guard_start, old_start)
-        {
+        if pages.range(lo..hi).next().is_some() || self.range_overlaps_anon(address, old_start) {
             return None;
+        }
+        let prev_page_end = pages
+            .range(..lo)
+            .next_back()
+            .map_or(0, |(vpn, _)| (vpn.0 + 1) * PAGE_SIZE);
+        let areas = self.lazy_anon.borrow();
+        let ai = areas.partition_point(|a| a.range.start < address);
+        let prev_anon_end = if ai > 0 { areas[ai - 1].range.end } else { 0 };
+        let prev_end = prev_page_end.max(prev_anon_end);
+        if prev_end > 0 && address.saturating_sub(prev_end) < STACK_GUARD_GAP {
+            let prev_is_growsdown = idx > 0 && list[idx - 1].range.end == prev_end;
+            if !prev_is_growsdown {
+                return None;
+            }
         }
         Some((idx, old_start, area.flags, area.locked))
     }
@@ -1480,7 +1492,7 @@ impl Memory {
             if flags.is_empty() || (write_fault && !flags.contains(Flags::W)) {
                 return false;
             }
-            let effective_locked = area_locked || self.def_locked;
+            let effective_locked = area_locked;
             let grow_bytes = old_start - address;
             let data_delta = if Self::is_anon_data(flags) {
                 grow_bytes
@@ -2228,6 +2240,9 @@ impl Memory {
             }
             _ => return Err(EINVAL),
         };
+        if options & MAP_GROWSDOWN != 0 && (shared || file.is_some()) {
+            return Err(EINVAL);
+        }
         let (range, flags) = self.mapping_range(hint, len, prot, options)?;
         let (size, may_write) = if let Some(f) = file {
             if !offset.is_multiple_of(PAGE_SIZE)

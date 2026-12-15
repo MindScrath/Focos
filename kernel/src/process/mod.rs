@@ -1455,9 +1455,9 @@ impl Scheduler {
                 let fd = i32::try_from(id as isize)
                     .ok()
                     .and_then(|v| usize::try_from(v).ok())
-                    .ok_or(EBADF)?;
+                    .ok_or(EINVAL)?;
                 let file = task.fds.get(fd)?;
-                let state = file.pidfd().map_err(|_| EINVAL)?;
+                let state = file.pidfd().map_err(|_| EBADF)?;
                 pidfd_nonblock = file.flags() & fd::NONBLOCK != 0;
                 if state.reaped.get() {
                     return Err(ECHILD);

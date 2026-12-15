@@ -5612,6 +5612,21 @@ extern "C" fn runtime_thread() -> ! {
             assert_eq!(call(138, my_tgid, 0, si.as_ptr() as usize), 0);
             exit(0);
         }
+        7 => {
+            while THREAD_STATE.load(Ordering::SeqCst) == 0 {
+                let ts = [0i64, 1_000_000i64];
+                let _ = syscall(115, [1, 0, ts.as_ptr() as usize, 0, 0, 0]);
+            }
+            let ts = [0i64, 20_000_000i64];
+            let _ = syscall(115, [1, 0, ts.as_ptr() as usize, 0, 0, 0]);
+            let tgid = call(172, 0, 0, 0) as usize;
+            let tid = call(178, 0, 0, 0) as usize;
+            assert_ne!(tid, tgid);
+            let pfd = call(434, tgid, 0, 0);
+            assert!(pfd >= 0);
+            assert_eq!(call(57, pfd as usize, 0, 0), 0);
+            exit(0);
+        }
         _ => {}
     }
     let tp: usize;
@@ -12637,14 +12652,7 @@ fn check_pidfd_pagemap_growsdown() {
             call(NR_WRITE, ready_pipe[1] as usize, b.as_ptr() as usize, 1),
             1
         );
-        // 等待父进程发 SIGUSR1/SIGTERM 或关闭管道退出。
-        let mut buf = [0u8; 1];
-        let _ = call(
-            NR_READ,
-            ready_pipe[1] as usize,
-            buf.as_mut_ptr() as usize,
-            1,
-        );
+        // 休眠等待父进程发 SIGKILL 终止。
         loop {
             let ts = [0i64, 5_000_000i64];
             let _ = syscall(115, [1, 0, ts.as_ptr() as usize, 0, 0, 0]);
@@ -12669,6 +12677,35 @@ fn check_pidfd_pagemap_growsdown() {
     assert_eq!(
         call(NR_PIDFD_GETFD, (-1isize) as usize, (-1isize) as usize, 1),
         -22
+    );
+    let mut bad_si_wait = [0u8; 128];
+    assert_eq!(
+        syscall(
+            NR_WAITID,
+            [
+                P_PIDFD,
+                (-1isize) as usize,
+                bad_si_wait.as_mut_ptr() as usize,
+                WEXITED,
+                0,
+                0
+            ]
+        ),
+        -22
+    );
+    assert_eq!(
+        syscall(
+            NR_WAITID,
+            [
+                P_PIDFD,
+                data_pipe[0] as usize,
+                bad_si_wait.as_mut_ptr() as usize,
+                WEXITED,
+                0,
+                0
+            ]
+        ),
+        -9
     );
     let pfd = call(NR_PIDFD_OPEN, child as usize, PIDFD_NONBLOCK, 0);
     assert!(pfd >= 0);
@@ -12811,6 +12848,19 @@ fn check_pidfd_pagemap_growsdown() {
     );
     assert_eq!(call(NR_CLOSE, c3_pidfd as usize, 0, 0), 0);
 
+    let solo_child = fork();
+    if solo_child == 0 {
+        let stk = syscall(NR_MMAP, [0, 32768, 3, 0x22, (-1isize) as usize, 0]);
+        assert!(stk > 0);
+        THREAD_MODE.store(7, Ordering::SeqCst);
+        THREAD_STATE.store(0, Ordering::SeqCst);
+        let wt = unsafe { clone_worker(0x10f00, stk as usize + 32768, 0, 0, 0) };
+        assert!(wt > 0);
+        THREAD_STATE.store(1, Ordering::SeqCst);
+        exit(0);
+    }
+    assert_eq!(wait(solo_child), 0);
+
     // 3. /proc/self/pagemap：root 可读 PM_PRESENT 与非零 PFN，丢弃 CAP_SYS_ADMIN 后 PFN 清零。
     let mapped = syscall(NR_MMAP, [0, 4096, 3, 0x22, (-1isize) as usize, 0]);
     assert!(mapped > 0);
@@ -12895,12 +12945,24 @@ fn check_pidfd_pagemap_growsdown() {
     assert_eq!(wait(pm_child), 0);
     assert_eq!(call(NR_MUNMAP, maddr, 4096, 0), 0);
 
-    // 4. MAP_GROWSDOWN 向下扩页成功，下方留 1 页 guard gap 放映射页时触碰触发 SIGSEGV。
-    let arena = syscall(NR_MMAP, [0, 8 * 4096, 3, 0x22, (-1isize) as usize, 0]);
+    // 4. MAP_GROWSDOWN 拒绝共享匿名与文件映射；私有匿名遵循 256 页 stack_guard_gap（相邻 growsdown 豁免）。
+    assert_eq!(
+        syscall(NR_MMAP, [0, 4096, 3, 0x121, (-1isize) as usize, 0]),
+        -22
+    );
+    let file_fd = call(NR_OPENAT, AT_FDCWD, b"/init\0".as_ptr() as usize, 0);
+    assert!(file_fd >= 0);
+    assert_eq!(
+        syscall(NR_MMAP, [0, 4096, 1, 0x102, file_fd as usize, 0]),
+        -22
+    );
+    assert_eq!(call(NR_CLOSE, file_fd as usize, 0, 0), 0);
+
+    let arena = syscall(NR_MMAP, [0, 264 * 4096, 3, 0x22, (-1isize) as usize, 0]);
     assert!(arena > 0);
     let arena_base = arena as usize;
-    assert_eq!(call(NR_MUNMAP, arena_base, 8 * 4096, 0), 0);
-    let top_page = arena_base + 7 * 4096;
+    assert_eq!(call(NR_MUNMAP, arena_base, 264 * 4096, 0), 0);
+    let top_page = arena_base + 263 * 4096;
     let gd = syscall(
         NR_MMAP,
         [top_page, 4096, 3, 0x132, (-1isize) as usize, 0], // MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED|MAP_GROWSDOWN
@@ -12915,8 +12977,7 @@ fn check_pidfd_pagemap_growsdown() {
             3
         );
     }
-    // 在 top_page - 4 * 4096 处放置阻挡页，访问 top_page - 3 * 4096 紧挨阻挡页无 guard gap，必须触发 SIGSEGV(11)。
-    let guard_block = top_page - 4 * 4096;
+    let guard_block = top_page - 259 * 4096;
     let gb = syscall(NR_MMAP, [guard_block, 4096, 3, 0x32, (-1isize) as usize, 0]);
     assert_eq!(gb as usize, guard_block);
     let gd_child = fork();
@@ -12925,7 +12986,20 @@ fn check_pidfd_pagemap_growsdown() {
         exit(0);
     }
     assert_eq!(wait(gd_child) & 0x7f, 11);
-    assert_eq!(call(NR_MUNMAP, guard_block, 5 * 4096, 0), 0);
+    assert_eq!(call(NR_MUNMAP, guard_block, 4096, 0), 0);
+    let adj_gd = top_page - 4 * 4096;
+    assert_eq!(
+        syscall(NR_MMAP, [adj_gd, 4096, 3, 0x132, (-1isize) as usize, 0]) as usize,
+        adj_gd
+    );
+    unsafe {
+        core::ptr::write_volatile((top_page - 3 * 4096) as *mut u8, 4);
+        assert_eq!(
+            core::ptr::read_volatile((top_page - 3 * 4096) as *const u8),
+            4
+        );
+    }
+    assert_eq!(call(NR_MUNMAP, adj_gd, 5 * 4096, 0), 0);
 
     // mprotect 改为 PROT_READ 后，下方写缺页不得扩页且触发 SIGSEGV(11)。
     let ro_arena = syscall(NR_MMAP, [0, 4 * 4096, 3, 0x22, (-1isize) as usize, 0]);
