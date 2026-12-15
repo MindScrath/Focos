@@ -1036,17 +1036,16 @@ impl Scheduler {
         code: i32,
         value: usize,
     ) -> Result<Action> {
-        let target_tgid = if pid > 0 {
-            let pid_u = pid as usize;
-            if task.pid == pid_u || task.tgid == pid_u {
-                task.tgid as i32
-            } else if let Some(t) = self.live().find(|t| t.pid == pid_u || t.tgid == pid_u) {
-                t.tgid as i32
-            } else {
-                pid
-            }
+        if pid <= 0 {
+            return Err(ESRCH);
+        }
+        let pid_u = pid as usize;
+        let target_tgid = if task.pid == pid_u || task.tgid == pid_u {
+            task.tgid as i32
+        } else if let Some(t) = self.live().find(|t| t.pid == pid_u || t.tgid == pid_u) {
+            t.tgid as i32
         } else {
-            pid
+            return Err(ESRCH);
         };
         self.send_signal_with_info(
             task,

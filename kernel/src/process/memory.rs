@@ -562,7 +562,7 @@ impl Memory {
         areas.get(i).is_some_and(|a| a.range.start < hi)
     }
 
-    fn is_range_covered(&self, start: usize, end: usize) -> bool {
+    fn first_uncovered_addr(&self, start: usize, end: usize) -> Option<usize> {
         let mut cur = start;
         let pages = self.pages.borrow();
         let areas = self.lazy_anon.borrow();
@@ -578,6 +578,12 @@ impl Memory {
                 ai += 1;
                 continue;
             }
+            while piter
+                .peek()
+                .is_some_and(|(vpn, _)| vpn.start_addr().0 < cur)
+            {
+                piter.next();
+            }
             if piter
                 .peek()
                 .is_some_and(|(vpn, _)| vpn.start_addr().0 == cur)
@@ -586,9 +592,13 @@ impl Memory {
                 cur += PAGE_SIZE;
                 continue;
             }
-            return false;
+            return Some(cur);
         }
-        true
+        None
+    }
+
+    fn is_range_covered(&self, start: usize, end: usize) -> bool {
+        self.first_uncovered_addr(start, end).is_none()
     }
 
     /// 从 `lazy_anon` 中移除 `[range.start, range.end)`；若将某区间一分为二，调用方须预先 `try_reserve(1)`。
@@ -2086,11 +2096,16 @@ impl Memory {
         let first = addr / PAGE_SIZE;
         let last = end.div_ceil(PAGE_SIZE);
         let end_aligned = last * PAGE_SIZE;
-        if !holes_ok && !self.is_range_covered(addr, end_aligned) {
-            return Err(ENOMEM);
-        }
-        if invalidate && self.range_locked_bytes(addr..end_aligned) > 0 {
+        let hole = if holes_ok {
+            None
+        } else {
+            self.first_uncovered_addr(addr, end_aligned)
+        };
+        if invalidate && self.range_locked_bytes(addr..hole.unwrap_or(end_aligned)) > 0 {
             return Err(EBUSY);
+        }
+        if hole.is_some() {
+            return Err(ENOMEM);
         }
         let pages = self.pages.borrow();
         for (_, p) in pages.range(VirtPageNum(first)..VirtPageNum(last)) {

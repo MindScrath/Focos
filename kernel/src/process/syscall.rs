@@ -1498,15 +1498,20 @@ impl Scheduler {
                 } else {
                     None
                 };
-                if b != 0 {
+                let tz = if b != 0 {
                     let mut raw = [0u8; abi::Timezone::SIZE];
                     task.memory.borrow().read(b, &mut raw)?;
-                    if !abi::Timezone::from_bytes(&raw).is_valid() {
-                        return Err(EINVAL);
-                    }
-                }
+                    Some(abi::Timezone::from_bytes(&raw))
+                } else {
+                    None
+                };
                 if task.creds.cap_effective & abi::CAP_SYS_TIME == 0 {
                     return Err(EPERM);
+                }
+                if let Some(tz) = tz
+                    && !tz.is_valid()
+                {
+                    return Err(EINVAL);
                 }
                 if let Some(ns) = ns {
                     super::runtime::set_realtime_ns(ns);
@@ -1549,10 +1554,11 @@ impl Scheduler {
             }
             nr::CLOCK_NANOSLEEP => {
                 const TIMER_ABSTIME: usize = 1;
-                if a == 3 {
+                let clk = a as i32;
+                if matches!(clk, 3..=6) {
                     return Err(EOPNOTSUPP);
                 }
-                if !matches!(a, 0 | 1 | 7) || b & !TIMER_ABSTIME != 0 {
+                if !matches!(clk, 0 | 1 | 7) || b & !TIMER_ABSTIME != 0 {
                     return Err(EINVAL);
                 }
                 let mut time = [0u8; 16];
@@ -1565,7 +1571,7 @@ impl Scheduler {
                 let req_ns = (sec as u128) * 1_000_000_000 + (ns as u128);
                 let freq = u128::from(self.timer.frequency);
                 if b & TIMER_ABSTIME != 0 {
-                    let until = if a == 0 {
+                    let until = if clk == 0 {
                         let now_ns = u128::from(super::runtime::realtime_ns().ok_or(ENOSYS)?);
                         if req_ns <= now_ns {
                             return Ok(Action::Return(0));
@@ -1812,17 +1818,21 @@ impl Scheduler {
             nr::KILL | nr::TKILL | nr::TGKILL => return self.send_signal(task, number, a, b, c),
             nr::RT_SIGQUEUEINFO => {
                 let pid = a as i32;
-                if pid <= 0 {
-                    return Err(EINVAL);
-                }
+                let sig = b as i32;
                 let mut info = [0u8; 128];
                 task.memory.borrow().read(c, &mut info)?;
                 let code = i32::from_le_bytes(info[8..12].try_into().unwrap());
                 let value = usize::from_le_bytes(info[24..32].try_into().unwrap());
-                if (code >= 0 || code == -6) && pid as usize != task.tgid {
+                if (code >= 0 || code == -6) && pid != task.pid as i32 {
                     return Err(EPERM);
                 }
-                return self.send_queued_signal(task, pid, b as i32, code, value);
+                if !(0..=64).contains(&sig) {
+                    return Err(EINVAL);
+                }
+                if pid <= 0 {
+                    return Err(ESRCH);
+                }
+                return self.send_queued_signal(task, pid, sig, code, value);
             }
             nr::RT_SIGRETURN => return task.return_from_handler(),
             nr::SIGALTSTACK => return task.sigaltstack(a, b),
@@ -2530,7 +2540,8 @@ impl Scheduler {
                             && [target.creds.uid, target.creds.euid, target.creds.suid]
                                 == [task.creds.uid; 3]
                             && [target.creds.gid, target.creds.egid, target.creds.sgid]
-                                == [task.creds.gid; 3]);
+                                == [task.creds.gid; 3]
+                            && target.creds.cap_permitted & !task.creds.cap_permitted == 0);
                     if !allowed {
                         return Err(EPERM);
                     }

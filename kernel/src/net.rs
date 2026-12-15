@@ -845,9 +845,19 @@ impl Socket {
                         events.rdhup = true;
                         events.writable = true;
                     } else if state.connected {
-                        events.readable = self.shut_read.get() || tcp.can_recv() || !tcp.may_recv();
+                        // smoltcp 在 CloseWait 等已收 FIN 状态若接收缓冲仍有未读数据，may_recv() 仍为 true；
+                        // 必须按状态机直接判定对端 FIN，才能在有未读数据时立即上报 EPOLLRDHUP 并推进读边沿。
+                        let peer_fin = matches!(
+                            phase,
+                            tcp::State::CloseWait
+                                | tcp::State::LastAck
+                                | tcp::State::Closing
+                                | tcp::State::TimeWait
+                                | tcp::State::Closed
+                        );
+                        events.readable = self.shut_read.get() || tcp.can_recv() || peer_fin;
                         events.writable = tcp.can_send();
-                        events.rdhup = !tcp.may_recv();
+                        events.rdhup = self.shut_read.get() || peer_fin;
                         events.hangup = !tcp.may_recv() && !tcp.may_send();
                     }
                 }
@@ -868,7 +878,9 @@ impl Socket {
         let prev = self.last_events.replace(events);
         let (r, w, h) = self.generations.get();
         self.generations.set((
-            r.wrapping_add(u64::from(events.readable && !prev.readable)),
+            r.wrapping_add(u64::from(
+                (events.readable && !prev.readable) || (events.rdhup && !prev.rdhup),
+            )),
             w.wrapping_add(u64::from(events.writable && !prev.writable)),
             h.wrapping_add(u64::from(
                 (events.hangup && !prev.hangup)
@@ -1983,5 +1995,28 @@ mod tests {
         assert_eq!(&buf[..n], b"first");
         let (n, _) = rx.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"second");
+    }
+
+    #[test]
+    fn tcp_rdhup_advances_read_gen_with_buffered_data() {
+        init(1_000_000);
+        let addr = IpAddress::v4(127, 0, 0, 1);
+        let listener = socket(2, 1, 0).unwrap();
+        bind(&listener, addr, 39125).unwrap();
+        listen(&listener, 2).unwrap();
+        let client = socket(2, 1, 0).unwrap();
+        connect(&client, addr, 39125, false).unwrap();
+        let server = accept(&listener).unwrap();
+        assert_eq!(client.write(b"hi", None), Ok(2));
+        poll();
+        let ev1 = server.events();
+        assert!(ev1.readable && !ev1.rdhup);
+        let (r1, _, h1) = server.event_generations();
+        client.shutdown(1).unwrap();
+        poll();
+        let ev2 = server.events();
+        assert!(ev2.readable && ev2.rdhup);
+        let (r2, _, h2) = server.event_generations();
+        assert!(r2 > r1 && h2 > h1);
     }
 }

@@ -5600,6 +5600,18 @@ extern "C" fn runtime_thread() -> ! {
             assert_eq!(call(193, semid, dec.as_ptr() as usize, 1), 0);
             exit(0);
         }
+        6 => {
+            let my_tid = call(178, 0, 0, 0) as usize;
+            let my_tgid = call(172, 0, 0, 0) as usize;
+            assert_ne!(my_tid, my_tgid);
+            let mut si = [0u8; 128];
+            assert_eq!(call(138, my_tid, 0, si.as_ptr() as usize), 0);
+            assert_eq!(call(138, my_tgid, 0, si.as_ptr() as usize), -1);
+            si[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+            assert_eq!(call(138, my_tid, 0, si.as_ptr() as usize), 0);
+            assert_eq!(call(138, my_tgid, 0, si.as_ptr() as usize), 0);
+            exit(0);
+        }
         _ => {}
     }
     let tp: usize;
@@ -12278,12 +12290,14 @@ fn check_ltp_signal_cap_edge() {
         -3
     );
 
-    // 2. clock_nanosleep(CLOCK_THREAD_CPUTIME_ID=3) 必须返回 -EOPNOTSUPP(-95)。
+    // 2. clock_nanosleep(3..=6 及带高 32 位脏位的 clockid_t) 必须返回 -EOPNOTSUPP(-95)。
     let req = [0i64, 1_000i64];
-    assert_eq!(
-        syscall(NR_CLOCK_NANOSLEEP, [3, 0, req.as_ptr() as usize, 0, 0, 0]),
-        -95
-    );
+    for clk in [3usize, (1usize << 32) | 3, 4, 5, 6] {
+        assert_eq!(
+            syscall(NR_CLOCK_NANOSLEEP, [clk, 0, req.as_ptr() as usize, 0, 0, 0]),
+            -95
+        );
+    }
 
     // 3. SA_RESETHAND 触发后仅清 sa_handler=SIG_DFL，保留 SA_SIGINFO 标志。
     const SA_SIGINFO: usize = 4;
@@ -12314,15 +12328,43 @@ fn check_ltp_signal_cap_edge() {
     assert_eq!(old.handler, 0);
     assert_ne!(old.flags & SA_SIGINFO, 0);
 
-    // 4. msync(MS_INVALIDATE) 作用于 mlock 页返回 -EBUSY(-16)。
-    let mapped = syscall(NR_MMAP, [0, 4096, 3, 0x22, (-1isize) as usize, 0]);
+    // 4. msync(MS_INVALIDATE) 作用于 mlock 页（含后方紧跟未映射空洞）均优先返回 -EBUSY(-16)。
+    let mapped = syscall(NR_MMAP, [0, 8192, 3, 0x22, (-1isize) as usize, 0]);
     assert!(mapped > 0);
     let addr = mapped as usize;
+    assert_eq!(call(NR_MUNMAP, addr + 4096, 4096, 0), 0);
     assert_eq!(call(NR_MLOCK, addr, 4096, 0), 0);
     assert_eq!(call(NR_MSYNC, addr, 4096, 2), -16);
+    assert_eq!(call(NR_MSYNC, addr, 8192, 2), -16);
     assert_eq!(call(NR_MUNLOCK, addr, 4096, 0), 0);
+    assert_eq!(call(NR_MSYNC, addr, 8192, 2), -12);
     assert_eq!(call(NR_MSYNC, addr, 4096, 2), 0);
     assert_eq!(call(NR_MUNMAP, addr, 4096, 0), 0);
+
+    // 4b. rt_sigqueueinfo 校验顺序（EFAULT -> EPERM -> EINVAL -> ESRCH）与非组长子线程 tid/tgid 校验。
+    let si_user = [0u8; 128];
+    let mut si_queue = [0u8; 128];
+    si_queue[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+    assert_eq!(call(138, 0, 10, 0x1000), -14);
+    assert_eq!(call(138, 0, 10, si_user.as_ptr() as usize), -1);
+    assert_eq!(call(138, 0, 999, si_queue.as_ptr() as usize), -22);
+    assert_eq!(call(138, 0, 10, si_queue.as_ptr() as usize), -3);
+    assert_eq!(
+        call(138, (-1isize) as usize, 10, si_queue.as_ptr() as usize),
+        -3
+    );
+    let rq_stack = syscall(NR_MMAP, [0, 32768, 3, 0x22, (-1isize) as usize, 0]);
+    assert!(rq_stack > 0);
+    THREAD_MODE.store(6, Ordering::SeqCst);
+    THREAD_TID.store(1, Ordering::SeqCst);
+    let tid_ptr = THREAD_TID.as_ptr() as usize;
+    let rq_tid = unsafe { clone_worker(0x210f00, rq_stack as usize + 32768, 0, 0, tid_ptr) };
+    assert!(rq_tid > 0);
+    while THREAD_TID.load(Ordering::SeqCst) != 0 {
+        let _ = call(98, tid_ptr, 0, 1);
+    }
+    THREAD_MODE.store(0, Ordering::SeqCst);
+    assert_eq!(call(NR_MUNMAP, rq_stack as usize, 32768, 0), 0);
 
     // 5. socketpair 对端关闭后 epoll 监听 EPOLLRDHUP(0x2000) 上报 EPOLLRDHUP。
     let mut sv = [-1i32; 2];
@@ -12387,7 +12429,27 @@ fn check_ltp_signal_cap_edge() {
             ),
             0
         );
-        data[0].effective &= !((1u32 << 24) | (1u32 << 25));
+        let tv = Timeval {
+            tv_sec: 1_700_000_000,
+            tv_usec: 0,
+        };
+        let bad_tz = Timezone {
+            tz_minuteswest: 2000,
+            tz_dsttime: 0,
+        };
+        // 持有 CAP_SYS_TIME 时，越界 tz_minuteswest 返回 -EINVAL(-22)。
+        assert_eq!(
+            call(
+                NR_SETTIMEOFDAY,
+                (&tv as *const Timeval) as usize,
+                (&bad_tz as *const Timezone) as usize,
+                0
+            ),
+            -22
+        );
+        let drop_mask = (1u32 << 19) | (1u32 << 24) | (1u32 << 25);
+        data[0].effective &= !drop_mask;
+        data[0].permitted &= !drop_mask;
         assert_eq!(
             call(
                 NR_CAPSET,
@@ -12397,19 +12459,11 @@ fn check_ltp_signal_cap_edge() {
             ),
             0
         );
-        let tv = Timeval {
-            tv_sec: 1_700_000_000,
-            tv_usec: 0,
-        };
-        // 坏 tz 指针必须优先返回 -EFAULT(-14)，越界 tz_minuteswest 返回 -EINVAL(-22)。
+        // 坏 tz 指针优先返 -EFAULT(-14)；有效指针但无 CAP_SYS_TIME 时先返 -EPERM(-1) 而非 -EINVAL。
         assert_eq!(
             call(NR_SETTIMEOFDAY, (&tv as *const Timeval) as usize, 0x1000, 0),
             -14
         );
-        let bad_tz = Timezone {
-            tz_minuteswest: 2000,
-            tz_dsttime: 0,
-        };
         assert_eq!(
             call(
                 NR_SETTIMEOFDAY,
@@ -12417,7 +12471,7 @@ fn check_ltp_signal_cap_edge() {
                 (&bad_tz as *const Timezone) as usize,
                 0
             ),
-            -22
+            -1
         );
         assert_eq!(
             call(NR_SETTIMEOFDAY, (&tv as *const Timeval) as usize, 0, 0),
@@ -12431,10 +12485,20 @@ fn check_ltp_signal_cap_edge() {
         assert_eq!(call(57, pfd[0] as usize, 0, 0), 0);
         assert_eq!(call(57, pfd[1] as usize, 0, 0), 0);
 
-        // 降权非 root 跨进程查询 PID 1 的 robust_list 必须返回 -EPERM(-1)。
-        assert_eq!(call(NR_SETUID, 1000, 0, 0), 0);
+        // 同为 uid==0 且 dumpable==1，但无 CAP_SYS_PTRACE 且自身 cap_permitted 小于 PID 1 时须返 -EPERM(-1)。
         let mut head = 0usize;
         let mut len = 0usize;
+        assert_eq!(
+            call(
+                NR_GET_ROBUST_LIST,
+                1,
+                (&mut head as *mut usize) as usize,
+                (&mut len as *mut usize) as usize
+            ),
+            -1
+        );
+        // 降权非 root 跨进程查询 PID 1 的 robust_list 必须返回 -EPERM(-1)。
+        assert_eq!(call(NR_SETUID, 1000, 0, 0), 0);
         assert_eq!(
             call(
                 NR_GET_ROBUST_LIST,
