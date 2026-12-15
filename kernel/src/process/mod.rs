@@ -183,10 +183,10 @@ impl Creds {
     ) -> (Self, u8) {
         let mut creds = self.clone();
         if !no_new_privs && !nosuid {
-            if meta.mode & 0o4000 != 0 {
+            if meta.mode & 0o4000 != 0 && user_ns.kuid_to_ns_opt(meta.uid).is_some() {
                 creds.euid = meta.uid;
             }
-            if meta.mode & 0o2010 == 0o2010 {
+            if meta.mode & 0o2010 == 0o2010 && user_ns.kgid_to_ns_opt(meta.gid).is_some() {
                 creds.egid = meta.gid;
             }
         }
@@ -230,6 +230,14 @@ pub(super) struct IdMapExtent {
 static NEXT_USER_NS_ID: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0xF000_0001);
 
+#[derive(Clone)]
+pub(super) struct OpenerCreds {
+    pub euid: u32,
+    pub egid: u32,
+    pub cap_effective: u64,
+    pub user_ns: Rc<UserNamespace>,
+}
+
 pub(super) struct UserNamespace {
     id: u64,
     level: usize,
@@ -263,9 +271,9 @@ impl UserNamespace {
     }
 
     pub(super) fn new_child(parent: &Rc<Self>, owner_uid: u32, owner_gid: u32) -> Result<Rc<Self>> {
-        // 对齐 Linux create_user_ns: parent_ns->level > 32 时返 -EUSERS。
+        // 对齐 Linux 4.9+ create_user_ns: parent_ns->level > 32 时返 -ENOSPC。
         if parent.level > MAX_USER_NS_LEVEL {
-            return Err(EUSERS);
+            return Err(ENOSPC);
         }
         Ok(Rc::new(Self {
             id: NEXT_USER_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
@@ -282,6 +290,43 @@ impl UserNamespace {
 
     pub(super) fn ns_id(&self) -> u64 {
         self.id
+    }
+
+    pub(super) fn is_root(&self) -> bool {
+        self.level == 0
+    }
+
+    pub(super) fn gid_map_written(&self) -> bool {
+        self.gid_map.borrow().is_some()
+    }
+
+    fn range_mapped_in_single_extent(&self, lower_first: u32, count: u32, is_gid: bool) -> bool {
+        if count == 0 || lower_first == u32::MAX || lower_first.checked_add(count).is_none() {
+            return false;
+        }
+        if self.level == 0 {
+            return true;
+        }
+        let map = if is_gid {
+            self.gid_map.borrow()
+        } else {
+            self.uid_map.borrow()
+        };
+        let Some(extents) = map.as_deref() else {
+            return false;
+        };
+        for ext in extents {
+            if lower_first >= ext.first {
+                let offset = lower_first - ext.first;
+                if offset < ext.count && count <= ext.count - offset {
+                    let parent_lower = ext.lower_first + offset;
+                    return self.parent.as_deref().is_some_and(|p| {
+                        p.range_mapped_in_single_extent(parent_lower, count, is_gid)
+                    });
+                }
+            }
+        }
+        false
     }
 
     pub(super) fn is_same_or_ancestor_of(self: &Rc<Self>, other: &Rc<Self>) -> bool {
@@ -433,7 +478,6 @@ impl UserNamespace {
         }
         let permitted = (writer.creds.euid == self.owner_uid
             && writer.creds.egid == self.owner_gid)
-            || writer.creds.euid == 0
             || (self
                 .parent
                 .as_ref()
@@ -459,6 +503,7 @@ impl UserNamespace {
     fn write_map(
         &self,
         writer: &Task,
+        opener: Option<&OpenerCreds>,
         is_gid: bool,
         data: &[u8],
     ) -> core::result::Result<(), FsError> {
@@ -523,14 +568,7 @@ impl UserNamespace {
                     return Err(FsError::InvalidInput);
                 }
             }
-            let lower_mapped = if is_gid {
-                parent.map_to_kgid(lower_first).is_some()
-                    && parent.map_to_kgid(lower_end - 1).is_some()
-            } else {
-                parent.map_to_kuid(lower_first).is_some()
-                    && parent.map_to_kuid(lower_end - 1).is_some()
-            };
-            if !lower_mapped {
+            if !parent.range_mapped_in_single_extent(lower_first, count, is_gid) {
                 return Err(FsError::NotPermitted);
             }
             extents.push(IdMapExtent {
@@ -547,8 +585,13 @@ impl UserNamespace {
         } else {
             abi::CAP_SETUID
         };
-        let parent_privileged = writer.user_ns.is_same_or_ancestor_of(parent)
-            && (writer.creds.cap_effective & needed_cap != 0 || writer.creds.euid == 0);
+        let has_parent_cap = |ns: &Rc<UserNamespace>, cap_eff: u64| {
+            ns.is_same_or_ancestor_of(parent) && (cap_eff & needed_cap != 0)
+        };
+        let writer_priv = has_parent_cap(&writer.user_ns, writer.creds.cap_effective);
+        let opener_priv =
+            opener.map_or(writer_priv, |o| has_parent_cap(&o.user_ns, o.cap_effective));
+        let parent_privileged = writer_priv && opener_priv;
         if !parent_privileged {
             if extents.len() != 1 || extents[0].count != 1 {
                 return Err(FsError::NotPermitted);
@@ -571,8 +614,14 @@ impl UserNamespace {
             } else {
                 self.owner_uid
             };
-            if lower_k != Some(self_k) || self_k != owner_k {
+            if writer.creds.euid != self.owner_uid || lower_k != Some(self_k) || self_k != owner_k {
                 return Err(FsError::NotPermitted);
+            }
+            if let Some(o) = opener {
+                let o_self_k = if is_gid { o.egid } else { o.euid };
+                if o.euid != self.owner_uid || o_self_k != owner_k {
+                    return Err(FsError::NotPermitted);
+                }
             }
         }
         if is_gid {
@@ -668,6 +717,33 @@ impl Task {
 
     fn fs_creds(&self) -> FsCreds {
         self.creds.fs_creds()
+    }
+
+    pub(super) fn has_init_cap(&self, cap: u64) -> bool {
+        self.user_ns.is_root() && (self.creds.cap_effective & cap != 0)
+    }
+
+    pub(super) fn ns_capable(&self, target_ns: &Rc<UserNamespace>, cap: u64) -> bool {
+        if Rc::ptr_eq(&self.user_ns, target_ns) {
+            return self.creds.cap_effective & cap != 0;
+        }
+        let mut cur = target_ns;
+        while let Some(parent) = cur.parent.as_ref() {
+            if Rc::ptr_eq(&self.user_ns, parent) {
+                return cur.owner_uid == self.creds.euid;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    pub(super) fn opener_creds(&self) -> OpenerCreds {
+        OpenerCreds {
+            euid: self.creds.euid,
+            egid: self.creds.egid,
+            cap_effective: self.creds.cap_effective,
+            user_ns: self.user_ns.clone(),
+        }
     }
 
     fn real_fs_creds(&self) -> FsCreds {

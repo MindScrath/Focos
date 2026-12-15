@@ -12579,7 +12579,8 @@ fn check_userns() {
     const SIGCHLD: usize = 17;
     const O_WRONLY: usize = 1;
 
-    // 1. 参数冲突边界：CLONE_NEWUSER | CLONE_FS 与 CLONE_NEWUSER | CLONE_THREAD 返 -EINVAL(-22)。
+    // 1. 参数冲突边界：clone(CLONE_NEWUSER | CLONE_FS) 与 clone(CLONE_NEWUSER | CLONE_THREAD) 返 -EINVAL(-22)；
+    //    unshare(CLONE_NEWUSER | CLONE_FS) 在 Linux 下合法（CLONE_NEWUSER 隐含 CLONE_FS）。
     assert_eq!(
         syscall(
             NR_CLONE,
@@ -12601,7 +12602,13 @@ fn check_userns() {
         ),
         -22
     );
-    assert_eq!(call(NR_UNSHARE, CLONE_NEWUSER | CLONE_FS, 0, 0), -22);
+    let fs_unshare_child = fork();
+    assert!(fs_unshare_child >= 0);
+    if fs_unshare_child == 0 {
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWUSER | CLONE_FS, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(fs_unshare_child), 0);
 
     // 2. 非 root 进程可 unshare(CLONE_NEWUSER)：未映射前 getuid/getgid 返 65534；
     //    写 setgroups="deny" 后不可改回 "allow"（返 -EPERM），随后写单条 uid_map/gid_map 映射为 0。
@@ -12649,6 +12656,12 @@ fn check_userns() {
         assert_eq!(call(NR_GETEUID, 0, 0, 0), 65534);
         assert_eq!(call(NR_GETGID, 0, 0, 0), 65534);
         assert_eq!(call(NR_GETEGID, 0, 0, 0), 65534);
+
+        // 非初始 user_ns 不得执行宿主全局特权操作（clock_settime 返 -EPERM），
+        // 且 gid_map 尚未写入时 setgroups(0, NULL) 必须返 -EPERM(-1)。
+        let ts = [1_700_000_000i64, 0i64];
+        assert_eq!(call(112, 0, ts.as_ptr() as usize, 0), -1);
+        assert_eq!(call(NR_SETGROUPS, 0, 0, 0), -1);
 
         // 未写 setgroups="deny" 时非特权写 gid_map 返 -EPERM(-1)。
         let gfd = syscall(

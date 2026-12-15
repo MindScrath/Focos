@@ -117,12 +117,8 @@ impl Scheduler {
                 if matches!(b, 5..=7) {
                     return self.fcntl_record_lock(task, a, b, c);
                 } else {
-                    task.fds.fcntl(
-                        a,
-                        b,
-                        c,
-                        task.creds.cap_effective & abi::CAP_SYS_RESOURCE != 0,
-                    )?
+                    task.fds
+                        .fcntl(a, b, c, task.has_init_cap(abi::CAP_SYS_RESOURCE))?
                 }
             }
             nr::IOCTL => self.handle_ioctl(task, a, b as u32, c)?,
@@ -318,9 +314,7 @@ impl Scheduler {
                 }
                 let new_mount_ns = a & abi::CLONE_NEWNS != 0;
                 let new_user_ns = a & abi::CLONE_NEWUSER != 0;
-                if new_user_ns
-                    && (a & abi::CLONE_FS != 0 || self.live().any(|t| t.tgid == task.tgid))
-                {
+                if new_user_ns && self.live().any(|t| t.tgid == task.tgid) {
                     return Err(EINVAL);
                 }
                 if new_mount_ns
@@ -1053,7 +1047,16 @@ impl Scheduler {
                     task.fds
                         .open_as_fs_err(&volume, path.base(), &path.name, c, mode, &creds)
                 }) {
-                    Ok(new_fd) => new_fd,
+                    Ok(new_fd) => {
+                        if let Ok(opened) = task.fds.get(new_fd)
+                            && opened
+                                .node()
+                                .is_ok_and(|n| n.stats().is_ok_and(|st| st.magic == 0x9fa0))
+                        {
+                            opened.set_opener(task.opener_creds());
+                        }
+                        new_fd
+                    }
                     Err(Ok(FsError::ExternalFd(pid, target_fd))) => {
                         let orig = self.resolve_external_fd(task, pid, target_fd)?;
                         let reopened = orig.reopen_proc_fd(c)?;
@@ -1508,7 +1511,7 @@ impl Scheduler {
                 task.memory.borrow().read(b, &mut raw)?;
                 let ts = abi::Timespec::from_bytes(&raw);
                 let ns = ts.checked_nonneg_ns().ok_or(EINVAL)?;
-                if task.creds.cap_effective & abi::CAP_SYS_TIME == 0 {
+                if !task.has_init_cap(abi::CAP_SYS_TIME) {
                     return Err(EPERM);
                 }
                 super::runtime::set_realtime_ns(ns);
@@ -1533,7 +1536,7 @@ impl Scheduler {
                 } else {
                     None
                 };
-                if task.creds.cap_effective & abi::CAP_SYS_TIME == 0 {
+                if !task.has_init_cap(abi::CAP_SYS_TIME) {
                     return Err(EPERM);
                 }
                 if let Some(tz) = tz
@@ -2375,7 +2378,7 @@ impl Scheduler {
                 len
             }
             nr::SETGROUPS => {
-                if task.user_ns.setgroups_denied() {
+                if task.user_ns.setgroups_denied() || !task.user_ns.gid_map_written() {
                     return Err(EPERM);
                 }
                 if task.creds.euid != 0 && task.creds.cap_effective & abi::CAP_SETGID == 0 {
@@ -2627,7 +2630,7 @@ impl Scheduler {
                 } else {
                     let target = self.live().find(|t| t.pid as i32 == tid).ok_or(ESRCH)?;
                     let allowed = target.tgid == task.tgid
-                        || task.creds.cap_effective & abi::CAP_SYS_PTRACE != 0
+                        || task.ns_capable(&target.user_ns, abi::CAP_SYS_PTRACE)
                         || (target.dumpable == 1
                             && [target.creds.uid, target.creds.euid, target.creds.suid]
                                 == [task.creds.uid; 3]
@@ -4024,6 +4027,10 @@ fn pio(
     } else {
         len
     };
+    if write && len >= 4096 && node.stats().is_ok_and(|st| st.magic == 0x9fa0) {
+        return Err(EINVAL);
+    }
+    let opener = file.opener();
     let mut buf = io_buffer(max_len.min(PIPE_BUF))?;
     let mut done = 0usize;
     let mem = task.memory.borrow();
@@ -4035,9 +4042,12 @@ fn pio(
                 let at = base.checked_add(pos).ok_or(EFAULT)?;
                 if write {
                     mem.read(at, &mut buf[..n])?;
-                    let got = scheduler.with_proc_view(task, || {
-                        node.write_at(offset, &buf[..n]).map_err(FsError::to_errno)
-                    })?;
+                    let got = super::runtime::with_proc_view_opener(
+                        scheduler,
+                        task,
+                        opener.as_ref(),
+                        || node.write_at(offset, &buf[..n]).map_err(FsError::to_errno),
+                    )?;
                     if mapped_file {
                         task.files.mappings.wrote(node, offset, &buf[..got]);
                     }
@@ -4107,6 +4117,10 @@ fn io(
         } else {
             len
         };
+        if write && len >= 4096 && node.stats().is_ok_and(|st| st.magic == 0x9fa0) {
+            return Err(EINVAL);
+        }
+        let opener = file.opener();
         let mut buf = io_buffer(max_len.min(PIPE_BUF))?;
         let mut done = 0;
         let mem = task.memory.borrow();
@@ -4118,9 +4132,12 @@ fn io(
                     let at = base.checked_add(pos).ok_or(EFAULT)?;
                     if write {
                         mem.read(at, &mut buf[..n])?;
-                        let got = scheduler.with_proc_view(task, || {
-                            file.write_with_append(&buf[..n], opts.append)
-                        })?;
+                        let got = super::runtime::with_proc_view_opener(
+                            scheduler,
+                            task,
+                            opener.as_ref(),
+                            || file.write_with_append(&buf[..n], opts.append),
+                        )?;
                         if mapped_file {
                             task.files.mappings.wrote(
                                 node,

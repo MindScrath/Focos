@@ -56,6 +56,7 @@ static CURRENT_PROC: Mutex<Option<(u64, Option<ProcSnapshot>)>> = Mutex::new(Non
 struct ProcView {
     scheduler: *const Scheduler,
     caller: *const Task,
+    opener: Option<*const super::OpenerCreds>,
 }
 
 // SAFETY: 单核内核同步系统调用路径下，仅在 `with_proc_view` 作用域内持有只读共享引用指针，
@@ -66,6 +67,15 @@ static ACTIVE_PROC_VIEW: Mutex<Option<ProcView>> = Mutex::new(None);
 
 /// 在系统调用执行 VFS 操作期间暴露只读进程表视图，供 `ProcFs` 实时读取 `maps`/`fd` 并复用 `check_proc_ptrace_read`。
 pub(super) fn with_proc_view<R>(scheduler: &Scheduler, caller: &Task, f: impl FnOnce() -> R) -> R {
+    with_proc_view_opener(scheduler, caller, None, f)
+}
+
+pub(super) fn with_proc_view_opener<R>(
+    scheduler: &Scheduler,
+    caller: &Task,
+    opener: Option<&super::OpenerCreds>,
+    f: impl FnOnce() -> R,
+) -> R {
     struct Guard(Option<ProcView>);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -75,6 +85,7 @@ pub(super) fn with_proc_view<R>(scheduler: &Scheduler, caller: &Task, f: impl Fn
     let prev = ACTIVE_PROC_VIEW.lock().replace(ProcView {
         scheduler: core::ptr::from_ref(scheduler),
         caller: core::ptr::from_ref(caller),
+        opener: opener.map(core::ptr::from_ref),
     });
     let _guard = Guard(prev);
     f()
@@ -86,6 +97,17 @@ fn with_active_proc_view<R>(f: impl FnOnce(&Scheduler, &Task) -> R) -> Option<R>
     // SAFETY: 指针由外层 `with_proc_view(&Scheduler, &Task, ...)` 保证在整个闭包生命周期内有效且无可变借用。
     let (scheduler, caller) = unsafe { (&*view.scheduler, &*view.caller) };
     Some(f(scheduler, caller))
+}
+
+fn with_active_proc_view_opener<R>(
+    f: impl FnOnce(&Scheduler, &Task, Option<&super::OpenerCreds>) -> R,
+) -> Option<R> {
+    let view = *ACTIVE_PROC_VIEW.lock();
+    let view = view?;
+    // SAFETY: 指针由外层 `with_proc_view_opener` 保证在整个闭包生命周期内有效且无可变借用。
+    let (scheduler, caller, opener) =
+        unsafe { (&*view.scheduler, &*view.caller, view.opener.map(|p| &*p)) };
+    Some(f(scheduler, caller, opener))
 }
 
 fn map_ptrace_err(errno: isize) -> FsError {
@@ -263,13 +285,13 @@ pub fn pid_user_ns_id(pid: Option<u64>) -> Result<u64, FsError> {
 }
 
 pub fn pid_id_map_write(pid: Option<u64>, is_gid: bool, data: &[u8]) -> Result<(), FsError> {
-    with_active_proc_view(|scheduler, caller| {
+    with_active_proc_view_opener(|scheduler, caller, opener| {
         let target_tgid = match pid {
             None => caller.tgid,
             Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
         };
         let target = find_live_target(scheduler, caller, target_tgid).ok_or(FsError::NotFound)?;
-        target.user_ns.write_map(caller, is_gid, data)
+        target.user_ns.write_map(caller, opener, is_gid, data)
     })
     .unwrap_or(Err(FsError::NotFound))
 }

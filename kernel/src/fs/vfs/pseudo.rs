@@ -1434,7 +1434,7 @@ impl Filesystem for ProcFs {
         let Some((pid, kind)) = Self::decode_userns_ino(ino) else {
             return Err(FsError::ReadOnly);
         };
-        if offset != 0 {
+        if offset != 0 || data.len() >= 4096 {
             return Err(FsError::InvalidInput);
         }
         match kind {
