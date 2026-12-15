@@ -2155,6 +2155,12 @@ impl Fds {
             return Err(EOPNOTSUPP);
         }
         let path_only = flags & O_PATH != 0;
+        if flags & CREAT != 0 && flags & EXCL != 0 {
+            return Err(EEXIST);
+        }
+        if !path_only && flags & NOFOLLOW != 0 {
+            return Err(ELOOP);
+        }
         let mut options = if path_only {
             OpenFlags::PATH
         } else {

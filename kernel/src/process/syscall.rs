@@ -2743,9 +2743,9 @@ impl Scheduler {
             nr::EXECVE => {
                 let mem = task.memory.borrow();
                 let path = task.path((-100isize) as usize, &mem.string(a, 4096)?)?;
-                let exe_desc = self
+                let exe_file = self
                     .proc_exe_target(task, &path)?
-                    .map(|target| (target.exe_file.clone(), target.exe_path.clone()));
+                    .map(|target| target.exe_file.clone());
                 let mut budget = 0;
                 let mut argv = mem.strings(b, &mut budget)?;
                 let env = mem.strings(c, &mut budget)?;
@@ -2754,14 +2754,10 @@ impl Scheduler {
                 if argv.is_empty() {
                     argv.push(Vec::new());
                 }
-                let exec_name = exe_desc
-                    .as_ref()
-                    .map_or(path.name.as_str(), |(_, p)| p.as_str());
-                let exec_file_ref = exe_desc.as_ref().map(|(f, _)| f);
                 let mut program = self.with_proc_view(task, || {
                     load_program(
                         &volume,
-                        (&volume, path.base(), exec_name, exec_file_ref),
+                        (&volume, path.base(), &path.name, exe_file.as_ref()),
                         argv,
                         &env,
                         task.stack_limit.get()[0],

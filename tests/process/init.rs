@@ -1,4 +1,4 @@
-﻿#![no_std]
+#![no_std]
 #![no_main]
 
 use core::arch::{asm, global_asm};
@@ -13219,6 +13219,27 @@ fn check_chroot() {
         );
         assert!(efd >= 0);
         assert_eq!(call(NR_CLOSE, efd as usize, 0, 0), 0);
+        // /proc/self/exe 魔法链接：O_NOFOLLOW 返 -ELOOP(-40)，O_CREAT|O_EXCL 返 -EEXIST(-17)，O_PATH|O_NOFOLLOW 可打开。
+        assert_eq!(
+            syscall(
+                NR_OPENAT,
+                [AT_FDCWD, proc_exe.as_ptr() as usize, 0x20000, 0, 0, 0]
+            ),
+            -40
+        );
+        assert_eq!(
+            syscall(
+                NR_OPENAT,
+                [AT_FDCWD, proc_exe.as_ptr() as usize, 0xc0, 0o600, 0, 0]
+            ),
+            -17
+        );
+        let pfd = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, proc_exe.as_ptr() as usize, 0x220000, 0, 0, 0],
+        );
+        assert!(pfd >= 0);
+        assert_eq!(call(NR_CLOSE, pfd as usize, 0, 0), 0);
         exit(0);
     }
     assert_eq!(wait(root_chroot), 0);
@@ -13250,4 +13271,3 @@ fn check_chroot() {
         0
     );
 }
-
