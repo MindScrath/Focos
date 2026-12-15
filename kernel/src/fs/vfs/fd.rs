@@ -227,13 +227,17 @@ impl OpenFileDescription {
                 }
             }
         }
-        if stop_root.is_some() && !reached_stop {
-            return Err(FsError::NotFound);
-        }
+        let unreachable = stop_root.is_some() && !reached_stop;
         if components.is_empty() {
-            return Ok("/".into());
+            return Ok(if unreachable {
+                "(unreachable)/".into()
+            } else {
+                "/".into()
+            });
         }
-        let mut path = String::with_capacity(length);
+        let prefix = if unreachable { "(unreachable)" } else { "" };
+        let mut path = String::with_capacity(prefix.len() + length);
+        path.push_str(prefix);
         for name in components.into_iter().rev() {
             path.push('/');
             path.push_str(&name);

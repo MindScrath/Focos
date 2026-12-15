@@ -1,4 +1,4 @@
-#![no_std]
+﻿#![no_std]
 #![no_main]
 
 use core::arch::{asm, global_asm};
@@ -6103,6 +6103,7 @@ extern "C" fn start(stack: *const usize) -> ! {
             b"user: pidfd pagemap growsdown",
             check_pidfd_pagemap_growsdown,
         ),
+        probe(b"user: chroot root isolation", check_chroot),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
@@ -13135,15 +13136,21 @@ fn check_chroot() {
     }
     assert_eq!(wait(cap_child), 0);
 
-    // 3. chroot 成功后：未 chdir("/") 时 getcwd 返 -ENOENT(-2)；chdir("/") 后 getcwd 返 "/"；
-    //    绝对路径、.. 与绝对符号链接均受 jail 约束，且 fork 子进程继承 root。
+    // 3. chroot 成功后：未 chdir("/") 时 sys_getcwd 返回 "(unreachable)/tmp"；chdir("/") 后 getcwd 返 "/"；
+    //    绝对路径、.. 与绝对符号链接均受 jail 约束，memfd_create 仍可工作，无 /proc 时 /proc/self/exe 返 -ENOENT，
+    //    而 chroot("/") 下 /proc/self/exe 仍正常打开，且 fork 子进程继承 root。
     let jail_child = fork();
     if jail_child == 0 {
         let tmp_dir = b"/tmp\0";
         assert_eq!(call(NR_CHDIR, tmp_dir.as_ptr() as usize, 0, 0), 0);
         assert_eq!(call(NR_CHROOT, jail.as_ptr() as usize, 0, 0), 0);
         let mut cwd_buf = [0u8; 64];
-        assert_eq!(call(NR_GETCWD, cwd_buf.as_mut_ptr() as usize, 64, 0), -2);
+        let unreachable_expected = b"(unreachable)/tmp\0";
+        assert_eq!(
+            call(NR_GETCWD, cwd_buf.as_mut_ptr() as usize, 64, 0),
+            unreachable_expected.len() as isize
+        );
+        assert_eq!(&cwd_buf[..unreachable_expected.len()], unreachable_expected);
         let slash = b"/\0";
         assert_eq!(call(NR_CHDIR, slash.as_ptr() as usize, 0, 0), 0);
         assert_eq!(call(NR_GETCWD, cwd_buf.as_mut_ptr() as usize, 64, 0), 2);
@@ -13153,6 +13160,12 @@ fn check_chroot() {
         assert_eq!(call(NR_CHDIR, sub.as_ptr() as usize, 0, 0), 0);
         assert_eq!(call(NR_GETCWD, cwd_buf.as_mut_ptr() as usize, 64, 0), 5);
         assert_eq!(&cwd_buf[..5], b"/sub\0");
+
+        // 监狱内无 /dev/shm，memfd_create 仍使用挂载命名空间真实 /dev/shm 成功创建匿名文件。
+        const NR_MEMFD_CREATE: usize = 279;
+        let mfd = call(NR_MEMFD_CREATE, b"jailed_mfd\0".as_ptr() as usize, 0, 0);
+        assert!(mfd >= 0);
+        assert_eq!(call(NR_CLOSE, mfd as usize, 0, 0), 0);
 
         let in_path = b"/in_jail\0";
         let f1 = syscall(NR_OPENAT, [AT_FDCWD, in_path.as_ptr() as usize, 0, 0, 0, 0]);
@@ -13193,6 +13206,22 @@ fn check_chroot() {
         exit(0);
     }
     assert_eq!(wait(jail_child), 0);
+
+    // 4. chroot("/") 后 /proc 仍在根目录视图内，/proc/self/exe 应正常可打开。
+    let root_chroot = fork();
+    if root_chroot == 0 {
+        let slash = b"/\0";
+        assert_eq!(call(NR_CHROOT, slash.as_ptr() as usize, 0, 0), 0);
+        let proc_exe = b"/proc/self/exe\0";
+        let efd = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, proc_exe.as_ptr() as usize, 0, 0, 0, 0],
+        );
+        assert!(efd >= 0);
+        assert_eq!(call(NR_CLOSE, efd as usize, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(root_chroot), 0);
 
     // 清理临时目录与文件。
     assert_eq!(

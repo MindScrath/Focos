@@ -2160,6 +2160,93 @@ impl Vfs {
         Ok(self.finish_open(resolved, flags))
     }
 
+    pub fn open_description_as(
+        &self,
+        desc: &Arc<OpenFileDescription>,
+        flags: OpenFlags,
+        creds: &FsCreds,
+    ) -> Result<Arc<OpenFileDescription>, FsError> {
+        let _op = self.ns.core.op_lock.lock();
+        let meta = desc.mount.fs.stat(desc.ino())?;
+        let resolved = ResolvedNode {
+            mount: desc.mount.clone(),
+            meta,
+            parent_ino: None,
+            parent_meta: None,
+            abs_path: desc.path_hint_in(&self.ns),
+        };
+        let path_only = flags.contains(OpenFlags::PATH);
+        if flags.contains(OpenFlags::DIRECTORY) && resolved.meta.kind != NodeKind::Directory {
+            return Err(FsError::NotADirectory);
+        }
+        let writable = flags.contains(OpenFlags::WRONLY) || flags.contains(OpenFlags::RDWR);
+        if resolved.meta.kind == NodeKind::Directory && writable {
+            return Err(FsError::IsADirectory);
+        }
+        if (writable || flags.contains(OpenFlags::TRUNC))
+            && resolved.meta.kind.writes_filesystem_data()
+        {
+            resolved.mount.check_writable()?;
+        }
+        if writable
+            && resolved.meta.kind == NodeKind::BlockDevice
+            && resolved
+                .mount
+                .fs
+                .block_device(resolved.meta.ino)
+                .is_some_and(|d| d.read_only())
+        {
+            return Err(FsError::ReadOnly);
+        }
+        if !path_only {
+            let mut mask = if flags.contains(OpenFlags::RDWR) {
+                MAY_READ | MAY_WRITE
+            } else if flags.contains(OpenFlags::WRONLY) {
+                MAY_WRITE
+            } else {
+                MAY_READ
+            };
+            if flags.contains(OpenFlags::TRUNC) {
+                mask |= MAY_WRITE;
+            }
+            creds.check_access(&resolved.meta, mask)?;
+            resolved.mount.fs.on_open(resolved.meta.ino, flags)?;
+        }
+        if flags.contains(OpenFlags::TRUNC)
+            && writable
+            && resolved.meta.kind == NodeKind::RegularFile
+        {
+            resolved.mount.fs.truncate(resolved.meta.ino, 0)?;
+            resolved.mount.clear_suid_sgid_if_unprivileged(
+                resolved.meta.ino,
+                resolved.meta.kind,
+                creds,
+            )?;
+        }
+        Ok(self.finish_open(resolved, flags))
+    }
+
+    pub fn open_exec_description_as(
+        &self,
+        desc: &Arc<OpenFileDescription>,
+        creds: &FsCreds,
+    ) -> Result<Arc<OpenFileDescription>, FsError> {
+        let _op = self.ns.core.op_lock.lock();
+        let meta = desc.mount.fs.stat(desc.ino())?;
+        if meta.kind != NodeKind::RegularFile {
+            return Err(FsError::PermissionDenied);
+        }
+        creds.check_access(&meta, MAY_EXEC)?;
+        let node = ResolvedNode {
+            mount: desc.mount.clone(),
+            meta,
+            parent_ino: None,
+            parent_meta: None,
+            abs_path: desc.path_hint_in(&self.ns),
+        };
+        Ok(self.finish_open(node, OpenFlags::RDONLY))
+    }
+
     pub fn open_exec_as<'a>(
         &self,
         cwd: impl Into<PathBase<'a>>,

@@ -233,18 +233,6 @@ impl BootVolume {
         }
     }
 
-    pub(super) fn info_at_as(
-        &self,
-        base: PathBase<'_>,
-        path: &str,
-        follow: bool,
-        creds: &FsCreds,
-    ) -> Result<Metadata> {
-        self.vfs
-            .stat_as(base, path, follow, creds)
-            .map_err(FsError::to_errno)
-    }
-
     pub(super) fn open(
         &self,
         path: &str,
@@ -284,6 +272,42 @@ impl BootVolume {
             .map_err(FsError::to_errno)
     }
 
+    pub(super) fn open_description_as(
+        &self,
+        desc: &Arc<OpenFileDescription>,
+        flags: OpenFlags,
+        creds: &FsCreds,
+    ) -> Result<Arc<OpenFileDescription>> {
+        let node = self
+            .vfs
+            .open_description_as(desc, flags, creds)
+            .map_err(FsError::to_errno)?;
+        if node.kind() == NodeKind::RegularFile
+            && node.flags().contains(OpenFlags::TRUNC)
+            && node.writable()
+        {
+            self.files.mappings.truncated(&node, 0);
+        }
+        Ok(node)
+    }
+
+    pub(super) fn executable_from_description(
+        &self,
+        desc: &Arc<OpenFileDescription>,
+        creds: &Creds,
+    ) -> Result<Executable> {
+        let node = self
+            .vfs
+            .open_exec_description_as(desc, &creds.fs_creds())
+            .map_err(FsError::to_errno)?;
+        let info = node.stat().map_err(FsError::to_errno)?;
+        Ok(Executable {
+            node,
+            info,
+            mappings: self.files.mappings.clone(),
+        })
+    }
+
     pub(super) fn executable_at(
         &self,
         base: PathBase<'_>,
@@ -314,6 +338,10 @@ pub(super) struct Executable {
 }
 
 impl Executable {
+    pub fn description(&self) -> Arc<OpenFileDescription> {
+        self.node.clone()
+    }
+
     pub fn is_nosuid(&self) -> bool {
         self.node.is_nosuid()
     }

@@ -257,6 +257,7 @@ struct Task {
     rr_ticks: i64,
     comm: [u8; 16],
     exe_path: String,
+    exe_file: Arc<OpenFileDescription>,
     pdeathsig: i32,
     dumpable: u8,
     no_new_privs: bool,
@@ -313,6 +314,14 @@ impl Task {
     fn volume(&self) -> BootVolume {
         BootVolume {
             vfs: self.vfs(),
+            files: self.files.clone(),
+        }
+    }
+
+    // 不带 chroot 根的挂载命名空间视图（供 memfd_create 等内部匿名后备文件使用）。
+    fn unrooted_volume(&self) -> BootVolume {
+        BootVolume {
+            vfs: Vfs::from_namespace(self.mount_ns.clone()),
             files: self.files.clone(),
         }
     }
@@ -386,12 +395,10 @@ impl Task {
         {
             proc_path = Some(format!("{}/{name}", path.trim_end_matches('/')));
         }
-        let chrooted = dir.is_none() && self.fs_context.borrow().root.is_some();
         Ok(TaskPath {
             dir,
             name,
             proc_path,
-            chrooted,
         })
     }
 
@@ -405,7 +412,6 @@ struct TaskPath {
     dir: Option<Arc<OpenFileDescription>>,
     name: String,
     proc_path: Option<String>,
-    chrooted: bool,
 }
 
 impl TaskPath {
@@ -418,9 +424,6 @@ impl TaskPath {
     }
 
     fn proc_exe_tgid(&self, self_tgid: usize) -> Option<usize> {
-        if self.chrooted {
-            return None;
-        }
         let mid = self
             .proc_name()
             .strip_prefix("/proc/")?
@@ -429,15 +432,6 @@ impl TaskPath {
             Some(self_tgid)
         } else {
             mid.parse().ok()
-        }
-    }
-
-    fn absolute(name: String) -> Self {
-        Self {
-            dir: None,
-            name,
-            proc_path: None,
-            chrooted: false,
         }
     }
 }
@@ -1330,6 +1324,7 @@ impl Scheduler {
             rr_ticks: self.timer.slice() as i64,
             comm: task.comm,
             exe_path: task.exe_path.clone(),
+            exe_file: task.exe_file.clone(),
             pdeathsig: 0,
             dumpable: task.dumpable,
             no_new_privs: task.no_new_privs,
@@ -2145,6 +2140,7 @@ struct Program {
     memory: Memory,
     context: UserContext,
     exe_path: String,
+    exe_file: Arc<OpenFileDescription>,
     comm: [u8; 16],
     creds: Creds,
     dumpable: u8,
@@ -2160,7 +2156,12 @@ fn executable_comm(path: &str) -> [u8; 16] {
 
 fn load_program(
     fs: &BootVolume,
-    (mut executable_fs, mut base, path): (&BootVolume, PathBase<'_>, &str),
+    (mut executable_fs, mut base, path, mut exe_desc): (
+        &BootVolume,
+        PathBase<'_>,
+        &str,
+        Option<&Arc<OpenFileDescription>>,
+    ),
     mut argv: Vec<Vec<u8>>,
     env: &[Vec<u8>],
     stack_limit: usize,
@@ -2169,7 +2170,11 @@ fn load_program(
     let comm = executable_comm(path);
     let mut name = path.to_string();
     for _ in 0..4 {
-        let file = executable_fs.executable_at(base, &name, caller_creds)?;
+        let file = if let Some(desc) = exe_desc.take() {
+            executable_fs.executable_from_description(desc, caller_creds)?
+        } else {
+            executable_fs.executable_at(base, &name, caller_creds)?
+        };
         let mut prefix = [0u8; 256];
         let len = file.info.size.min(prefix.len() as u64) as usize;
         let bytes = &mut prefix[..len];
@@ -2190,6 +2195,7 @@ fn load_program(
                 memory,
                 context,
                 exe_path: file.path_hint().to_string(),
+                exe_file: file.description(),
                 comm,
                 creds,
                 dumpable,
@@ -2252,12 +2258,13 @@ pub unsafe fn run(
         mut memory,
         context,
         exe_path,
+        exe_file,
         comm,
         creds,
         dumpable,
     } = load_program(
         &volume,
-        (&volume, PathBase::Root, program),
+        (&volume, PathBase::Root, program, None),
         argv.into_iter().map(String::into_bytes).collect(),
         &env,
         memory::STACK_CAPACITY,
@@ -2334,6 +2341,7 @@ pub unsafe fn run(
         rr_ticks: sched.timer.slice() as i64,
         comm,
         exe_path,
+        exe_file,
         pdeathsig: 0,
         dumpable,
         no_new_privs: false,

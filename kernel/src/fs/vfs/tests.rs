@@ -1999,7 +1999,7 @@ fn chroot_bounds_absolute_paths_symlinks_dotdot_and_getcwd() {
         Some(FsError::NotFound)
     );
 
-    // getcwd 相对路径：外部目录不可达返 NotFound，jail 内返回相对路径。
+    // getcwd 相对路径：外部目录返回 (unreachable) 前缀路径，jail 内返回相对路径。
     let outside_dir = vfs
         .open("/", "/outside", OpenFlags::PATH | OpenFlags::DIRECTORY, 0)
         .unwrap();
@@ -2007,8 +2007,10 @@ fn chroot_bounds_absolute_paths_symlinks_dotdot_and_getcwd() {
         .open("/", "/jail/sub", OpenFlags::PATH | OpenFlags::DIRECTORY, 0)
         .unwrap();
     assert_eq!(
-        outside_dir.directory_path_relative_to(vfs.namespace(), Some(&jail_root)),
-        Err(FsError::NotFound)
+        outside_dir
+            .directory_path_relative_to(vfs.namespace(), Some(&jail_root))
+            .unwrap(),
+        "(unreachable)/outside"
     );
     assert_eq!(
         jail_root

@@ -2118,6 +2118,80 @@ impl Fds {
         }
     }
     /// 供 `OPENAT` 区分 `FsError::ExternalFd` 以接管非 VFS 的 `/proc/<pid>/fd/<n>` 魔法链接。
+    pub fn open_description_as(
+        &self,
+        fs: &BootVolume,
+        desc: &Arc<OpenFileDescription>,
+        flags: usize,
+        creds: &FsCreds,
+    ) -> Result<usize> {
+        let fd = self
+            .table
+            .borrow()
+            .free_from(0, self.soft_limit())
+            .ok_or(EMFILE)?;
+        const CREAT: usize = 0x40;
+        const EXCL: usize = 0x80;
+        const TRUNC: usize = 0x200;
+        const DIRECTORY: usize = 0x10000;
+        const NOFOLLOW: usize = 0x20000;
+        const LARGEFILE: usize = 0x8000;
+        const NOCTTY: usize = 0x100;
+        if flags
+            & !(3
+                | CREAT
+                | EXCL
+                | TRUNC
+                | APPEND
+                | DIRECTORY
+                | NOFOLLOW
+                | CLOEXEC
+                | NONBLOCK
+                | LARGEFILE
+                | NOCTTY
+                | O_PATH)
+            != 0
+        {
+            return Err(EOPNOTSUPP);
+        }
+        let path_only = flags & O_PATH != 0;
+        let mut options = if path_only {
+            OpenFlags::PATH
+        } else {
+            match flags & 3 {
+                0 => OpenFlags::RDONLY,
+                1 => OpenFlags::WRONLY,
+                2 => OpenFlags::RDWR,
+                _ => return Err(EINVAL),
+            }
+        };
+        for (bit, opt) in [
+            (TRUNC, OpenFlags::TRUNC),
+            (APPEND, OpenFlags::APPEND),
+            (DIRECTORY, OpenFlags::DIRECTORY),
+        ] {
+            if flags & bit != 0 {
+                options |= opt;
+            }
+        }
+        let node = fs.open_description_as(desc, options, creds)?;
+        let (kind, keep) = if path_only {
+            (
+                Kind::PathOnly(node),
+                flags & (O_PATH | DIRECTORY | NOFOLLOW),
+            )
+        } else {
+            (
+                Kind::Node(node),
+                flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY),
+            )
+        };
+        self.table
+            .borrow_mut()
+            .install(fd, OpenFile::new(kind, 0, keep), flags & CLOEXEC != 0);
+        Ok(fd)
+    }
+
     pub fn open_as_fs_err(
         &self,
         fs: &BootVolume,

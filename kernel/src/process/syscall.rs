@@ -295,8 +295,8 @@ impl Scheduler {
                     })?
                 } else {
                     let path = task.path(a, &raw)?;
-                    if let Some(tgid) = path.proc_exe_tgid(task.tgid) {
-                        self.check_proc_ptrace_read(task, tgid)?.exe_path.clone()
+                    if let Some(target) = self.proc_exe_target(task, &path)? {
+                        target.exe_path.clone()
                     } else {
                         self.with_proc_view(task, || {
                             volume
@@ -1044,29 +1044,28 @@ impl Scheduler {
                 0
             }
             nr::OPENAT => {
-                let mut path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                let volume = if let Some(tgid) = path.proc_exe_tgid(task.tgid) {
-                    let target = self.check_proc_ptrace_read(task, tgid)?;
-                    path = TaskPath::absolute(target.exe_path.clone());
-                    target.volume()
-                } else {
-                    volume
-                };
+                let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 let creds = task.fs_creds();
-                let mode = d & !task.fs_context.borrow().umask;
-                match self.with_proc_view(task, || {
+                if let Some(target) = self.proc_exe_target(task, &path)? {
+                    let exe_file = target.exe_file.clone();
                     task.fds
-                        .open_as_fs_err(&volume, path.base(), &path.name, c, mode, &creds)
-                }) {
-                    Ok(new_fd) => new_fd,
-                    Err(Ok(FsError::ExternalFd(pid, target_fd))) => {
-                        let orig = self.resolve_external_fd(task, pid, target_fd)?;
-                        let reopened = orig.reopen_proc_fd(c)?;
+                        .open_description_as(&volume, &exe_file, c, &creds)?
+                } else {
+                    let mode = d & !task.fs_context.borrow().umask;
+                    match self.with_proc_view(task, || {
                         task.fds
-                            .install_existing(reopened, c & super::fd::CLOEXEC != 0)?
+                            .open_as_fs_err(&volume, path.base(), &path.name, c, mode, &creds)
+                    }) {
+                        Ok(new_fd) => new_fd,
+                        Err(Ok(FsError::ExternalFd(pid, target_fd))) => {
+                            let orig = self.resolve_external_fd(task, pid, target_fd)?;
+                            let reopened = orig.reopen_proc_fd(c)?;
+                            task.fds
+                                .install_existing(reopened, c & super::fd::CLOEXEC != 0)?
+                        }
+                        Err(Ok(fs_err)) => return Err(fs_err.to_errno()),
+                        Err(Err(errno)) => return Err(errno),
                     }
-                    Err(Ok(fs_err)) => return Err(fs_err.to_errno()),
-                    Err(Err(errno)) => return Err(errno),
                 }
             }
             nr::CLOSE => {
@@ -2743,14 +2742,10 @@ impl Scheduler {
             nr::MEMBARRIER => self.membarrier(task, a as i32, b as u32)?,
             nr::EXECVE => {
                 let mem = task.memory.borrow();
-                let mut path = task.path((-100isize) as usize, &mem.string(a, 4096)?)?;
-                let target_volume = if let Some(tgid) = path.proc_exe_tgid(task.tgid) {
-                    let target = self.check_proc_ptrace_read(task, tgid)?;
-                    path = TaskPath::absolute(target.exe_path.clone());
-                    Some(target.volume())
-                } else {
-                    None
-                };
+                let path = task.path((-100isize) as usize, &mem.string(a, 4096)?)?;
+                let exe_desc = self
+                    .proc_exe_target(task, &path)?
+                    .map(|target| (target.exe_file.clone(), target.exe_path.clone()));
                 let mut budget = 0;
                 let mut argv = mem.strings(b, &mut budget)?;
                 let env = mem.strings(c, &mut budget)?;
@@ -2759,14 +2754,14 @@ impl Scheduler {
                 if argv.is_empty() {
                     argv.push(Vec::new());
                 }
+                let exec_name = exe_desc
+                    .as_ref()
+                    .map_or(path.name.as_str(), |(_, p)| p.as_str());
+                let exec_file_ref = exe_desc.as_ref().map(|(f, _)| f);
                 let mut program = self.with_proc_view(task, || {
                     load_program(
                         &volume,
-                        (
-                            target_volume.as_ref().unwrap_or(&volume),
-                            path.base(),
-                            &path.name,
-                        ),
+                        (&volume, path.base(), exec_name, exec_file_ref),
                         argv,
                         &env,
                         task.stack_limit.get()[0],
@@ -2791,6 +2786,7 @@ impl Scheduler {
                 let _ = task.files.mappings.reap();
                 task.context = program.context;
                 task.exe_path = program.exe_path;
+                task.exe_file = program.exe_file;
                 task.comm = program.comm;
                 if program.creds.euid != task.creds.euid || program.creds.egid != task.creds.egid {
                     const PER_CLEAR_ON_SETID: u32 = 0x0074_0000;
@@ -2898,15 +2894,17 @@ impl Scheduler {
                 let id = NEXT_MEMFD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 let path = alloc::format!("/dev/shm/.memfd-{id}");
                 let open_flags = 2 | 0x40 | 0x80 | if b & MFD_CLOEXEC != 0 { 0x80000 } else { 0 };
+                // memfd 不受进程 chroot 根目录影响，始终在挂载命名空间真实 /dev/shm 创建匿名后备文件。
+                let memfd_vol = task.unrooted_volume();
                 let fd = task.fds.open_as(
-                    &volume,
+                    &memfd_vol,
                     PathBase::Root,
                     &path,
                     open_flags,
                     0o777,
                     &FsCreds::root(),
                 )?;
-                let _ = volume.vfs.unlink(PathBase::Root, &path);
+                let _ = memfd_vol.vfs.unlink(PathBase::Root, &path);
                 if let Err(err) = task
                     .fds
                     .get(fd)
@@ -3036,6 +3034,21 @@ impl Scheduler {
         Ok(Action::Return(result))
     }
 
+    fn proc_exe_target<'a>(&'a self, task: &'a Task, path: &TaskPath) -> Result<Option<&'a Task>> {
+        let Some(tgid) = path.proc_exe_tgid(task.tgid) else {
+            return Ok(None);
+        };
+        // 仅当调用方当前根目录视图下挂载了 ProcFs（/proc）时才解析 /proc/{self,<pid>}/exe。
+        let has_proc = task
+            .vfs()
+            .stats_as(PathBase::Root, "/proc", &FsCreds::root())
+            .is_ok_and(|s| s.magic == 0x9fa0);
+        if !has_proc {
+            return Ok(None);
+        }
+        Ok(Some(self.check_proc_ptrace_read(task, tgid)?))
+    }
+
     fn info_at(&self, task: &Task, dirfd: usize, address: usize, flags: usize) -> Result<Metadata> {
         const NOFOLLOW: usize = 0x100;
         const EMPTY_PATH: usize = 0x1000;
@@ -3058,8 +3071,7 @@ impl Scheduler {
         }
         let path = task.path(dirfd, &name)?;
         let volume = task.volume();
-        if let Some(tgid) = path.proc_exe_tgid(task.tgid) {
-            let target = self.check_proc_ptrace_read(task, tgid)?;
+        if let Some(target) = self.proc_exe_target(task, &path)? {
             return if flags & NOFOLLOW != 0 {
                 Ok(Metadata {
                     dev: 3,
@@ -3077,9 +3089,7 @@ impl Scheduler {
                     ctime: 0,
                 })
             } else {
-                target
-                    .volume()
-                    .info_at_as(PathBase::Root, &target.exe_path, true, &task.fs_creds())
+                target.exe_file.stat().map_err(FsError::to_errno)
             };
         }
         match self.with_proc_view(task, || {
