@@ -138,23 +138,52 @@ impl Default for Creds {
     }
 }
 
+/// 以 `cur_ns` 中、有效 UID 为 `euid`、有效能力为 `cap_eff` 的主体，判断其在 `target_ns` 内是否具备 `cap`。
+fn creds_capable(
+    cur_ns: &Rc<UserNamespace>,
+    euid: u32,
+    cap_eff: u64,
+    target_ns: &Rc<UserNamespace>,
+    cap: u64,
+) -> bool {
+    if Rc::ptr_eq(cur_ns, target_ns) {
+        return cap_eff & cap != 0;
+    }
+    let mut cur = target_ns;
+    while let Some(parent) = cur.parent.as_ref() {
+        if Rc::ptr_eq(cur_ns, parent) {
+            return cur.owner_uid == euid || (cap_eff & cap != 0);
+        }
+        cur = parent;
+    }
+    false
+}
+
 impl Creds {
-    pub(super) fn on_uid_change(&mut self, old_uid: u32, old_euid: u32, old_suid: u32) {
+    pub(super) fn on_uid_change(
+        &mut self,
+        user_ns: &UserNamespace,
+        old_uid: u32,
+        old_euid: u32,
+        old_suid: u32,
+    ) {
         if self.securebits & abi::SECBIT_NO_SETUID_FIXUP != 0 {
             return;
         }
-        if (old_uid == 0 || old_euid == 0 || old_suid == 0)
-            && self.uid != 0
-            && self.euid != 0
-            && self.suid != 0
+        // 按任务所在 user_ns 的映射判断“命名空间 root”，而非宿主 kuid == 0。
+        let is_root = |k: u32| user_ns.kuid_to_ns(k) == 0;
+        if (is_root(old_uid) || is_root(old_euid) || is_root(old_suid))
+            && !is_root(self.uid)
+            && !is_root(self.euid)
+            && !is_root(self.suid)
         {
             if self.securebits & abi::SECBIT_KEEP_CAPS == 0 {
                 self.cap_permitted = 0;
             }
             self.cap_effective = 0;
-        } else if old_euid == 0 && self.euid != 0 {
+        } else if is_root(old_euid) && !is_root(self.euid) {
             self.cap_effective = 0;
-        } else if old_euid != 0 && self.euid == 0 {
+        } else if !is_root(old_euid) && is_root(self.euid) {
             self.cap_effective = self.cap_permitted;
         }
     }
@@ -247,7 +276,6 @@ pub(super) struct UserNamespace {
     level: usize,
     parent: Option<Rc<UserNamespace>>,
     owner_uid: u32,
-    owner_gid: u32,
     uid_map: RefCell<Option<Vec<IdMapExtent>>>,
     gid_map: RefCell<Option<Vec<IdMapExtent>>>,
     setgroups_denied: Cell<bool>,
@@ -266,7 +294,6 @@ impl UserNamespace {
             level: 0,
             parent: None,
             owner_uid: 0,
-            owner_gid: 0,
             uid_map: RefCell::new(Some(full.clone())),
             gid_map: RefCell::new(Some(full)),
             setgroups_denied: Cell::new(false),
@@ -274,7 +301,11 @@ impl UserNamespace {
         })
     }
 
-    pub(super) fn new_child(parent: &Rc<Self>, owner_uid: u32, owner_gid: u32) -> Result<Rc<Self>> {
+    pub(super) fn new_child(
+        parent: &Rc<Self>,
+        owner_uid: u32,
+        _owner_gid: u32,
+    ) -> Result<Rc<Self>> {
         // 对齐 Linux 4.9+ create_user_ns: parent_ns->level > 32 时返 -ENOSPC。
         if parent.level > MAX_USER_NS_LEVEL {
             return Err(ENOSPC);
@@ -284,7 +315,6 @@ impl UserNamespace {
             level: parent.level + 1,
             parent: Some(parent.clone()),
             owner_uid,
-            owner_gid,
             uid_map: RefCell::new(None),
             gid_map: RefCell::new(None),
             setgroups_denied: Cell::new(false),
@@ -329,20 +359,6 @@ impl UserNamespace {
                     });
                 }
             }
-        }
-        false
-    }
-
-    pub(super) fn is_same_or_ancestor_of(self: &Rc<Self>, other: &Rc<Self>) -> bool {
-        if Rc::ptr_eq(self, other) {
-            return true;
-        }
-        let mut cur = other.parent.as_ref();
-        while let Some(ns) = cur {
-            if Rc::ptr_eq(self, ns) {
-                return true;
-            }
-            cur = ns.parent.as_ref();
         }
         false
     }
@@ -465,7 +481,12 @@ impl UserNamespace {
         }
     }
 
-    fn write_setgroups(&self, writer: &Task, data: &[u8]) -> core::result::Result<(), FsError> {
+    fn write_setgroups(
+        self: &Rc<Self>,
+        writer: &Task,
+        opener: Option<&OpenerCreds>,
+        data: &[u8],
+    ) -> core::result::Result<(), FsError> {
         let s = core::str::from_utf8(data).map_err(|_| FsError::InvalidInput)?;
         let token = s.strip_suffix('\n').unwrap_or(s);
         let deny = match token {
@@ -480,14 +501,25 @@ impl UserNamespace {
                 Ok(())
             };
         }
-        let permitted = (writer.creds.euid == self.owner_uid
-            && writer.creds.egid == self.owner_gid)
-            || (self
-                .parent
-                .as_ref()
-                .is_some_and(|p| writer.user_ns.is_same_or_ancestor_of(p))
-                && writer.creds.cap_effective & abi::CAP_SETGID != 0);
-        if !permitted {
+        // 对齐 Linux：打开者与写入者都必须在目标 user_ns 内具备 CAP_SETGID。
+        let Some(opener) = opener else {
+            return Err(FsError::NotPermitted);
+        };
+        let writer_ok = creds_capable(
+            &writer.user_ns,
+            writer.creds.euid,
+            writer.creds.cap_effective,
+            self,
+            abi::CAP_SETGID,
+        );
+        let opener_ok = creds_capable(
+            &opener.user_ns,
+            opener.euid,
+            opener.cap_effective,
+            self,
+            abi::CAP_SETGID,
+        );
+        if !writer_ok || !opener_ok {
             return Err(FsError::NotPermitted);
         }
         if deny {
@@ -596,11 +628,16 @@ impl UserNamespace {
         } else {
             abi::CAP_SETUID
         };
-        let has_parent_cap = |ns: &Rc<UserNamespace>, cap_eff: u64| {
-            ns.is_same_or_ancestor_of(parent) && (cap_eff & needed_cap != 0)
+        // 复用 ns_capable 语义：既看祖先命名空间的能力位，也看 parent 创建者（owner_uid）。
+        let has_parent_cap = |ns: &Rc<UserNamespace>, euid: u32, cap_eff: u64| {
+            creds_capable(ns, euid, cap_eff, parent, needed_cap)
         };
-        let writer_priv = has_parent_cap(&writer.user_ns, writer.creds.cap_effective);
-        let opener_priv = has_parent_cap(&opener.user_ns, opener.cap_effective);
+        let writer_priv = has_parent_cap(
+            &writer.user_ns,
+            writer.creds.euid,
+            writer.creds.cap_effective,
+        );
+        let opener_priv = has_parent_cap(&opener.user_ns, opener.euid, opener.cap_effective);
         let parent_privileged = writer_priv && opener_priv;
         if !parent_privileged {
             if extents.len() != 1 || extents[0].count != 1 {
@@ -728,17 +765,13 @@ impl Task {
     }
 
     pub(super) fn ns_capable(&self, target_ns: &Rc<UserNamespace>, cap: u64) -> bool {
-        if Rc::ptr_eq(&self.user_ns, target_ns) {
-            return self.creds.cap_effective & cap != 0;
-        }
-        let mut cur = target_ns;
-        while let Some(parent) = cur.parent.as_ref() {
-            if Rc::ptr_eq(&self.user_ns, parent) {
-                return cur.owner_uid == self.creds.euid || (self.creds.cap_effective & cap != 0);
-            }
-            cur = parent;
-        }
-        false
+        creds_capable(
+            &self.user_ns,
+            self.creds.euid,
+            self.creds.cap_effective,
+            target_ns,
+            cap,
+        )
     }
 
     pub(super) fn opener_creds(&self) -> OpenerCreds {

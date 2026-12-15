@@ -309,13 +309,13 @@ pub fn pid_setgroups_read(pid: Option<u64>) -> Result<String, FsError> {
 }
 
 pub fn pid_setgroups_write(pid: Option<u64>, data: &[u8]) -> Result<(), FsError> {
-    with_active_proc_view(|scheduler, caller| {
+    with_active_proc_view_opener(|scheduler, caller, opener| {
         let target_tgid = match pid {
             None => caller.tgid,
             Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
         };
         let target = find_live_target(scheduler, caller, target_tgid).ok_or(FsError::NotFound)?;
-        target.user_ns.write_setgroups(caller, data)
+        target.user_ns.write_setgroups(caller, opener, data)
     })
     .unwrap_or(Err(FsError::NotFound))
 }

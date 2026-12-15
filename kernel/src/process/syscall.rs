@@ -314,7 +314,10 @@ impl Scheduler {
                 }
                 let new_mount_ns = a & abi::CLONE_NEWNS != 0;
                 let new_user_ns = a & abi::CLONE_NEWUSER != 0;
-                if new_user_ns && self.live().any(|t| t.tgid == task.tgid) {
+                if new_user_ns
+                    && (self.live().any(|t| t.tgid == task.tgid)
+                        || Rc::strong_count(&task.memory) > 1)
+                {
                     return Err(EINVAL);
                 }
                 if new_mount_ns
@@ -2147,7 +2150,7 @@ impl Scheduler {
                     return Err(EPERM);
                 }
                 task.creds.fsuid = task.creds.euid;
-                task.creds.on_uid_change(ou, oe, os);
+                task.creds.on_uid_change(&task.user_ns, ou, oe, os);
                 0
             }
             nr::SETGID => {
@@ -2199,7 +2202,8 @@ impl Scheduler {
                     task.creds.suid = task.creds.euid;
                 }
                 task.creds.fsuid = task.creds.euid;
-                task.creds.on_uid_change(old_uid, old_euid, old_suid);
+                task.creds
+                    .on_uid_change(&task.user_ns, old_uid, old_euid, old_suid);
                 0
             }
             nr::SETREGID => {
@@ -2270,7 +2274,7 @@ impl Scheduler {
                     task.creds.suid = suid;
                 }
                 task.creds.fsuid = task.creds.euid;
-                task.creds.on_uid_change(ou, oe, os);
+                task.creds.on_uid_change(&task.user_ns, ou, oe, os);
                 0
             }
             nr::SETRESGID => {
