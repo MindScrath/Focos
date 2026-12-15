@@ -32,7 +32,7 @@ pub use inotify::{
     IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM, IN_MOVED_TO, IN_ONESHOT,
     IN_ONLYDIR, IN_OPEN, IN_Q_OVERFLOW, IN_UNMOUNT, INOTIFY_MAX_QUEUED_EVENTS,
     INOTIFY_MAX_USER_INSTANCES, INOTIFY_MAX_USER_WATCHES, InotifyEventHeader, InotifyHub,
-    InotifyInstance, InotifyKey,
+    InotifyInstance, InotifyKey, encode_sdev,
 };
 pub use loopdev::{LoopConfig, LoopControl, LoopDevice, LoopInfo, LoopInfo64};
 pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider, ProcTaskStatus};
@@ -671,7 +671,7 @@ pub struct SharedVfsCore {
     pending_unmounts: Mutex<BTreeMap<FsKey, Arc<dyn Filesystem>>>,
     loop_autoclear: Mutex<BTreeMap<usize, LoopAutoclearEntry>>,
     pending_autoclear: Mutex<Vec<PendingAutoclear>>,
-    inotify: InotifyHub,
+    inotify: Arc<InotifyHub>,
 }
 
 impl SharedVfsCore {
@@ -723,6 +723,7 @@ impl SharedVfsCore {
                 Ok(()) => {
                     self.pending_unmounts.lock().remove(&fs_key);
                     self.release_backing_devices_for_fs(fs_key);
+                    self.inotify.notify_unmount(fs_key);
                 }
                 Err(err) => {
                     if first_err.is_none() {
@@ -965,12 +966,19 @@ impl SharedVfsCore {
         for (k, ino, fs) in candidates {
             match fs.reap_unlinked(ino) {
                 Ok(()) => {
-                    let mut map = self.open_inodes.lock();
-                    if let Some(st) = map.get(&(k, ino))
-                        && st.open_count == 0
-                        && st.pending_reap
-                    {
-                        map.remove(&(k, ino));
+                    let removed = {
+                        let mut map = self.open_inodes.lock();
+                        if let Some(st) = map.get(&(k, ino))
+                            && st.open_count == 0
+                            && st.pending_reap
+                        {
+                            map.remove(&(k, ino)).is_some()
+                        } else {
+                            false
+                        }
+                    };
+                    if removed {
+                        self.inotify.notify((k, ino), IN_DELETE_SELF, 0, "", false);
                     }
                 }
                 Err(err) => {
@@ -1294,7 +1302,7 @@ impl Vfs {
             pending_unmounts: Mutex::new(BTreeMap::new()),
             loop_autoclear: Mutex::new(BTreeMap::new()),
             pending_autoclear: Mutex::new(Vec::new()),
-            inotify: InotifyHub::new(),
+            inotify: Arc::new(InotifyHub::new()),
         });
         Self::from_namespace(Arc::new_cyclic(|namespace| {
             let root = Self::new_mount(
@@ -1984,7 +1992,7 @@ impl Vfs {
     }
 
     /// 返回当前 VFS 共享的 `inotify` 事件分发中心。
-    pub fn inotify_hub(&self) -> &InotifyHub {
+    pub fn inotify_hub(&self) -> &Arc<InotifyHub> {
         &self.ns.core.inotify
     }
 
@@ -2234,6 +2242,27 @@ impl Vfs {
         Ok(self.finish_open(resolved, flags))
     }
 
+    /// 专供 `truncate(2)` 使用：按写权限打开目标但不触发 `IN_OPEN`/`IN_CLOSE_WRITE`，
+    /// 后续 `node.truncate(...)` 仅发出 `IN_MODIFY`，与 Linux 语义一致。
+    pub fn open_for_truncate_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        creds: &FsCreds,
+    ) -> Result<Arc<OpenFileDescription>, FsError> {
+        let cwd = cwd.into();
+        let _op = self.lock_paths([cwd]);
+        let resolved = self.resolve_existing(cwd, path, true, creds)?;
+        if resolved.meta.kind == NodeKind::Directory {
+            return Err(FsError::IsADirectory);
+        }
+        if resolved.meta.kind.writes_filesystem_data() {
+            resolved.mount.check_writable()?;
+        }
+        creds.check_access(&resolved.meta, MAY_WRITE)?;
+        Ok(self.finish_open_with_silent(resolved, OpenFlags::WRONLY, true))
+    }
+
     pub fn open_exec_as<'a>(
         &self,
         cwd: impl Into<PathBase<'a>>,
@@ -2251,13 +2280,22 @@ impl Vfs {
     }
 
     fn finish_open(&self, resolved: ResolvedNode, flags: OpenFlags) -> Arc<OpenFileDescription> {
+        self.finish_open_with_silent(resolved, flags, false)
+    }
+
+    fn finish_open_with_silent(
+        &self,
+        resolved: ResolvedNode,
+        flags: OpenFlags,
+        silent_inotify: bool,
+    ) -> Arc<OpenFileDescription> {
         self.ns
             .core
             .acquire_open_inode(resolved.mount.fs_key, resolved.meta.ino);
         let parent_entry = resolved
             .parent_ino
             .and_then(|p| leaf_name_from_path(&resolved.abs_path).map(|n| (p, n.to_string())));
-        if !flags.contains(OpenFlags::PATH) {
+        if !silent_inotify && !flags.contains(OpenFlags::PATH) {
             let parent_ref = parent_entry.as_ref().map(|(p, n)| (*p, n.as_str()));
             self.ns.core.notify_inode_and_parent(
                 resolved.mount.fs_key,
@@ -2275,6 +2313,7 @@ impl Vfs {
             flags,
             resolved.abs_path,
             parent_entry,
+            silent_inotify,
             &self.ns.core,
         ))
     }
@@ -3050,26 +3089,31 @@ impl Vfs {
             &new_name,
         )?;
         let fs_key = old_parent.mount.fs_key;
-        let is_dir = old_meta.kind == NodeKind::Directory;
-        let cookie = self.ns.core.inotify.alloc_cookie();
-        self.ns.core.inotify.notify(
-            (fs_key, old_parent.meta.ino),
-            IN_MOVED_FROM,
-            cookie,
-            &old_name,
-            is_dir,
-        );
-        self.ns.core.inotify.notify(
-            (fs_key, new_parent.meta.ino),
-            IN_MOVED_TO,
-            cookie,
-            &new_name,
-            is_dir,
-        );
-        self.ns
-            .core
-            .inotify
-            .notify((fs_key, old_meta.ino), IN_MOVE_SELF, 0, "", is_dir);
+        let same_inode = new_meta
+            .as_ref()
+            .is_some_and(|meta| meta.ino == old_meta.ino);
+        if !same_inode {
+            let is_dir = old_meta.kind == NodeKind::Directory;
+            let cookie = self.ns.core.inotify.alloc_cookie();
+            self.ns.core.inotify.notify(
+                (fs_key, old_parent.meta.ino),
+                IN_MOVED_FROM,
+                cookie,
+                &old_name,
+                is_dir,
+            );
+            self.ns.core.inotify.notify(
+                (fs_key, new_parent.meta.ino),
+                IN_MOVED_TO,
+                cookie,
+                &new_name,
+                is_dir,
+            );
+            self.ns
+                .core
+                .inotify
+                .notify((fs_key, old_meta.ino), IN_MOVE_SELF, 0, "", is_dir);
+        }
         if let Some((ino, requires_reap)) = replaced {
             self.ns
                 .core

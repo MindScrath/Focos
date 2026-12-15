@@ -68,19 +68,22 @@ impl Scheduler {
                 len
             }
             nr::EVENTFD2 => task.fds.eventfd(a as u32, b)?,
-            nr::INOTIFY_INIT1 => task.fds.inotify(a)?,
+            nr::INOTIFY_INIT1 => task
+                .fds
+                .inotify(volume.vfs.inotify_hub(), task.creds.euid, a)?,
             nr::INOTIFY_ADD_WATCH => {
                 use crate::fs::{
-                    IN_ADD_WATCH_VALID, IN_ALL_EVENTS, IN_DONT_FOLLOW, IN_MASK_ADD, IN_MASK_CREATE,
-                    IN_ONLYDIR, MAY_READ, OpenFlags,
+                    IN_ADD_WATCH_VALID, IN_DONT_FOLLOW, IN_MASK_ADD, IN_MASK_CREATE, IN_ONLYDIR,
+                    MAY_READ, OpenFlags, encode_sdev,
                 };
                 let mask = c as u32;
+                // Linux 仅要求 mask 含任一已知 ALL_INOTIFY_BITS 位（含控制标志位），未知位忽略。
                 if (mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0)
-                    || (mask & IN_ALL_EVENTS == 0)
-                    || (mask & !IN_ADD_WATCH_VALID != 0)
+                    || (mask & IN_ADD_WATCH_VALID == 0)
                 {
                     return Err(EINVAL);
                 }
+                let clean_mask = mask & IN_ADD_WATCH_VALID;
                 let file = task.fds.get(a)?;
                 if file.is_path_only() {
                     return Err(EBADF);
@@ -89,10 +92,10 @@ impl Scheduler {
                 let raw = task.memory.borrow().string(b, 4096)?;
                 let path = task.path(-100isize as usize, &raw)?;
                 let mut open_flags = OpenFlags::PATH;
-                if mask & IN_DONT_FOLLOW != 0 {
+                if clean_mask & IN_DONT_FOLLOW != 0 {
                     open_flags |= OpenFlags::NOFOLLOW;
                 }
-                if mask & IN_ONLYDIR != 0 {
+                if clean_mask & IN_ONLYDIR != 0 {
                     open_flags |= OpenFlags::DIRECTORY;
                 }
                 let creds = task.fs_creds();
@@ -107,10 +110,11 @@ impl Scheduler {
                     .check_access(&meta, MAY_READ)
                     .map_err(FsError::to_errno)?;
                 let key = desc.identity();
+                let sdev = encode_sdev(meta.dev);
                 volume
                     .vfs
                     .inotify_hub()
-                    .add_watch(&inst, key, mask)
+                    .add_watch(&inst, key, sdev, clean_mask)
                     .map_err(FsError::to_errno)? as usize
             }
             nr::INOTIFY_RM_WATCH => {
@@ -472,13 +476,9 @@ impl Scheduler {
                 }
                 let path = task.path(-100isize as usize, &task.memory.borrow().string(a, 4096)?)?;
                 let node = match self.with_proc_view(task, || {
-                    volume.open_at_as_fs_err(
-                        path.base(),
-                        &path.name,
-                        OpenFlags::WRONLY,
-                        0,
-                        &task.fs_creds(),
-                    )
+                    volume
+                        .vfs
+                        .open_for_truncate_as(path.base(), &path.name, &task.fs_creds())
                 }) {
                     Ok(node) => node,
                     Err(FsError::ExternalFd(pid, target_fd)) => {
@@ -568,6 +568,7 @@ impl Scheduler {
                     }
                     modified = true;
                 }
+                node.notify_modify();
                 if modified {
                     node.clear_suid_sgid_if_unprivileged(&task.fs_creds())
                         .map_err(FsError::to_errno)?;
@@ -4181,7 +4182,14 @@ fn pio(
             })();
             let got = match op {
                 Ok(n) => n,
-                Err(_) if done > 0 => return Ok(Action::Return(done)),
+                Err(_) if done > 0 => {
+                    if write {
+                        node.notify_modify();
+                    } else {
+                        node.notify_access();
+                    }
+                    return Ok(Action::Return(done));
+                }
                 Err(e) => return Err(e),
             };
             if write && done == 0 && got != 0 {
@@ -4191,9 +4199,23 @@ fn pio(
             done += got;
             offset = offset.saturating_add(got as u64);
             if got < n {
+                if done > 0 {
+                    if write {
+                        node.notify_modify();
+                    } else {
+                        node.notify_access();
+                    }
+                }
                 return Ok(Action::Return(done));
             }
             pos += got;
+        }
+    }
+    if done > 0 {
+        if write {
+            node.notify_modify();
+        } else {
+            node.notify_access();
         }
     }
     Ok(Action::Return(done))
@@ -6202,6 +6224,14 @@ fn copy_between_fds(
             break;
         }
     }
+    if total > 0 {
+        src_node.notify_access();
+        if off_out.is_some()
+            && let Ok(dst_node) = dst.node()
+        {
+            dst_node.notify_modify();
+        }
+    }
     if let Some(off) = off_in {
         mem.write(off_in_ptr, &(off as i64).to_le_bytes())?;
     }
@@ -6608,13 +6638,24 @@ fn handle_splice(
             break;
         }
     }
-    if total > 0
-        && let Ok(dst_node) = dst.node()
-        && dst_node.kind() == NodeKind::RegularFile
-    {
-        dst_node
-            .clear_suid_sgid_if_unprivileged(&task.fs_creds())
-            .map_err(FsError::to_errno)?;
+    if total > 0 {
+        if off_in.is_some()
+            && let Ok(src_node) = src.node()
+        {
+            src_node.notify_access();
+        }
+        if off_out.is_some()
+            && let Ok(dst_node) = dst.node()
+        {
+            dst_node.notify_modify();
+        }
+        if let Ok(dst_node) = dst.node()
+            && dst_node.kind() == NodeKind::RegularFile
+        {
+            dst_node
+                .clear_suid_sgid_if_unprivileged(&task.fs_creds())
+                .map_err(FsError::to_errno)?;
+        }
     }
     if let Some(off) = off_in {
         task.memory

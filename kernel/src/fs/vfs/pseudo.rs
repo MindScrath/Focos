@@ -1521,9 +1521,7 @@ impl Filesystem for ProcFs {
             PROC_SELF_MAPS_INO
             | PROC_SELF_PAGEMAP_INO
             | PROC_SELF_FD_INO
-            | PROC_SELF_FDINFO_INO => {
-                self.provider.check_pid_ptrace_read(None)
-            }
+            | PROC_SELF_FDINFO_INO => self.provider.check_pid_ptrace_read(None),
             ino if (PROC_PID_MAPS_BASE + 1..=PROC_PID_MAPS_BASE + PROC_PID_LIMIT)
                 .contains(&ino) =>
             {

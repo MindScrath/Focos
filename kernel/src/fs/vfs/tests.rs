@@ -1958,26 +1958,29 @@ fn inotify_tracks_create_modify_rename_delete_oneshot_and_unmount() {
     use super::{
         Filesystem, IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF,
         IN_IGNORED, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM,
-        IN_MOVED_TO, IN_ONESHOT, IN_OPEN, IN_UNMOUNT, InotifyEventHeader, InotifyInstance,
+        IN_MOVED_TO, IN_ONESHOT, IN_OPEN, IN_UNMOUNT, InotifyEventHeader, encode_sdev,
     };
 
     let root_fs = tmpfs(1);
     let vfs = Vfs::new(root_fs.clone());
     vfs.mkdir("/", "/watch", 0o755).unwrap();
     let dir = vfs.open("/", "/watch", OpenFlags::PATH, 0).unwrap();
-    let inst = InotifyInstance::new();
+    let dir_sdev = encode_sdev(dir.stat().unwrap().dev);
     let hub = vfs.inotify_hub();
+    let inst = hub.create_instance(0).unwrap();
 
-    let wd = hub.add_watch(&inst, dir.identity(), IN_ALL_EVENTS).unwrap();
+    let wd = hub
+        .add_watch(&inst, dir.identity(), dir_sdev, IN_ALL_EVENTS)
+        .unwrap();
     assert!(wd > 0);
     // IN_MASK_CREATE 对已监听 inode 返回 AlreadyExists。
     assert_eq!(
-        hub.add_watch(&inst, dir.identity(), IN_CREATE | IN_MASK_CREATE),
+        hub.add_watch(&inst, dir.identity(), dir_sdev, IN_CREATE | IN_MASK_CREATE),
         Err(FsError::AlreadyExists)
     );
     // IN_MASK_ADD 返回同一个 wd。
     assert_eq!(
-        hub.add_watch(&inst, dir.identity(), IN_CREATE | IN_MASK_ADD)
+        hub.add_watch(&inst, dir.identity(), dir_sdev, IN_CREATE | IN_MASK_ADD)
             .unwrap(),
         wd
     );
@@ -1997,8 +2000,9 @@ fn inotify_tracks_create_modify_rename_delete_oneshot_and_unmount() {
         assert_eq!(f.write(b"world").unwrap(), 5);
     }
 
-    // 重命名产生同 cookie 的 IN_MOVED_FROM / IN_MOVED_TO，删除产生 IN_DELETE。
+    // 重命名产生同 cookie 的 IN_MOVED_FROM / IN_MOVED_TO；同 inode 无操作 rename 不发事件；删除产生 IN_DELETE。
     vfs.rename("/", "/watch/a.txt", "/watch/b.txt").unwrap();
+    vfs.rename("/", "/watch/b.txt", "/watch/b.txt").unwrap();
     vfs.unlink("/", "/watch/b.txt").unwrap();
 
     // 过小缓冲区返回 InvalidInput 且不丢弃队首事件。
@@ -2038,7 +2042,7 @@ fn inotify_tracks_create_modify_rename_delete_oneshot_and_unmount() {
     vfs.mkdir("/", "/one", 0o755).unwrap();
     let one = vfs.open("/", "/one", OpenFlags::PATH, 0).unwrap();
     let wd_one = hub
-        .add_watch(&inst, one.identity(), IN_CREATE | IN_ONESHOT)
+        .add_watch(&inst, one.identity(), dir_sdev, IN_CREATE | IN_ONESHOT)
         .unwrap();
     let _ = vfs
         .open("/", "/one/x", OpenFlags::CREAT | OpenFlags::RDWR, 0o644)
@@ -2052,8 +2056,14 @@ fn inotify_tracks_create_modify_rename_delete_oneshot_and_unmount() {
     let sub_fs = tmpfs(2);
     vfs.mount("/sub", sub_fs).unwrap();
     let sub_root = vfs.open("/", "/sub", OpenFlags::PATH, 0).unwrap();
+    let sub_sdev = encode_sdev(sub_root.stat().unwrap().dev);
     let wd_sub = hub
-        .add_watch(&inst, sub_root.identity(), IN_MOVE_SELF | IN_DELETE_SELF)
+        .add_watch(
+            &inst,
+            sub_root.identity(),
+            sub_sdev,
+            IN_MOVE_SELF | IN_DELETE_SELF,
+        )
         .unwrap();
     drop(sub_root);
     vfs.umount("/sub").unwrap();
@@ -2072,6 +2082,7 @@ fn inotify_tracks_create_modify_rename_delete_oneshot_and_unmount() {
     assert_eq!(sub_masks, alloc::vec![IN_UNMOUNT, IN_IGNORED]);
 
     hub.remove_watch(&inst, wd).unwrap();
+    drop(inst);
     drop(dir);
     vfs.sync_all().unwrap();
     root_fs.unmount().unwrap();

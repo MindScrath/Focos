@@ -48,11 +48,13 @@ pub struct OpenFileDescription {
     offset: Mutex<u64>,
     path_hint: String,
     parent_entry: Option<(u64, String)>,
+    silent_inotify: bool,
     // 历史 fd 让核心活到 mount 完成注销和 inode 回收。
     pub(super) core: Arc<SharedVfsCore>,
 }
 
 impl OpenFileDescription {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mount: Arc<Mount>,
         ino: u64,
@@ -60,6 +62,7 @@ impl OpenFileDescription {
         flags: OpenFlags,
         path_hint: String,
         parent_entry: Option<(u64, String)>,
+        silent_inotify: bool,
         core: &Arc<SharedVfsCore>,
     ) -> Self {
         if !flags.contains(OpenFlags::PATH)
@@ -76,8 +79,17 @@ impl OpenFileDescription {
             offset: Mutex::new(0),
             path_hint,
             parent_entry,
+            silent_inotify,
             core: core.clone(),
         }
+    }
+
+    pub fn notify_access(&self) {
+        self.notify_self_and_parent(IN_ACCESS);
+    }
+
+    pub fn notify_modify(&self) {
+        self.notify_self_and_parent(IN_MODIFY);
     }
 
     fn notify_self_and_parent(&self, mask: u32) {
@@ -114,6 +126,7 @@ impl OpenFileDescription {
             offset: Mutex::new(self.offset()),
             path_hint: self.path_hint.clone(),
             parent_entry: self.parent_entry.clone(),
+            silent_inotify: self.silent_inotify,
             core: self.core.clone(),
         })
     }
@@ -499,7 +512,7 @@ impl OpenFileDescription {
 
 impl Drop for OpenFileDescription {
     fn drop(&mut self) {
-        if !self.flags.contains(OpenFlags::PATH) {
+        if !self.silent_inotify && !self.flags.contains(OpenFlags::PATH) {
             let mask = if self.writable() {
                 IN_CLOSE_WRITE
             } else {

@@ -4,7 +4,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::fs::error::FsError;
@@ -137,9 +137,17 @@ impl QueuedEvent {
     }
 }
 
+/// 将 VFS `st_dev` 编码为 Linux `/proc/<pid>/fdinfo/<fd>` 的内核 `MKDEV`（`new_encode_dev`）格式。
+pub fn encode_sdev(dev: u64) -> u32 {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000);
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
+    (((major as u32) & 0xfff) << 20) | ((minor as u32) & 0xfffff)
+}
+
 #[derive(Clone, Copy)]
 struct WatchEntry {
     key: InotifyKey,
+    sdev: u32,
     mask: u32,
 }
 
@@ -155,26 +163,14 @@ struct InotifyState {
 /// 单个 `inotify` 实例句柄（对应一个 `inotify_init1` 返回的匿名 fd）。
 pub struct InotifyInstance {
     ino: u64,
+    owner_uid: u32,
+    hub: Weak<InotifyHub>,
     state: Mutex<InotifyState>,
 }
 
 static NEXT_INOTIFY_INO: AtomicU64 = AtomicU64::new(1);
 
 impl InotifyInstance {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            ino: NEXT_INOTIFY_INO.fetch_add(1, Ordering::Relaxed),
-            state: Mutex::new(InotifyState {
-                next_wd: 1,
-                watches: BTreeMap::new(),
-                by_key: BTreeMap::new(),
-                events: VecDeque::new(),
-                queued_bytes: 0,
-                read_gen: 0,
-            }),
-        })
-    }
-
     pub fn ino(&self) -> u64 {
         self.ino
     }
@@ -197,14 +193,11 @@ impl InotifyInstance {
         let st = self.state.lock();
         let mut out = String::new();
         for (&wd, entry) in &st.watches {
-            let (fs_key, ino) = entry.key;
+            let (_, ino) = entry.key;
             let _ = writeln!(
                 out,
                 "inotify wd:{:x} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0 fhandle-bytes:0 fhandle-type:0 f_handle:",
-                wd,
-                ino,
-                fs_key & 0xffff_ffff,
-                entry.mask
+                wd, ino, entry.sdev, entry.mask
             );
         }
         out
@@ -271,7 +264,13 @@ impl InotifyInstance {
     }
 
     /// 添加或更新对 `key` 的监听；返回 `(wd, 是否新注册到 Hub)`。
-    fn add_watch_local(&self, key: InotifyKey, mask: u32) -> Result<(i32, bool), FsError> {
+    fn add_watch_local(
+        &self,
+        key: InotifyKey,
+        sdev: u32,
+        mask: u32,
+        reserve_user_watch: impl FnOnce() -> Result<(), FsError>,
+    ) -> Result<(i32, bool), FsError> {
         let mut st = self.state.lock();
         let store_mask = mask & (IN_ALL_EVENTS | IN_EXCL_UNLINK | IN_ONESHOT);
         if let Some(&wd) = st.by_key.get(&key) {
@@ -279,6 +278,7 @@ impl InotifyInstance {
                 return Err(FsError::AlreadyExists);
             }
             if let Some(entry) = st.watches.get_mut(&wd) {
+                entry.sdev = sdev;
                 if mask & IN_MASK_ADD != 0 {
                     entry.mask |= store_mask;
                 } else {
@@ -287,9 +287,7 @@ impl InotifyInstance {
             }
             return Ok((wd, false));
         }
-        if st.watches.len() >= INOTIFY_MAX_USER_WATCHES {
-            return Err(FsError::NoSpace);
-        }
+        reserve_user_watch()?;
         let mut wd = st.next_wd;
         let mut tries = 0usize;
         while wd <= 0 || st.watches.contains_key(&wd) {
@@ -304,6 +302,7 @@ impl InotifyInstance {
             wd,
             WatchEntry {
                 key,
+                sdev,
                 mask: store_mask,
             },
         );
@@ -392,9 +391,32 @@ impl InotifyInstance {
     }
 }
 
+impl Drop for InotifyInstance {
+    fn drop(&mut self) {
+        let keys: Vec<InotifyKey> = {
+            let mut st = self.state.lock();
+            let ks: Vec<InotifyKey> = st.by_key.keys().copied().collect();
+            st.watches.clear();
+            st.by_key.clear();
+            ks
+        };
+        if let Some(hub) = self.hub.upgrade() {
+            hub.on_instance_drop(self.owner_uid, &keys);
+        }
+    }
+}
+
+#[derive(Default)]
+struct InotifyLimits {
+    user_instances: BTreeMap<u32, usize>,
+    user_watches: BTreeMap<u32, usize>,
+}
+
 /// 挂在 `SharedVfsCore` 上的全局 `inotify` 事件分发中心（按 `(fs_key, ino)` 路由）。
 pub struct InotifyHub {
     watchers: Mutex<BTreeMap<InotifyKey, Vec<Weak<InotifyInstance>>>>,
+    limits: Mutex<InotifyLimits>,
+    active_watches: AtomicUsize,
     next_cookie: AtomicU32,
 }
 
@@ -408,7 +430,73 @@ impl InotifyHub {
     pub fn new() -> Self {
         Self {
             watchers: Mutex::new(BTreeMap::new()),
+            limits: Mutex::new(InotifyLimits::default()),
+            active_watches: AtomicUsize::new(0),
             next_cookie: AtomicU32::new(1),
+        }
+    }
+
+    pub fn create_instance(
+        self: &Arc<Self>,
+        owner_uid: u32,
+    ) -> Result<Arc<InotifyInstance>, FsError> {
+        {
+            let mut lim = self.limits.lock();
+            let count = lim.user_instances.entry(owner_uid).or_insert(0);
+            if *count >= INOTIFY_MAX_USER_INSTANCES {
+                return Err(FsError::TooManyOpenFiles);
+            }
+            *count += 1;
+        }
+        Ok(Arc::new(InotifyInstance {
+            ino: NEXT_INOTIFY_INO.fetch_add(1, Ordering::Relaxed),
+            owner_uid,
+            hub: Arc::downgrade(self),
+            state: Mutex::new(InotifyState {
+                next_wd: 1,
+                watches: BTreeMap::new(),
+                by_key: BTreeMap::new(),
+                events: VecDeque::new(),
+                queued_bytes: 0,
+                read_gen: 0,
+            }),
+        }))
+    }
+
+    fn release_user_watches(&self, uid: u32, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.active_watches.fetch_sub(count, Ordering::Relaxed);
+        let mut lim = self.limits.lock();
+        if let Some(cur) = lim.user_watches.get_mut(&uid) {
+            *cur = cur.saturating_sub(count);
+            if *cur == 0 {
+                lim.user_watches.remove(&uid);
+            }
+        }
+    }
+
+    fn on_instance_drop(&self, owner_uid: u32, keys: &[InotifyKey]) {
+        if !keys.is_empty() {
+            let mut map = self.watchers.lock();
+            for key in keys {
+                if let Some(list) = map.get_mut(key) {
+                    list.retain(|w| w.strong_count() > 0);
+                    if list.is_empty() {
+                        map.remove(key);
+                    }
+                }
+            }
+            drop(map);
+            self.release_user_watches(owner_uid, keys.len());
+        }
+        let mut lim = self.limits.lock();
+        if let Some(cur) = lim.user_instances.get_mut(&owner_uid) {
+            *cur = cur.saturating_sub(1);
+            if *cur == 0 {
+                lim.user_instances.remove(&owner_uid);
+            }
         }
     }
 
@@ -425,9 +513,31 @@ impl InotifyHub {
         &self,
         instance: &Arc<InotifyInstance>,
         key: InotifyKey,
+        sdev: u32,
         mask: u32,
     ) -> Result<i32, FsError> {
-        let (wd, is_new) = instance.add_watch_local(key, mask)?;
+        let uid = instance.owner_uid;
+        let mut reserved = false;
+        let res = instance.add_watch_local(key, sdev, mask, || {
+            let mut lim = self.limits.lock();
+            let count = lim.user_watches.entry(uid).or_insert(0);
+            if *count >= INOTIFY_MAX_USER_WATCHES {
+                return Err(FsError::NoSpace);
+            }
+            *count += 1;
+            self.active_watches.fetch_add(1, Ordering::Relaxed);
+            reserved = true;
+            Ok(())
+        });
+        let (wd, is_new) = match res {
+            Ok(v) => v,
+            Err(err) => {
+                if reserved {
+                    self.release_user_watches(uid, 1);
+                }
+                return Err(err);
+            }
+        };
         if is_new {
             let mut map = self.watchers.lock();
             let list = map.entry(key).or_default();
@@ -441,14 +551,17 @@ impl InotifyHub {
 
     pub fn remove_watch(&self, instance: &Arc<InotifyInstance>, wd: i32) -> Result<(), FsError> {
         let key = instance.remove_watch_local(wd)?;
-        let mut map = self.watchers.lock();
-        if let Some(list) = map.get_mut(&key) {
-            let target = Arc::downgrade(instance);
-            list.retain(|w| w.strong_count() > 0 && !w.ptr_eq(&target));
-            if list.is_empty() {
-                map.remove(&key);
+        {
+            let mut map = self.watchers.lock();
+            if let Some(list) = map.get_mut(&key) {
+                let target = Arc::downgrade(instance);
+                list.retain(|w| w.strong_count() > 0 && !w.ptr_eq(&target));
+                if list.is_empty() {
+                    map.remove(&key);
+                }
             }
         }
+        self.release_user_watches(instance.owner_uid, 1);
         Ok(())
     }
 
@@ -465,6 +578,9 @@ impl InotifyHub {
         is_dir: bool,
         unlinked_child: bool,
     ) {
+        if self.active_watches.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let targets: Vec<Arc<InotifyInstance>> = {
             let mut map = self.watchers.lock();
             let Some(list) = map.get_mut(&key) else {
@@ -484,25 +600,35 @@ impl InotifyHub {
             }
             alive
         };
-        let mut drop_refs: Vec<Weak<InotifyInstance>> = Vec::new();
+        let mut drop_refs: Vec<(Weak<InotifyInstance>, u32)> = Vec::new();
         for inst in &targets {
             if !inst.deliver(key, event_mask, cookie, name, is_dir, unlinked_child) {
-                drop_refs.push(Arc::downgrade(inst));
+                drop_refs.push((Arc::downgrade(inst), inst.owner_uid));
             }
         }
         if !drop_refs.is_empty() {
-            let mut map = self.watchers.lock();
-            if let Some(list) = map.get_mut(&key) {
-                list.retain(|w| w.strong_count() > 0 && !drop_refs.iter().any(|d| w.ptr_eq(d)));
-                if list.is_empty() {
-                    map.remove(&key);
+            {
+                let mut map = self.watchers.lock();
+                if let Some(list) = map.get_mut(&key) {
+                    list.retain(|w| {
+                        w.strong_count() > 0 && !drop_refs.iter().any(|(d, _)| w.ptr_eq(d))
+                    });
+                    if list.is_empty() {
+                        map.remove(&key);
+                    }
                 }
+            }
+            for (_, uid) in drop_refs {
+                self.release_user_watches(uid, 1);
             }
         }
     }
 
     /// 卸载某个 `fs_key` 时向该文件系统上全部 watch 发出 `IN_UNMOUNT` + `IN_IGNORED` 并清理。
     pub fn notify_unmount(&self, fs_key: usize) {
+        if self.active_watches.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let keys: Vec<InotifyKey> = {
             let map = self.watchers.lock();
             map.keys()

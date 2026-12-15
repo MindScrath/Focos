@@ -13228,6 +13228,72 @@ fn check_inotify() {
     assert_ne!(move_from_cookie, 0);
     assert_eq!(move_from_cookie, move_to_cookie);
 
+    // 验证 truncate(2) 仅发 IN_MODIFY（不发 IN_OPEN/IN_CLOSE_WRITE）、pwrite/pread 发 MODIFY/ACCESS，
+    // 且 inotify_add_watch 接受仅含标志位及忽略未知位。
+    const NR_TRUNCATE: usize = 45;
+    const NR_PREAD64: usize = 67;
+    const NR_PWRITE64: usize = 68;
+    const IN_ACCESS: u32 = 0x0000_0001;
+    const IN_ONLYDIR: u32 = 0x0100_0000;
+    let tf = c"/tmp/inotify_smoke/pio.txt";
+    let tfd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, tf.as_ptr() as usize, 0x42, 0o644, 0, 0],
+    );
+    assert!(tfd >= 0);
+    // 先排空创建/打开事件
+    let _ = call(NR_READ, ifd, evbuf.as_mut_ptr() as usize, evbuf.len());
+    assert_eq!(
+        syscall(
+            NR_PWRITE64,
+            [tfd as usize, b"abc".as_ptr() as usize, 3, 0, 0, 0]
+        ),
+        3
+    );
+    let mut rbuf = [0u8; 3];
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [tfd as usize, rbuf.as_mut_ptr() as usize, 3, 0, 0, 0]
+        ),
+        3
+    );
+    let got_pio = call(NR_READ, ifd, evbuf.as_mut_ptr() as usize, evbuf.len());
+    assert!(got_pio >= 16);
+    let mut pio_mask = 0u32;
+    let mut p = 0usize;
+    while p < got_pio as usize {
+        let ev = unsafe { core::ptr::read_unaligned(evbuf.as_ptr().add(p) as *const InotifyEvent) };
+        pio_mask |= ev.mask;
+        p += core::mem::size_of::<InotifyEvent>() + ev.len as usize;
+    }
+    assert_ne!(pio_mask & IN_MODIFY, 0);
+    assert_ne!(pio_mask & IN_ACCESS, 0);
+    assert_eq!(call(NR_CLOSE, tfd as usize, 0, 0), 0);
+    let _ = call(NR_READ, ifd, evbuf.as_mut_ptr() as usize, evbuf.len());
+    assert_eq!(call(NR_TRUNCATE, tf.as_ptr() as usize, 1, 0), 0);
+    let got_tr = call(NR_READ, ifd, evbuf.as_mut_ptr() as usize, evbuf.len());
+    assert!(got_tr >= 16);
+    let mut tr_mask = 0u32;
+    let mut p = 0usize;
+    while p < got_tr as usize {
+        let ev = unsafe { core::ptr::read_unaligned(evbuf.as_ptr().add(p) as *const InotifyEvent) };
+        tr_mask |= ev.mask;
+        p += core::mem::size_of::<InotifyEvent>() + ev.len as usize;
+    }
+    assert_ne!(tr_mask & IN_MODIFY, 0);
+    assert_eq!(tr_mask & (IN_OPEN | IN_CLOSE_WRITE), 0);
+    assert_eq!(call(NR_UNLINKAT, AT_FDCWD, tf.as_ptr() as usize, 0), 0);
+    assert_eq!(
+        call(
+            NR_INOTIFY_ADD_WATCH,
+            ifd,
+            dir.as_ptr() as usize,
+            (IN_ONLYDIR | 0x0001_0000) as usize
+        ),
+        wd
+    );
+
     assert_eq!(call(NR_INOTIFY_RM_WATCH, ifd, wd as usize, 0), 0);
     assert_eq!(call(NR_INOTIFY_RM_WATCH, ifd, wd as usize, 0), -22);
     assert_eq!(call(NR_CLOSE, ifd, 0, 0), 0);

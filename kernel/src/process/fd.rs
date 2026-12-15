@@ -2102,11 +2102,16 @@ impl Fds {
         self.add(file, 0, true)
     }
 
-    pub fn inotify(&mut self, flags: usize) -> Result<usize> {
+    pub fn inotify(
+        &mut self,
+        hub: &Arc<crate::fs::InotifyHub>,
+        owner_uid: u32,
+        flags: usize,
+    ) -> Result<usize> {
         if flags & !(NONBLOCK | CLOEXEC) != 0 {
             return Err(EINVAL);
         }
-        let inst = crate::fs::vfs::InotifyInstance::new();
+        let inst = hub.create_instance(owner_uid).map_err(FsError::to_errno)?;
         self.add(
             OpenFile::new(Kind::Inotify(inst), 0o600, flags & NONBLOCK),
             0,
