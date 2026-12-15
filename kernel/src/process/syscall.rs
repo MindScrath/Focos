@@ -352,8 +352,11 @@ impl Scheduler {
                             .sysv
                             .on_undo_exit(*task.sem_undo_id, task.tgid);
                     }
-                    let next_id = self.next_pid;
-                    self.next_pid = self.next_pid.wrapping_add(1).max(2);
+                    // 使用独立高位计数器，避免消耗 PID 空间或与 fork 的 PID 号冲突。
+                    static NEXT_UNSHARE_UNDO_ID: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(1 << 40);
+                    let next_id =
+                        NEXT_UNSHARE_UNDO_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     task.sem_undo_id = Rc::new(next_id);
                 }
                 if new_ipc_ns {

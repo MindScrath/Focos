@@ -364,7 +364,13 @@ impl ShmTable {
         Self::release_detached(&items, pid);
     }
 
-    pub fn clear_all(&self) {
-        self.inner.borrow_mut().segments.clear();
+    /// 命名空间销毁时对齐 Linux `shm_destroy_orphaned`：立即释放无附着的段，
+    /// 其余段标记为待删除，最后一次 `shmdt` 后回收。
+    pub fn destroy_orphaned(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.segments.retain(|_, seg| seg.nattach != 0);
+        for seg in inner.segments.values_mut() {
+            seg.marked_remove = true;
+        }
     }
 }

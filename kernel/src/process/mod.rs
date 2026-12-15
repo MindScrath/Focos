@@ -243,9 +243,8 @@ struct IpcNamespace {
 
 impl Drop for IpcNamespace {
     fn drop(&mut self) {
-        if Rc::strong_count(&self.shm) == 1 {
-            self.shm.clear_all();
-        }
+        // 仍被外部映射持有的段只标记待删除，不再整体跳过清理。
+        self.shm.destroy_orphaned();
     }
 }
 
