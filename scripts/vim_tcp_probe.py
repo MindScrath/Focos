@@ -1,82 +1,238 @@
 """用本机 TCP 串口驱动客体里的完整 Vim，验证保存与 make 增量闭环。
 
-两台机器上的差异：Windows 管道接 `-serial stdio` 时，宿主侧的 raw 读取收不齐
-`iFOCOS-VIM` / `0x1b` / `:wq\\r` 三批字节，Vim 会卡住；改成宿主只监听
+两台机器上的差异：**Windows 上**用管道接 `-serial stdio` 时，宿主侧的 raw 读取
+收不齐 `iFOCOS-VIM` / `0x1b` / `:wq\\r` 三批字节，Vim 会卡住；改成宿主只监听
 127.0.0.1 的临时端口、QEMU 用 `-serial tcp:` 连过来之后就稳定了。TCP 只承载
 串口，客体仍然走 UART 与 TTY。
 
-用法（在仓库根目录、已构建内核的前提下）：
+用法（在仓库根目录、按 `docs/reference/tools-baseline.md` 构建好内核的前提下）：
 
     python -B scripts/vim_tcp_probe.py --mode p0
     python -B scripts/vim_tcp_probe.py --mode p1
 
-`p0` 验证完整 Vim 的成批输入、保存、重开与独立预期比对；`p1` 在 `p0` 的基础上
-用同一个 Vim 改 `b.c`（9 → 11），核对只重编 `b.c`、`make clean` 与重建。
-原始串口写到 `../work/tools-25/tcp-<mode>-<时间戳>/console.log`。
+脚本自己生成工程盘（`a.c`/`b.c`/`Makefile`，含真实制表符，tar 补齐到 4096
+字节），不用本机现成文件；自己起 QEMU（双盘、`-snapshot`、`root=/dev/vda
+init=/bin/sh cwd=/root`）；原始串口、QEMU stderr 和工程盘都落在
+`../work/tools-25/tcp-<mode>-<时间戳>/`。
+
+断言按**整行**比对，不按子串：`RUN11=11` 不会匹配到 `RUN11=110`；增量、清理、
+重建三段分别要求命令**恰好**是预期的那几条（增量里少了链接或少编 `b.c` 都会失败）。
+`BEFORE=0` 只是 `stty -a > before.txt` 成功；`AFTER=0` 是退出 Vim 后再取一份
+`stty -a`，`cmp` 两份快照相等——它证明终端状态恢复，不是某个命令的退出码。
 """
 import argparse
+import hashlib
+import io
 import pathlib
 import re
 import socket
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 
 KERNEL = "target/riscv64gc-unknown-none-elf/release/focos-kernel"
-PROJ = "../work/tools-25/proj.tar"
 TOOLS = "../inputs/alpine-tools-rv64.img"
+OUT_ROOT = "../work/tools-25"
+
+NL, TAB = chr(10), chr(9)
+
+MAKEFILE = NL.join([
+    "app: a.o b.o",
+    TAB + "cc -o app a.o b.o",
+    "a.o: a.c",
+    TAB + "cc -c a.c",
+    "b.o: b.c",
+    TAB + "cc -c b.c",
+    "clean:",
+    TAB + "rm -f app a.o b.o",
+]) + NL
+A_C = "int b(void);" + NL + "int main(void){return b();}" + NL
+B_C = "int b(void){return 9;}" + NL
 
 P0_CMD = (
     "export TERM=vt100; "
-    "tty; echo TTY=$?; command -v vim; vim --version > ver.txt; head -2 ver.txt; "
-    "stty -a > stty.txt; head -3 stty.txt; "
-    "echo BEFORE=$?; "
+    "tty; echo TTY=$?; "
+    "command -v vim; vim --version > ver.txt; head -2 ver.txt; "
+    "stty -a > before.txt; echo BEFORE=$?; "
+    "head -1 before.txt; "
+    "echo VIM_START; "
     "vim -Nu NONE -i NONE -n edit.txt; echo VIM=$?; "
     "vim -Nu NONE -i NONE -n -c 'wq copy.txt' edit.txt; echo REOPEN=$?; "
-    "echo FOCOS-VIM > expect; cmp expect edit.txt; echo ORIGINAL=$?; "
+    "echo FOCOS-VIM > expect; "
+    "cmp expect edit.txt; echo ORIGINAL=$?; "
     "cmp expect copy.txt; echo COPY=$?; "
     "od -An -tx1 copy.txt; "
-    "head -1 stty.txt; echo AFTER=$?; "
+    "stty -a > after.txt; cmp before.txt after.txt; echo AFTER=$?; "
     "echo DONE"
 )
 
 P1_CMD = (
     "mkdir -p /work && tar xf /dev/vdb -C /work && cd /work && "
+    # 快照放 /root，别落进工程目录，否则 clean 后的 ls 会多出文件
+    "stty -a > /root/before.txt; echo BEFORE=$?; "
     "make; echo FULL=$?; ./app; echo RUN9=$?; "
     "sleep 1; export TERM=vt100; "
     "vim -Nu NONE -i NONE -n b.c; echo VIMB=$?; "
     "make; echo INC=$?; ./app; echo RUN11=$?; "
     "make clean; echo CLEAN=$?; ls; "
     "make; echo REBUILD=$?; ./app; echo RUN11B=$?; "
+    "stty -a > /root/after.txt; cmp /root/before.txt /root/after.txt; echo AFTER=$?; "
     "echo DONE"
 )
 
+# 各构建步骤在串口上必须恰好出现的命令行
+FULL_CMDS = ["cc -c a.c", "cc -c b.c", "cc -o app a.o b.o"]
+INC_CMDS = ["cc -c b.c", "cc -o app a.o b.o"]
+REBUILD_CMDS = ["cc -c a.c", "cc -c b.c", "cc -o app a.o b.o"]
 
-def run(mode: str, out: pathlib.Path) -> tuple[bytes, int]:
-    """起 QEMU、按批输入、收齐串口。返回 (原始字节, qemu 返回码)。"""
+
+def build_project(path: pathlib.Path) -> str:
+    """写出工程盘 proj.tar（USTAR，补齐到 4 KiB），返回 SHA-256。"""
+    files = {"a.c": A_C, "b.c": B_C, "Makefile": MAKEFILE}
+    with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as archive:
+        for name, text in files.items():
+            data = text.encode("utf-8")
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    with path.open("ab") as handle:
+        handle.write(b"\0" * (-handle.tell() % 4096))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def plain(raw: bytes) -> str:
+    """去掉 ANSI 序列和回车，便于按行断言。"""
+    return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\r", b"", raw).decode(
+        "utf-8", "replace")
+
+
+def _lines(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines()]
+
+
+def _first(lines: list[str], target: str) -> int | None:
+    return lines.index(target) if target in lines else None
+
+
+def _between(lines: list[str], start: int, end: int) -> list[str]:
+    return [line for line in lines[start + 1:end] if line]
+
+
+def _expect_lines(bad: list[str], label: str, got: list[str], want: list[str]) -> None:
+    if sorted(got) != sorted(want):
+        bad.append(f"{label}: 命令应为 {sorted(want)}，实际 {sorted(got)}")
+
+
+def check_p0(text: str) -> list[str]:
+    """P0：成批输入、保存、重开、独立预期比对、终端状态恢复。"""
+    lines = _lines(text)
+    bad: list[str] = []
+    for need in ("TTY=0", "BEFORE=0", "VIM=0", "REOPEN=0", "ORIGINAL=0",
+                 "COPY=0", "AFTER=0"):
+        if need not in lines:
+            bad.append(f"缺少整行 {need}")
+    if "46 4f 43 4f 53 2d 56 49 4d 0a" not in lines:
+        bad.append("副本十六进制不是整行 46 4f 43 4f 53 2d 56 49 4d 0a")
+    if "speed 115200 baud; rows 24; columns 80" not in text:
+        bad.append("stty -a 首行未见 115200 / 24x80")
+    if "VIM - Vi IMproved 9.1" not in text:
+        bad.append("未见 Vim 9.1 版本行")
+    return bad
+
+
+def check_p1(text: str) -> list[str]:
+    """P1：全量 → Vim 改 b.c → 增量只重编 b.c → clean → 重建。"""
+    lines = _lines(text)
+    bad: list[str] = []
+    idx: dict[str, int] = {}
+    for need in ("BEFORE=0", "FULL=0", "RUN9=9", "VIMB=0", "INC=0", "RUN11=11",
+                 "CLEAN=0", "REBUILD=0", "RUN11B=11", "AFTER=0"):
+        pos = _first(lines, need)
+        if pos is None:
+            bad.append(f"缺少整行 {need}")
+        else:
+            idx[need] = pos
+    if bad:
+        return bad
+
+    _expect_lines(bad, "全量构建", _between(lines, idx["BEFORE=0"], idx["FULL=0"]),
+                  FULL_CMDS)
+    _expect_lines(bad, "增量构建", _between(lines, idx["VIMB=0"], idx["INC=0"]),
+                  INC_CMDS)
+    _expect_lines(bad, "clean", _between(lines, idx["RUN11=11"], idx["CLEAN=0"]),
+                  ["rm -f app a.o b.o"])
+
+    # clean 之后的 ls 行：只能有 Makefile、a.c、b.c
+    ls_line = ""
+    for line in lines[idx["CLEAN=0"] + 1: idx["REBUILD=0"]]:
+        if set(line.split()) == {"Makefile", "a.c", "b.c"}:
+            ls_line = line
+            break
+    if not ls_line:
+        bad.append("clean 后 ls 未显示只剩 Makefile / a.c / b.c")
+        return bad
+    ls_pos = lines.index(ls_line)
+    _expect_lines(bad, "重建", _between(lines, ls_pos, idx["REBUILD=0"]),
+                  REBUILD_CMDS)
+    return bad
+
+
+def run(mode: str, out: pathlib.Path) -> tuple[bytes, int, list[str]]:
+    """起 QEMU、按批输入、收齐串口。返回 (原始字节, qemu 返回码, 问题列表)。"""
+    problems: list[str] = []
+    proj = out / "proj.tar"
+    proj_sha = build_project(proj)
+    print(f"proj.tar {proj} sha256={proj_sha}", flush=True)
+
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen()
+    server.settimeout(1.0)
     port = server.getsockname()[1]
-    cmd = P0_CMD if mode == "p0" else P1_CMD
 
+    err_path = out / "qemu.err"
+    err_file = err_path.open("wb")
+    cmd = P0_CMD if mode == "p0" else P1_CMD
     proc = subprocess.Popen(
         [
             "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
             "-m", "1G", "-smp", "1", "-display", "none", "-monitor", "none",
             "-no-reboot", "-snapshot", "-serial", f"tcp:127.0.0.1:{port}",
-            "-drive", f"file={PROJ},format=raw,if=none,id=extra,snapshot=on",
+            "-drive", f"file={proj},format=raw,if=none,id=extra,snapshot=on",
             "-device", "virtio-blk-device,drive=extra",
             "-drive", f"file={TOOLS},format=raw,if=none,id=root,snapshot=on",
             "-device", "virtio-blk-device,drive=root",
             "-kernel", KERNEL,
             "-append", f'root=/dev/vda init=/bin/sh cwd=/root -- -c "{cmd}"',
         ],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_file,
     )
 
-    console, _ = server.accept()
+    # 等 QEMU 连回来；QEMU 自己先退出（路径错、参数错）要立刻报，不能死等 accept
+    deadline = time.time() + 30
+    console = None
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            problems.append(f"QEMU 提前退出，返回码 {proc.returncode}，见 {err_path}")
+            break
+        try:
+            console, _ = server.accept()
+            break
+        except socket.timeout:
+            continue
+    if console is None:
+        if not problems:
+            problems.append(f"30 秒内 QEMU 未连回串口，见 {err_path}")
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        err_file.close()
+        server.close()
+        (out / "console.log").write_bytes(b"")
+        return b"", proc.returncode or -1, problems
+
     console.settimeout(0.2)
     buf = bytearray()
     done = threading.Event()
@@ -93,39 +249,44 @@ def run(mode: str, out: pathlib.Path) -> tuple[bytes, int]:
             if not data:
                 return
             buf.extend(data)
-            if b"DONE" in buf:
+            if b"\r\nDONE\r\n" in buf or b"\nDONE\r\n" in buf:
                 done.set()
 
     threading.Thread(target=pump, daemon=True).start()
 
-    def wait_for(pattern: bytes, timeout: float) -> bool:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if pattern in buf:
+    def wait_after(marker: bytes, pattern: bytes, timeout: float) -> bool:
+        """从 marker 之后找 pattern，避免被启动日志里的同名文本提前满足。"""
+        end = time.time() + timeout
+        base = -1
+        while time.time() < end:
+            if proc.poll() is not None and not buf:
+                return False
+            if base == -1:
+                base = buf.find(marker)
+            elif base >= 0 and pattern in buf[base + len(marker):]:
                 return True
             time.sleep(0.05)
         return False
 
     if mode == "p0":
-        # 等 Vim 把 edit.txt 画出来（文件名 + 成屏 ~）再发三批
-        ready = wait_for(b"edit.txt", 60) and wait_for(b"~", 60)
-        time.sleep(1.0)
+        ready = wait_after(b"VIM_START", b"~", 60)
         batches = [(b"iFOCOS-VIM", 2.0), (b"\x1b", 1.5), (b":wq\r", 2.0)]
     else:
-        ready = wait_for(b"RUN9=9", 90) and wait_for(b"b.c", 60) and wait_for(b"~", 60)
-        time.sleep(1.0)
-        # 完整 Vim 里把 b.c 的 9 改成 11，然后保存退出
+        ready = wait_after(b"RUN9=9", b"~", 90)
         batches = [(b":s/9/11/\r:wq\r", 2.0)]
 
     if ready:
+        time.sleep(1.0)
         for payload, pause in batches:
             console.sendall(payload)
             print(f"send {payload!r}", flush=True)
             time.sleep(pause)
     else:
-        print("warning: 界面未在超时内就绪", flush=True)
+        problems.append("界面未在超时内就绪")
 
     done.wait(180)
+    if not done.is_set():
+        problems.append("180 秒内未看到 DONE")
     try:
         proc.wait(timeout=15)
     except subprocess.TimeoutExpired:
@@ -134,37 +295,9 @@ def run(mode: str, out: pathlib.Path) -> tuple[bytes, int]:
     time.sleep(0.3)
     console.close()
     server.close()
+    err_file.close()
     (out / "console.log").write_bytes(bytes(buf))
-    return bytes(buf), proc.returncode
-
-
-def plain(raw: bytes) -> str:
-    """去掉 ANSI 序列和回车，便于按行断言。"""
-    return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\r", b"", raw).decode(
-        "utf-8", "replace")
-
-
-def check_p0(text: str, raw: bytes) -> list[str]:
-    bad = [f"{k} 不为 0" for k in
-           ("TTY=0", "BEFORE=0", "VIM=0", "REOPEN=0", "ORIGINAL=0", "COPY=0", "AFTER=0")
-           if k not in text]
-    if "46 4f 43 4f 53 2d 56 49 4d 0a" not in text:
-        bad.append("副本十六进制不是 FOCOS-VIM + LF")
-    return bad
-
-
-def check_p1(text: str, raw: bytes) -> list[str]:
-    bad = [f"{k} 不符" for k in
-           ("FULL=0", "RUN9=9", "VIMB=0", "INC=0", "RUN11=11",
-            "CLEAN=0", "REBUILD=0", "RUN11B=11")
-           if k not in text]
-    # 增量构建只应重编 b.c：最后一次链接前不能出现 a.c 的编译
-    inc = text.split("VIMB=0", 1)[-1].split("CLEAN=0", 1)[0]
-    if "cc -c b.c" not in inc:
-        bad.append("增量没有重编 b.c")
-    if "cc -c a.c" in inc:
-        bad.append("增量把 a.c 也重编了")
-    return bad
+    return bytes(buf), proc.returncode, problems
 
 
 def main() -> int:
@@ -172,20 +305,21 @@ def main() -> int:
     parser.add_argument("--mode", choices=("p0", "p1"), default="p0")
     args = parser.parse_args()
 
-    root = pathlib.Path(f"../work/tools-25/tcp-{args.mode}-{time.strftime('%m%d-%H%M%S')}")
+    root = pathlib.Path(OUT_ROOT) / f"tcp-{args.mode}-{time.strftime('%m%d-%H%M%S')}"
     root.mkdir(parents=True, exist_ok=True)
     print("evidence:", root, flush=True)
 
-    raw, rc = run(args.mode, root)
+    raw, rc, problems = run(args.mode, root)
     text = plain(raw)
     for line in text.splitlines():
-        if any(k in line for k in ("TTY=", "BEFORE=", "VIM=", "REOPEN=", "ORIGINAL=",
-                                   "COPY=", "AFTER=", "FULL=", "RUN9=", "VIMB=",
-                                   "INC=", "RUN11=", "CLEAN=", "REBUILD=", "RUN11B=",
-                                   "DONE", "init exit", "BOOT_OK", "PANIC")):
+        if any(k in line for k in ("TTY=", "BEFORE=", "VIM=", "VIMB=", "REOPEN=",
+                                   "ORIGINAL=", "COPY=", "AFTER=", "FULL=", "RUN9=",
+                                   "INC=", "RUN11=", "CLEAN=", "REBUILD=",
+                                   "RUN11B=", "DONE", "init exit", "BOOT_OK", "PANIC")):
             print(line[:120])
 
-    problems = (check_p0 if args.mode == "p0" else check_p1)(text, raw)
+    checker = check_p0 if args.mode == "p0" else check_p1
+    problems += checker(text)
     if rc != 0:
         problems.append(f"qemu 返回码 {rc}")
     for key in ("FocOS init exit=0", "FOCOS_BOOT_OK"):
@@ -195,7 +329,9 @@ def main() -> int:
         problems.append("出现 panic")
 
     if problems:
-        print("\n未通过：", "; ".join(problems), file=sys.stderr)
+        print("\n未通过：", file=sys.stderr)
+        for item in problems:
+            print(" -", item, file=sys.stderr)
         return 1
     print(f"\n{args.mode.upper()} 通过，原始串口见 {root / 'console.log'}")
     return 0
