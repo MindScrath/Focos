@@ -1780,11 +1780,6 @@ impl Vfs {
         if !read_only && node.mount.fs.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        if let Some(pages) = max_pages
-            && node.mount.fs.name() == "tmpfs"
-        {
-            node.mount.fs.reconfigure_max_pages(pages)?;
-        }
         let was_read_only = node.mount.effective_read_only();
         if read_only && !was_read_only {
             if node.mount.writable_files.load(Ordering::Relaxed) != 0 {
@@ -1793,6 +1788,12 @@ impl Vfs {
             if sync_on_ro {
                 node.mount.fs.sync()?;
             }
+        }
+        // 所有可能失败的检查通过后再应用新容量，避免失败的 remount 留下副作用。
+        if let Some(pages) = max_pages
+            && node.mount.fs.name() == "tmpfs"
+        {
+            node.mount.fs.reconfigure_max_pages(pages)?;
         }
         node.mount.read_only.store(read_only, Ordering::Relaxed);
         if let Some(nosuid) = nosuid {

@@ -5004,9 +5004,7 @@ fn parse_tmpfs_max_pages(data: &str, total_pages: usize) -> Result<Option<usize>
                     return Err(EINVAL);
                 }
                 let pct: u64 = pct_str.parse().map_err(|_| EINVAL)?;
-                if pct > 100 {
-                    return Err(EINVAL);
-                }
+                // Linux shmem 不限制百分比上限（size=101% 合法），u128 运算与 try_from 防溢出。
                 let pages = if pct == 0 {
                     usize::MAX
                 } else {

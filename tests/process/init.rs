@@ -12661,7 +12661,7 @@ fn check_tmpfs_page_store() {
     let mp = c"/tmp/tmpfs_opt_mnt";
     let _ = call(NR_UNLINKAT, AT_FDCWD, mp.as_ptr() as usize, AT_REMOVEDIR);
     assert_eq!(call(NR_MKDIRAT, AT_FDCWD, mp.as_ptr() as usize, 0o755), 0);
-    for bad in [c"size=", c"size=abc", c"size=101%"] {
+    for bad in [c"size=", c"size=abc"] {
         assert_eq!(
             syscall(
                 NR_MOUNT,
