@@ -55,7 +55,8 @@ const MAX_LISTEN_SLOTS: usize = 8;
 const EPHEMERAL_BASE: u16 = 49152;
 const EPHEMERAL_LAST: u16 = 60999;
 
-static STACK: Mutex<Option<Stack>> = Mutex::new(None);
+static STACKS: Mutex<BTreeMap<u64, Stack>> = Mutex::new(BTreeMap::new());
+static NEXT_NET_NS: AtomicU64 = AtomicU64::new(1);
 /// `Rc` 家族的指针不是 `Send`，但这里是单核内核，登记表只在本 hart 上使用，
 /// 放在自旋锁里只是为了防重入，不会有跨核访问。
 struct SocketEntry(Weak<Socket>);
@@ -87,6 +88,7 @@ struct Stack {
 /// 内部用 `RefCell`，单核内核里只需要引用计数，所以用 `Rc`。
 pub struct Socket {
     inner: RefCell<Inner>,
+    ns_id: u64,
     ipv6: bool,
     reuse_addr: Cell<bool>,
     reuse_port: Cell<bool>,
@@ -177,13 +179,7 @@ fn now() -> Instant {
     Instant::from_micros(micros)
 }
 
-/// 在给定频率下初始化回环栈。重复调用只更新频率。
-pub fn init(frequency: u64) {
-    TIMEBASE_HZ.store(frequency.max(1), Ordering::Relaxed);
-    let mut guard = STACK.lock();
-    if guard.is_some() {
-        return;
-    }
+fn new_stack() -> Stack {
     let mut device = Loopback::new(Medium::Ip);
     let mut config = Config::new(HardwareAddress::Ip);
     config.random_seed = ticks();
@@ -193,35 +189,56 @@ pub fn init(frequency: u64) {
         // iperf3 的服务端在通配地址上强制用 AF_INET6，回环必须有 ::1 才能 bind。
         let _ = addrs.push(IpCidr::new(IpAddress::v6(0, 0, 0, 0, 0, 0, 0, 1), 128));
     });
-    *guard = Some(Stack {
+    Stack {
         iface,
         device,
         sockets: SocketSet::new(vec![]),
         bound_tcp: Vec::new(),
         udp_ports: BTreeMap::new(),
-    });
+    }
 }
 
-/// 推进协议栈：收包、丢包、重传计时都靠它。
+/// 分配一个新的网络命名空间 ID（延迟到该命名空间首次创建 socket 时才分配协议栈）。
+pub fn alloc_namespace_id() -> u64 {
+    NEXT_NET_NS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 销毁不再被引用的非根网络命名空间协议栈。
+pub fn drop_namespace(ns_id: u64) {
+    if ns_id == 0 {
+        return;
+    }
+    STACKS.lock().remove(&ns_id);
+    LISTENERS.lock().retain(|entry| entry.0.strong_count() > 0);
+}
+
+/// 在给定频率下初始化根回环栈。重复调用只更新频率。
+pub fn init(frequency: u64) {
+    TIMEBASE_HZ.store(frequency.max(1), Ordering::Relaxed);
+    let mut guard = STACKS.lock();
+    guard.entry(0).or_insert_with(new_stack);
+}
+
+/// 推进全部活跃网络命名空间的协议栈：收包、丢包、重传计时都靠它。
 ///
 /// 收包是一个一个处理的，每处理一个就检查监听槽是否已经离开 LISTEN、要不要补位。
 /// 一次性跑完整个入站队列的话，同一批到达的第二、三个 SYN 会因为监听槽已经变成
 /// SYN-RECEIVED 而没有监听者，被直接回 RST。
 pub fn poll() {
-    let mut guard = STACK.lock();
-    if let Some(stack) = guard.as_mut() {
-        poll_locked(stack);
+    let mut guard = STACKS.lock();
+    for (&ns_id, stack) in guard.iter_mut() {
+        poll_locked(ns_id, stack);
     }
 }
 
-fn poll_locked(stack: &mut Stack) {
+fn poll_locked(ns_id: u64, stack: &mut Stack) {
     let stamp = now();
     stack.iface.poll_maintenance(stamp);
     loop {
         let result = stack
             .iface
             .poll_ingress_single(stamp, &mut stack.device, &mut stack.sockets);
-        replenish_listeners(stack);
+        replenish_listeners(ns_id, stack);
         dispatch_udp_ingress(stack);
         if matches!(result, smoltcp::iface::PollIngressSingleResult::None) {
             break;
@@ -237,12 +254,12 @@ fn poll_locked(stack: &mut Stack) {
         }
     }
     dispatch_udp_ingress(stack);
-    reap_pending(stack);
+    reap_pending(ns_id, stack);
 }
 
 /// 监听槽一旦离开 LISTEN（收到 SYN 进入 SYN-RECEIVED 也算），立刻移交给 `pending`，
 /// 并用一个新的 TCP socket 在同一端口补位，保证下一条 SYN 还有监听者。
-fn replenish_listeners(stack: &mut Stack) {
+fn replenish_listeners(ns_id: u64, stack: &mut Stack) {
     // 第一阶段：持锁和可变借用，只改句柄归属，不动网络栈。
     let mut doomed = Vec::new();
     {
@@ -252,6 +269,9 @@ fn replenish_listeners(stack: &mut Stack) {
             let Some(socket) = entry.0.upgrade() else {
                 continue;
             };
+            if socket.ns_id != ns_id {
+                continue;
+            }
             let mut inner = socket.inner.borrow_mut();
             let Inner::Tcp(state) = &mut *inner else {
                 continue;
@@ -305,7 +325,7 @@ fn admits(pending: usize, backlog: usize) -> bool {
 }
 
 /// 半连接超时回收：一直停在 SYN-RECEIVED 的连接占着缓冲，超时就关掉。
-fn reap_pending(stack: &mut Stack) {
+fn reap_pending(ns_id: u64, stack: &mut Stack) {
     let stamp = ticks();
     let timeout = handshake_timeout_ticks(TIMEBASE_HZ.load(Ordering::Relaxed));
     let mut registry = LISTENERS.lock();
@@ -315,6 +335,9 @@ fn reap_pending(stack: &mut Stack) {
         let Some(socket) = entry.0.upgrade() else {
             continue;
         };
+        if socket.ns_id != ns_id {
+            continue;
+        }
         let mut inner = socket.inner.borrow_mut();
         let Inner::Tcp(state) = &mut *inner else {
             continue;
@@ -360,11 +383,22 @@ fn reap_entries(
     dead
 }
 
-fn with_stack<R>(f: impl FnOnce(&mut Stack) -> Result<R, isize>) -> Result<R, isize> {
-    let mut guard = STACK.lock();
-    let stack = guard.as_mut().ok_or(ENETDOWN)?;
-    poll_locked(stack);
+fn with_stack_ns<R>(
+    ns_id: u64,
+    f: impl FnOnce(&mut Stack) -> Result<R, isize>,
+) -> Result<R, isize> {
+    let mut guard = STACKS.lock();
+    if !guard.contains_key(&0) {
+        return Err(ENETDOWN);
+    }
+    let stack = guard.entry(ns_id).or_insert_with(new_stack);
+    poll_locked(ns_id, stack);
     f(stack)
+}
+
+#[cfg(test)]
+fn with_stack<R>(f: impl FnOnce(&mut Stack) -> Result<R, isize>) -> Result<R, isize> {
+    with_stack_ns(0, f)
 }
 
 fn new_tcp() -> tcp::Socket<'static> {
@@ -720,9 +754,10 @@ fn is_acceptable(state: tcp::State) -> bool {
 }
 
 impl Socket {
-    fn new(inner: Inner, ipv6: bool) -> Self {
+    fn new(inner: Inner, ns_id: u64, ipv6: bool) -> Self {
         Self {
             inner: RefCell::new(inner),
+            ns_id,
             ipv6,
             reuse_addr: Cell::new(false),
             reuse_port: Cell::new(false),
@@ -750,7 +785,7 @@ impl Socket {
         self.reuse_port.get()
     }
 
-    fn tcp(handle: SocketHandle, ipv6: bool, connected: bool) -> Self {
+    fn tcp(handle: SocketHandle, ns_id: u64, ipv6: bool, connected: bool) -> Self {
         Self::new(
             Inner::Tcp(TcpState {
                 handle,
@@ -762,11 +797,12 @@ impl Socket {
                 pending: VecDeque::new(),
                 removed: false,
             }),
+            ns_id,
             ipv6,
         )
     }
 
-    fn udp(ipv6: bool) -> Self {
+    fn udp(ns_id: u64, ipv6: bool) -> Self {
         Self::new(
             Inner::Udp(UdpState {
                 port: None,
@@ -776,6 +812,7 @@ impl Socket {
                 rx_bytes: 0,
                 removed: false,
             }),
+            ns_id,
             ipv6,
         )
     }
@@ -826,7 +863,7 @@ impl Socket {
 
     /// 先处理入站包并回收失效连接，再查看当前队列。不能跨 poll 缓存句柄。
     pub fn events(&self) -> Events {
-        let events = with_stack(|stack| {
+        let events = with_stack_ns(self.ns_id, |stack| {
             let mut inner = self.inner.borrow_mut();
             let mut events = Events::default();
             match &mut *inner {
@@ -918,7 +955,7 @@ impl Socket {
 
     /// 只有已建连的 TCP 才能把不可再收解释为 EOF。
     pub fn recv_from(&self, dst: &mut [u8]) -> Result<(usize, Option<IpEndpoint>), isize> {
-        with_stack(|stack| {
+        with_stack_ns(self.ns_id, |stack| {
             let mut inner = self.inner.borrow_mut();
             match &mut *inner {
                 Inner::Tcp(state) => {
@@ -969,7 +1006,7 @@ impl Socket {
         if self.shut_write.get() {
             return Err(EPIPE);
         }
-        with_stack(|stack| {
+        with_stack_ns(self.ns_id, |stack| {
             let udp_plan = {
                 let mut inner = self.inner.borrow_mut();
                 match &mut *inner {
@@ -1052,7 +1089,7 @@ impl Socket {
         if how > 2 {
             return Err(EINVAL);
         }
-        with_stack(|stack| {
+        with_stack_ns(self.ns_id, |stack| {
             let mut inner = self.inner.borrow_mut();
             match &mut *inner {
                 Inner::Tcp(state) => {
@@ -1063,8 +1100,8 @@ impl Socket {
                     }
                     if how != 0 {
                         tcp.close();
-                        poll_locked(stack);
-                        poll_locked(stack);
+                        poll_locked(self.ns_id, stack);
+                        poll_locked(self.ns_id, stack);
                     }
                 }
                 Inner::Udp(state) if state.peer.is_none() => return Err(ENOTCONN),
@@ -1097,7 +1134,7 @@ impl Socket {
         }
         let handle = state.handle;
         drop(inner);
-        let code = with_stack(|stack| {
+        let code = with_stack_ns(self.ns_id, |stack| {
             let state = stack.sockets.get::<tcp::Socket>(handle).state();
             Ok(if connect_completed(state) {
                 0
@@ -1125,7 +1162,7 @@ impl Socket {
 
     /// 本端地址；还没绑定时返回 `None`。
     pub fn local_endpoint(&self) -> Option<IpEndpoint> {
-        with_stack(|stack| {
+        with_stack_ns(self.ns_id, |stack| {
             let inner = self.inner.borrow();
             Ok(match &*inner {
                 Inner::Tcp(state) => stack
@@ -1162,9 +1199,11 @@ impl Socket {
                 }
                 let handle = state.handle;
                 drop(inner);
-                with_stack(|stack| Ok(stack.sockets.get::<tcp::Socket>(handle).remote_endpoint()))
-                    .ok()
-                    .flatten()
+                with_stack_ns(self.ns_id, |stack| {
+                    Ok(stack.sockets.get::<tcp::Socket>(handle).remote_endpoint())
+                })
+                .ok()
+                .flatten()
             }
             Inner::Udp(state) => state.peer,
         }
@@ -1202,8 +1241,8 @@ impl Socket {
 impl Drop for Socket {
     fn drop(&mut self) {
         let (tcp_kind, handle, queued, udp_port) = self.take_handles();
-        let mut guard = STACK.lock();
-        let Some(stack) = guard.as_mut() else {
+        let mut guard = STACKS.lock();
+        let Some(stack) = guard.get_mut(&self.ns_id) else {
             return;
         };
         if tcp_kind {
@@ -1242,8 +1281,18 @@ impl Drop for Socket {
     }
 }
 
-/// 建一个 TCP/UDP socket。参数用 Linux 的 `AF_INET`、`SOCK_STREAM`/`SOCK_DGRAM`。
+/// 在根网络命名空间建一个 TCP/UDP socket。
 pub fn socket(domain: usize, sock_type: usize, protocol: usize) -> Result<Rc<Socket>, isize> {
+    socket_in_ns(0, domain, sock_type, protocol)
+}
+
+/// 在指定网络命名空间建一个 TCP/UDP socket。参数用 Linux 的 `AF_INET`、`SOCK_STREAM`/`SOCK_DGRAM`。
+pub fn socket_in_ns(
+    ns_id: u64,
+    domain: usize,
+    sock_type: usize,
+    protocol: usize,
+) -> Result<Rc<Socket>, isize> {
     const AF_INET: usize = 2;
     const AF_INET6: usize = 10;
     const SOCK_STREAM: usize = 1;
@@ -1260,11 +1309,16 @@ pub fn socket(domain: usize, sock_type: usize, protocol: usize) -> Result<Rc<Soc
     if protocol != 0 && protocol != want {
         return Err(EOPNOTSUPP);
     }
-    with_stack(|stack| {
+    with_stack_ns(ns_id, |stack| {
         let socket = if kind == SOCK_STREAM {
-            Socket::tcp(stack.sockets.add(new_tcp()), domain == AF_INET6, false)
+            Socket::tcp(
+                stack.sockets.add(new_tcp()),
+                ns_id,
+                domain == AF_INET6,
+                false,
+            )
         } else {
-            Socket::udp(domain == AF_INET6)
+            Socket::udp(ns_id, domain == AF_INET6)
         };
         Ok(Rc::new(socket))
     })
@@ -1289,7 +1343,7 @@ pub fn bind(socket: &Rc<Socket>, addr: IpAddress, port: u16) -> Result<(), isize
     if socket.ipv6 != matches!(addr, IpAddress::Ipv6(_)) {
         return Err(EINVAL);
     }
-    with_stack(|stack| {
+    with_stack_ns(socket.ns_id, |stack| {
         let is_udp = matches!(&*socket.inner.borrow(), Inner::Udp(_));
         if is_udp {
             if let Inner::Udp(state) = &*socket.inner.borrow()
@@ -1321,7 +1375,7 @@ pub fn bind(socket: &Rc<Socket>, addr: IpAddress, port: u16) -> Result<(), isize
 
 /// 仅在 listen 时接收 SYN。重复 listen 只调整 backlog。
 pub fn listen(socket: &Rc<Socket>, backlog: usize) -> Result<(), isize> {
-    with_stack(|stack| {
+    with_stack_ns(socket.ns_id, |stack| {
         let mut inner = socket.inner.borrow_mut();
         let Inner::Tcp(state) = &mut *inner else {
             return Err(EOPNOTSUPP);
@@ -1364,7 +1418,7 @@ pub fn connect(
     let is_udp = matches!(&*socket.inner.borrow(), Inner::Udp(_));
     if is_udp {
         let peer = IpEndpoint::new(addr, port);
-        return with_stack(|stack| {
+        return with_stack_ns(socket.ns_id, |stack| {
             let (bound_port, bound_addr) = {
                 let inner = socket.inner.borrow();
                 let Inner::Udp(state) = &*inner else {
@@ -1437,7 +1491,7 @@ pub fn connect(
             drop(inner);
 
             // 分阶段推进：只有握手真的发起成功才算在途，参数错误不能污染这个 FD。
-            let stage = with_stack(|stack| {
+            let stage = with_stack_ns(socket.ns_id, |stack| {
                 if !resumed {
                     let local = match bound {
                         Some(local) => local,
@@ -1462,7 +1516,7 @@ pub fn connect(
                     }
                     if nonblocking {
                         // 只把 SYN 送出去。完成状态由后续事件或 I/O 观察。
-                        poll_locked(stack);
+                        poll_locked(socket.ns_id, stack);
                         return Ok(ConnectStage::Initiated);
                     }
                 } else if stack.sockets.get::<tcp::Socket>(handle).state() == tcp::State::Closed {
@@ -1470,7 +1524,7 @@ pub fn connect(
                 }
                 // 回环上握手同步推进，转几轮就能定下来。
                 for _ in 0..CONNECT_POLLS {
-                    poll_locked(stack);
+                    poll_locked(socket.ns_id, stack);
                     match stack.sockets.get::<tcp::Socket>(handle).state() {
                         state if connect_completed(state) => {
                             return Ok(ConnectStage::Connected);
@@ -1537,7 +1591,7 @@ pub fn connect_settled(socket: &Socket) -> bool {
     }
     let handle = state.handle;
     drop(inner);
-    with_stack(|stack| {
+    with_stack_ns(socket.ns_id, |stack| {
         let state = stack.sockets.get::<tcp::Socket>(handle).state();
         Ok(connect_completed(state) || state == tcp::State::Closed)
     })
@@ -1561,7 +1615,7 @@ fn next_port() -> u16 {
 /// 监听槽在离开 LISTEN 的那一刻就被 `poll` 移交给 `pending` 并补了新槽，所以这里
 /// 只是按顺序找第一条 Established 的连接交出去，每条连接只会出队一次。
 pub fn accept(socket: &Rc<Socket>) -> Result<Rc<Socket>, isize> {
-    with_stack(|stack| {
+    with_stack_ns(socket.ns_id, |stack| {
         let mut closing = Vec::new();
         let result =
             {
@@ -1596,7 +1650,7 @@ pub fn accept(socket: &Rc<Socket>) -> Result<Rc<Socket>, isize> {
                 }
                 // 子连接从协议栈取得实际本地地址，不继承监听者的通配地址。
                 found.map(|handle| {
-                    let child = Socket::tcp(handle, socket.ipv6, true);
+                    let child = Socket::tcp(handle, socket.ns_id, socket.ipv6, true);
                     child
                         .recv_timeout_ticks
                         .set(socket.recv_timeout_ticks.get());
@@ -2018,5 +2072,35 @@ mod tests {
         assert!(ev2.readable && ev2.rdhup);
         let (r2, _, h2) = server.event_generations();
         assert!(r2 > r1 && h2 > h1);
+    }
+
+    #[test]
+    fn net_namespaces_isolate_loopback_ports_and_connections() {
+        init(1_000_000);
+        let ns_a = alloc_namespace_id();
+        let ns_b = alloc_namespace_id();
+        let addr = IpAddress::v4(127, 0, 0, 1);
+
+        let l_a = socket_in_ns(ns_a, 2, 1, 0).unwrap();
+        bind(&l_a, addr, 39130).unwrap();
+        listen(&l_a, 2).unwrap();
+
+        // 不同网络命名空间可独立绑定相同端口。
+        let l_b = socket_in_ns(ns_b, 2, 1, 0).unwrap();
+        bind(&l_b, addr, 39130).unwrap();
+        listen(&l_b, 2).unwrap();
+
+        // ns_c 中无监听者，connect 同端口进入在途后立刻收到 RST -> ECONNREFUSED。
+        let ns_c = alloc_namespace_id();
+        let c_c = socket_in_ns(ns_c, 2, 1, 0).unwrap();
+        assert_eq!(connect(&c_c, addr, 39130, false), Err(EINPROGRESS));
+        assert_eq!(c_c.take_connect_error(), ECONNREFUSED);
+
+        drop(c_c);
+        drop(l_b);
+        drop(l_a);
+        drop_namespace(ns_c);
+        drop_namespace(ns_b);
+        drop_namespace(ns_a);
     }
 }
