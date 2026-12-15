@@ -2514,10 +2514,7 @@ impl Scheduler {
                 task.tgid,
             )?,
             nr::SHMDT => {
-                task.ipc_ns
-                    .borrow()
-                    .shm
-                    .shmdt(&mut task.memory.borrow_mut(), a, task.tgid)?;
+                super::shm::ShmTable::shmdt_memory(&mut task.memory.borrow_mut(), a, task.tgid)?;
                 0
             }
             nr::SHMCTL => {
@@ -2554,7 +2551,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.ipc_ns.borrow().shm.release_ids(&detached, task.tgid);
+                super::shm::ShmTable::release_detached(&detached, task.tgid);
                 result
             }
             nr::MUNMAP => {
@@ -2563,7 +2560,7 @@ impl Scheduler {
                     mem.munmap(a, b)?;
                     mem.take_detached_shm()
                 };
-                task.ipc_ns.borrow().shm.release_ids(&detached, task.tgid);
+                super::shm::ShmTable::release_detached(&detached, task.tgid);
                 let _ = task.files.mappings.reap();
                 0
             }
@@ -2575,7 +2572,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.ipc_ns.borrow().shm.release_ids(&detached, task.tgid);
+                super::shm::ShmTable::release_detached(&detached, task.tgid);
                 let _ = task.files.mappings.reap();
                 result?
             }
@@ -2662,10 +2659,10 @@ impl Scheduler {
                 task.clear_posix_timers();
                 task.robust_list = 0;
                 if Rc::strong_count(&task.memory) == 1 {
-                    task.ipc_ns
-                        .borrow()
-                        .shm
-                        .detach_all(&mut task.memory.borrow_mut(), task.tgid);
+                    super::shm::ShmTable::detach_all_memory(
+                        &mut task.memory.borrow_mut(),
+                        task.tgid,
+                    );
                 }
                 task.memory = Rc::new(RefCell::new(program.memory));
                 let _ = task.files.mappings.reap();
@@ -2718,7 +2715,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.ipc_ns.borrow().shm.release_ids(&detached, task.tgid);
+                super::shm::ShmTable::release_detached(&detached, task.tgid);
                 // 即使其他 inode 的延迟写回失败，已经安装的映射仍需返回给调用者。
                 let _ = task.files.mappings.reap();
                 result?

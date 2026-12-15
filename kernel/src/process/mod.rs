@@ -243,7 +243,9 @@ struct IpcNamespace {
 
 impl Drop for IpcNamespace {
     fn drop(&mut self) {
-        self.shm.clear_all();
+        if Rc::strong_count(&self.shm) == 1 {
+            self.shm.clear_all();
+        }
     }
 }
 
@@ -1267,10 +1269,7 @@ impl Scheduler {
             limit
         };
         if !vm {
-            task.ipc_ns
-                .borrow()
-                .shm
-                .on_fork(&memory.borrow(), task.tgid);
+            shm::ShmTable::on_fork_memory(&memory.borrow(), task.tgid);
         }
         self.next_pid = next;
         let mount_ns = if new_mount_ns {
@@ -1713,10 +1712,7 @@ impl Scheduler {
             task.dead_threads.borrow_mut().leader_status = Some(status);
         }
         if Rc::strong_count(&task.memory) == 1 {
-            task.ipc_ns
-                .borrow()
-                .shm
-                .detach_all(&mut task.memory.borrow_mut(), task.tgid);
+            shm::ShmTable::detach_all_memory(&mut task.memory.borrow_mut(), task.tgid);
         }
         let peer = |t: &&Task| t.tgid == task.tgid;
         let survivor = self
@@ -2363,10 +2359,7 @@ pub unsafe fn run(
     let ready = core::iter::from_fn(|| sched.ready.pop_front());
     for task in ready.chain(sched.blocked.drain(..).map(|(task, _)| task)) {
         if Rc::strong_count(&task.memory) == 1 {
-            task.ipc_ns
-                .borrow()
-                .shm
-                .detach_all(&mut task.memory.borrow_mut(), task.tgid);
+            shm::ShmTable::detach_all_memory(&mut task.memory.borrow_mut(), task.tgid);
         }
     }
     sched.zombies.clear();

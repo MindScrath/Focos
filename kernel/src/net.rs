@@ -82,6 +82,9 @@ struct Stack {
     bound_tcp: Vec<(IpAddress, u16)>,
     /// 按本地端口聚合的 UDP 入口与成员表，支持同端口并行 UDP 接收分流。
     udp_ports: BTreeMap<u16, UdpPort>,
+    /// 命名空间句柄是否仍存活；为 `false` 且 `live_sockets == 0` 时回收本栈。
+    ns_alive: bool,
+    live_sockets: usize,
 }
 
 /// 一个 socket 在协议栈里的位置和状态。多个 FD 可以共享同一个 `Socket`。
@@ -195,6 +198,8 @@ fn new_stack() -> Stack {
         sockets: SocketSet::new(vec![]),
         bound_tcp: Vec::new(),
         udp_ports: BTreeMap::new(),
+        ns_alive: true,
+        live_sockets: 0,
     }
 }
 
@@ -203,12 +208,19 @@ pub fn alloc_namespace_id() -> u64 {
     NEXT_NET_NS.fetch_add(1, Ordering::Relaxed)
 }
 
-/// 销毁不再被引用的非根网络命名空间协议栈。
+/// 标记非根网络命名空间已无任务引用；若仍有存活 socket，待最后一个 socket 关闭时回收协议栈。
 pub fn drop_namespace(ns_id: u64) {
     if ns_id == 0 {
         return;
     }
-    STACKS.lock().remove(&ns_id);
+    let mut guard = STACKS.lock();
+    if let Some(stack) = guard.get_mut(&ns_id) {
+        stack.ns_alive = false;
+        if stack.live_sockets == 0 {
+            guard.remove(&ns_id);
+        }
+    }
+    drop(guard);
     LISTENERS.lock().retain(|entry| entry.0.strong_count() > 0);
 }
 
@@ -383,7 +395,7 @@ fn reap_entries(
     dead
 }
 
-fn with_stack_ns<R>(
+fn ensure_stack_ns<R>(
     ns_id: u64,
     f: impl FnOnce(&mut Stack) -> Result<R, isize>,
 ) -> Result<R, isize> {
@@ -392,6 +404,19 @@ fn with_stack_ns<R>(
         return Err(ENETDOWN);
     }
     let stack = guard.entry(ns_id).or_insert_with(new_stack);
+    poll_locked(ns_id, stack);
+    f(stack)
+}
+
+fn with_stack_ns<R>(
+    ns_id: u64,
+    f: impl FnOnce(&mut Stack) -> Result<R, isize>,
+) -> Result<R, isize> {
+    let mut guard = STACKS.lock();
+    if !guard.contains_key(&0) {
+        return Err(ENETDOWN);
+    }
+    let stack = guard.get_mut(&ns_id).ok_or(ENETDOWN)?;
     poll_locked(ns_id, stack);
     f(stack)
 }
@@ -1246,18 +1271,17 @@ impl Drop for Socket {
             return;
         };
         if tcp_kind {
-            let Some(handle) = handle else {
-                return;
-            };
-            if let Inner::Tcp(state) = self.inner.get_mut()
-                && let Some(local) = state.local.take()
-            {
-                stack.bound_tcp.retain(|ep| *ep != local);
+            if let Some(handle) = handle {
+                if let Inner::Tcp(state) = self.inner.get_mut()
+                    && let Some(local) = state.local.take()
+                {
+                    stack.bound_tcp.retain(|ep| *ep != local);
+                }
+                for pending in queued {
+                    close_and_remove(stack, pending);
+                }
+                close_and_remove(stack, handle);
             }
-            for pending in queued {
-                close_and_remove(stack, pending);
-            }
-            close_and_remove(stack, handle);
         } else if let Some(port) = udp_port
             && let Some(entry) = stack.udp_ports.get_mut(&port)
         {
@@ -1277,6 +1301,15 @@ impl Drop for Socket {
             {
                 stack.sockets.remove(removed.handle);
             }
+        }
+        stack.live_sockets = stack.live_sockets.saturating_sub(1);
+        let reclaim = self.ns_id != 0 && !stack.ns_alive && stack.live_sockets == 0;
+        if reclaim {
+            guard.remove(&self.ns_id);
+        }
+        drop(guard);
+        if reclaim {
+            LISTENERS.lock().retain(|entry| entry.0.strong_count() > 0);
         }
     }
 }
@@ -1309,7 +1342,7 @@ pub fn socket_in_ns(
     if protocol != 0 && protocol != want {
         return Err(EOPNOTSUPP);
     }
-    with_stack_ns(ns_id, |stack| {
+    ensure_stack_ns(ns_id, |stack| {
         let socket = if kind == SOCK_STREAM {
             Socket::tcp(
                 stack.sockets.add(new_tcp()),
@@ -1320,6 +1353,7 @@ pub fn socket_in_ns(
         } else {
             Socket::udp(ns_id, domain == AF_INET6)
         };
+        stack.live_sockets = stack.live_sockets.saturating_add(1);
         Ok(Rc::new(socket))
     })
 }
@@ -1654,6 +1688,7 @@ pub fn accept(socket: &Rc<Socket>) -> Result<Rc<Socket>, isize> {
                     child
                         .recv_timeout_ticks
                         .set(socket.recv_timeout_ticks.get());
+                    stack.live_sockets = stack.live_sockets.saturating_add(1);
                     Rc::new(child)
                 })
             };

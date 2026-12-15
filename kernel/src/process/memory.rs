@@ -195,6 +195,7 @@ struct ShmAttachment {
     base: usize,
     ranges: Vec<Range<usize>>,
     shmid: i32,
+    table: Rc<super::shm::ShmTable>,
 }
 
 #[derive(Clone)]
@@ -223,7 +224,7 @@ pub struct Memory {
     def_lock_onfault: bool,
     membarrier_state: Cell<u32>,
     shm_attachments: Vec<ShmAttachment>,
-    detached_shm: Vec<i32>,
+    detached_shm: Vec<(Rc<super::shm::ShmTable>, i32)>,
 }
 
 impl Memory {
@@ -1559,25 +1560,35 @@ impl Memory {
         Ok(start)
     }
 
-    pub fn take_detached_shm(&mut self) -> Vec<i32> {
+    pub fn take_detached_shm(&mut self) -> Vec<(Rc<super::shm::ShmTable>, i32)> {
         core::mem::take(&mut self.detached_shm)
     }
 
-    pub fn record_shm_attach(&mut self, start: usize, len: usize, shmid: i32) {
+    pub fn record_shm_attach(
+        &mut self,
+        start: usize,
+        len: usize,
+        shmid: i32,
+        table: Rc<super::shm::ShmTable>,
+    ) {
         self.shm_attachments.push(ShmAttachment {
             base: start,
             ranges: alloc::vec![start..start + len],
             shmid,
+            table,
         });
     }
 
-    pub fn take_shm_attach(&mut self, start: usize) -> Option<(Vec<Range<usize>>, i32)> {
+    pub fn take_shm_attach(
+        &mut self,
+        start: usize,
+    ) -> Option<(Vec<Range<usize>>, i32, Rc<super::shm::ShmTable>)> {
         let pos = self
             .shm_attachments
             .iter()
             .position(|att| att.base == start)?;
         let att = self.shm_attachments.swap_remove(pos);
-        Some((att.ranges, att.shmid))
+        Some((att.ranges, att.shmid, att.table))
     }
 
     pub fn unmap_shm_ranges(&mut self, ranges: &[Range<usize>]) {
@@ -1587,14 +1598,17 @@ impl Memory {
         }
     }
 
-    pub fn shm_attached_ids(&self) -> Vec<i32> {
-        self.shm_attachments.iter().map(|att| att.shmid).collect()
+    pub fn shm_attached_ids(&self) -> Vec<(Rc<super::shm::ShmTable>, i32)> {
+        self.shm_attachments
+            .iter()
+            .map(|att| (att.table.clone(), att.shmid))
+            .collect()
     }
 
-    pub fn drain_shm_attachments(&mut self) -> Vec<i32> {
+    pub fn drain_shm_attachments(&mut self) -> Vec<(Rc<super::shm::ShmTable>, i32)> {
         core::mem::take(&mut self.shm_attachments)
             .into_iter()
-            .map(|att| att.shmid)
+            .map(|att| (att.table, att.shmid))
             .collect()
     }
 
@@ -1705,7 +1719,7 @@ impl Memory {
             }
             if next.is_empty() {
                 let removed = self.shm_attachments.swap_remove(idx);
-                self.detached_shm.push(removed.shmid);
+                self.detached_shm.push((removed.table, removed.shmid));
             } else {
                 att.ranges = next;
                 idx += 1;
