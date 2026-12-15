@@ -2045,15 +2045,32 @@ fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
     assert_eq!(vfs.rmdir("/", "/cgroup/child"), Err(FsError::Busy));
     vfs.rmdir("/", "/cgroup/child/leaf").unwrap();
 
-    // 禁用 -pids 后撤销旧 pids.max 限制；超过 260 次 mkdir/rmdir 不与控制文件 ino 冲突
+    // 禁用 -pids 后撤销旧 pids.max 限制；同时存在 >= 260 个目录不与控制文件 ino 冲突，
+    // 且已删除目录的旧句柄不会误指到新建目录。
     write_str("/cgroup/child/pids.max", "2\n");
     write_str("/cgroup/cgroup.subtree_control", "-pids");
     hierarchy.try_register_process(3, Some(1)).unwrap();
     hierarchy.unregister_process(3);
     write_str("/cgroup/cgroup.subtree_control", "+pids");
+
+    vfs.mkdir("/", "/cgroup/stale", 0o755).unwrap();
+    let stale_fd = vfs
+        .open("/", "/cgroup/stale/cgroup.procs", OpenFlags::WRONLY, 0)
+        .unwrap();
+    vfs.rmdir("/", "/cgroup/stale").unwrap();
     for i in 0..260u32 {
         let path = alloc::format!("/cgroup/tmp_{i}");
         vfs.mkdir("/", &path, 0o755).unwrap();
+    }
+    assert_eq!(stale_fd.write(b"1\n"), Err(FsError::NotFound));
+    drop(stale_fd);
+    assert_eq!(read_str("/cgroup/child/cgroup.procs"), "1\n2\n");
+    assert_eq!(
+        read_str("/cgroup/tmp_259/cgroup.controllers"),
+        "pids memory cpu\n"
+    );
+    for i in 0..260u32 {
+        let path = alloc::format!("/cgroup/tmp_{i}");
         vfs.rmdir("/", &path).unwrap();
     }
 

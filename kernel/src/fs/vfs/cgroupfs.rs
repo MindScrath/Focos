@@ -101,7 +101,6 @@ impl CgroupNode {
 
 struct HierarchyInner {
     next_ino: u64,
-    free_inos: Vec<u64>,
     nodes: BTreeMap<u64, CgroupNode>,
     proc_to_node: BTreeMap<usize, u64>,
     proc_threads: BTreeMap<usize, usize>,
@@ -114,7 +113,6 @@ impl HierarchyInner {
         nodes.insert(ROOT_DIR_INO, CgroupNode::new(None, String::new(), CTRL_ALL));
         Self {
             next_ino: ROOT_DIR_INO + 1,
-            free_inos: Vec::new(),
             nodes,
             proc_to_node: BTreeMap::new(),
             proc_threads: BTreeMap::new(),
@@ -881,13 +879,8 @@ impl Filesystem for CgroupFs {
             return Err(FsError::AlreadyExists);
         }
         let avail = parent_node.subtree_control;
-        let new_ino = if let Some(reused) = inner.free_inos.pop() {
-            reused
-        } else {
-            let ino = inner.next_ino;
-            inner.next_ino = inner.next_ino.checked_add(1).ok_or(FsError::NoSpace)?;
-            ino
-        };
+        let new_ino = inner.next_ino;
+        inner.next_ino = inner.next_ino.checked_add(1).ok_or(FsError::NoSpace)?;
         inner.nodes.insert(
             new_ino,
             CgroupNode::new(Some(parent_ino), name.to_string(), avail),
@@ -939,7 +932,6 @@ impl Filesystem for CgroupFs {
             return Err(FsError::Busy);
         }
         inner.nodes.remove(&child_ino);
-        inner.free_inos.push(child_ino);
         if let Some(p) = inner.nodes.get_mut(&parent_ino) {
             p.children.remove(name);
         }

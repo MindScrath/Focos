@@ -2522,13 +2522,19 @@ impl Scheduler {
                 result
             }
             nr::MUNMAP => {
-                let detached = {
+                let (detached, uncharge) = {
                     let mut mem = task.memory.borrow_mut();
                     mem.munmap(a, b)?;
-                    mem.take_detached_shm()
+                    let uncharge = if b > 0 {
+                        let start = a & !4095;
+                        let len = b.saturating_add(4095) & !4095;
+                        mem.take_cgroup_charged_in(start..start.saturating_add(len))
+                    } else {
+                        0
+                    };
+                    (mem.take_detached_shm(), uncharge)
                 };
-                if b > 0 {
-                    let uncharge = b.saturating_add(4095) & !4095;
+                if uncharge > 0 {
                     let _ = super::runtime::cgroup_hierarchy()
                         .try_charge_memory(task.tgid, -(uncharge as i64));
                 }
@@ -2686,7 +2692,7 @@ impl Scheduler {
                 } else {
                     0
                 };
-                let (result, detached) = {
+                let (result, detached, replaced_charge) = {
                     let mut mem = task.memory.borrow_mut();
                     let res = mem.mmap(
                         &task.files.mappings,
@@ -2694,12 +2700,24 @@ impl Scheduler {
                         args,
                         task.creds.euid == 0,
                     );
+                    let mut replaced = 0usize;
+                    if let Ok(addr) = res {
+                        let aligned = b.saturating_add(4095) & !4095;
+                        let range = addr..addr.saturating_add(aligned);
+                        replaced = mem.take_cgroup_charged_in(range.clone());
+                        if cg_charge > 0 {
+                            mem.record_cgroup_charged(range);
+                        }
+                    }
                     let detached = mem.take_detached_shm();
-                    (res, detached)
+                    (res, detached, replaced)
                 };
                 if cg_charge > 0 && result.is_err() {
                     let _ = super::runtime::cgroup_hierarchy()
                         .try_charge_memory(task.tgid, -(cg_charge as i64));
+                } else if replaced_charge > 0 {
+                    let _ = super::runtime::cgroup_hierarchy()
+                        .try_charge_memory(task.tgid, -(replaced_charge as i64));
                 }
                 task.files.shm.release_ids(&detached, task.tgid);
                 // 即使其他 inode 的延迟写回失败，已经安装的映射仍需返回给调用者。

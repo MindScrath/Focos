@@ -224,6 +224,7 @@ pub struct Memory {
     membarrier_state: Cell<u32>,
     shm_attachments: Vec<ShmAttachment>,
     detached_shm: Vec<i32>,
+    cgroup_charged: Vec<Range<usize>>,
 }
 
 impl Memory {
@@ -248,6 +249,7 @@ impl Memory {
             stack_limit: Rc::new(Cell::new([STACK_CAPACITY; 2])),
             shm_attachments: Vec::new(),
             detached_shm: Vec::new(),
+            cgroup_charged: Vec::new(),
         })
     }
 
@@ -1561,6 +1563,39 @@ impl Memory {
 
     pub fn take_detached_shm(&mut self) -> Vec<i32> {
         core::mem::take(&mut self.detached_shm)
+    }
+
+    pub fn record_cgroup_charged(&mut self, range: Range<usize>) {
+        if range.start >= range.end {
+            return;
+        }
+        let _ = self.take_cgroup_charged_in(range.clone());
+        self.cgroup_charged.push(range);
+    }
+
+    pub fn take_cgroup_charged_in(&mut self, range: Range<usize>) -> usize {
+        if range.start >= range.end || self.cgroup_charged.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        let mut next = Vec::with_capacity(self.cgroup_charged.len());
+        for r in self.cgroup_charged.drain(..) {
+            let ov_start = r.start.max(range.start);
+            let ov_end = r.end.min(range.end);
+            if ov_start >= ov_end {
+                next.push(r);
+            } else {
+                removed = removed.saturating_add(ov_end - ov_start);
+                if r.start < ov_start {
+                    next.push(r.start..ov_start);
+                }
+                if ov_end < r.end {
+                    next.push(ov_end..r.end);
+                }
+            }
+        }
+        self.cgroup_charged = next;
+        removed
     }
 
     pub fn record_shm_attach(&mut self, start: usize, len: usize, shmid: i32) {
