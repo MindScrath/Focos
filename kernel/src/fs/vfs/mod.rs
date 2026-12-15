@@ -3011,7 +3011,7 @@ impl Vfs {
                 meta: root.stat()?,
                 parent_ino: None,
                 parent_meta: None,
-                abs_path: "/".into(),
+                abs_path: root.path_hint_in(&self.ns),
             });
         }
         let mount = self.ns.mounts.read()[0].clone();

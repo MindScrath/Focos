@@ -2117,19 +2117,7 @@ impl Fds {
             }
         }
     }
-    /// 供 `OPENAT` 区分 `FsError::ExternalFd` 以接管非 VFS 的 `/proc/<pid>/fd/<n>` 魔法链接。
-    pub fn open_description_as(
-        &self,
-        fs: &BootVolume,
-        desc: &Arc<OpenFileDescription>,
-        flags: usize,
-        creds: &FsCreds,
-    ) -> Result<usize> {
-        let fd = self
-            .table
-            .borrow()
-            .free_from(0, self.soft_limit())
-            .ok_or(EMFILE)?;
+    fn parse_open_flags(flags: usize, for_magic_link: bool) -> Result<(OpenFlags, bool, usize)> {
         const CREAT: usize = 0x40;
         const EXCL: usize = 0x80;
         const TRUNC: usize = 0x200;
@@ -2155,11 +2143,13 @@ impl Fds {
             return Err(EOPNOTSUPP);
         }
         let path_only = flags & O_PATH != 0;
-        if flags & CREAT != 0 && flags & EXCL != 0 {
-            return Err(EEXIST);
-        }
-        if !path_only && flags & NOFOLLOW != 0 {
-            return Err(ELOOP);
+        if for_magic_link {
+            if flags & CREAT != 0 && flags & EXCL != 0 {
+                return Err(EEXIST);
+            }
+            if !path_only && flags & NOFOLLOW != 0 {
+                return Err(ELOOP);
+            }
         }
         let mut options = if path_only {
             OpenFlags::PATH
@@ -2180,17 +2170,44 @@ impl Fds {
                 options |= opt;
             }
         }
-        let node = fs.open_description_as(desc, options, creds)?;
-        let (kind, keep) = if path_only {
-            (
-                Kind::PathOnly(node),
-                flags & (O_PATH | DIRECTORY | NOFOLLOW),
-            )
+        if !for_magic_link {
+            for (bit, opt) in [
+                (CREAT, OpenFlags::CREAT),
+                (EXCL, OpenFlags::EXCL),
+                (NOFOLLOW, OpenFlags::NOFOLLOW),
+            ] {
+                if flags & bit != 0 {
+                    options |= opt;
+                }
+            }
+        }
+        let keep = if path_only {
+            flags & (O_PATH | DIRECTORY | NOFOLLOW)
         } else {
-            (
-                Kind::Node(node),
-                flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY),
-            )
+            flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY)
+        };
+        Ok((options, path_only, keep))
+    }
+
+    /// 按给定的 `OpenFileDescription` 直接重新打开并安装到 fd 表（供 `/proc/*/exe` 魔法链接复用）。
+    pub fn open_description_as(
+        &self,
+        fs: &BootVolume,
+        desc: &Arc<OpenFileDescription>,
+        flags: usize,
+        creds: &FsCreds,
+    ) -> Result<usize> {
+        let fd = self
+            .table
+            .borrow()
+            .free_from(0, self.soft_limit())
+            .ok_or(EMFILE)?;
+        let (options, path_only, keep) = Self::parse_open_flags(flags, true)?;
+        let node = fs.open_description_as(desc, options, creds)?;
+        let kind = if path_only {
+            Kind::PathOnly(node)
+        } else {
+            Kind::Node(node)
         };
         self.table
             .borrow_mut()
@@ -2198,6 +2215,7 @@ impl Fds {
         Ok(fd)
     }
 
+    /// 供 `OPENAT` 区分 `FsError::ExternalFd` 以接管非 VFS 的 `/proc/<pid>/fd/<n>` 魔法链接。
     pub fn open_as_fs_err(
         &self,
         fs: &BootVolume,
@@ -2212,66 +2230,14 @@ impl Fds {
             .borrow()
             .free_from(0, self.soft_limit())
             .ok_or(Err(EMFILE))?;
-        const CREAT: usize = 0x40;
-        const EXCL: usize = 0x80;
-        const TRUNC: usize = 0x200;
-        const DIRECTORY: usize = 0x10000;
-        const NOFOLLOW: usize = 0x20000;
-        const LARGEFILE: usize = 0x8000;
-        const NOCTTY: usize = 0x100;
-        if flags
-            & !(3
-                | CREAT
-                | EXCL
-                | TRUNC
-                | APPEND
-                | DIRECTORY
-                | NOFOLLOW
-                | CLOEXEC
-                | NONBLOCK
-                | LARGEFILE
-                | NOCTTY
-                | O_PATH)
-            != 0
-        {
-            return Err(Err(EOPNOTSUPP));
-        }
-        let path_only = flags & O_PATH != 0;
-        let mut options = if path_only {
-            OpenFlags::PATH
-        } else {
-            match flags & 3 {
-                0 => OpenFlags::RDONLY,
-                1 => OpenFlags::WRONLY,
-                2 => OpenFlags::RDWR,
-                _ => return Err(Err(EINVAL)),
-            }
-        };
-        for (bit, opt) in [
-            (CREAT, OpenFlags::CREAT),
-            (EXCL, OpenFlags::EXCL),
-            (TRUNC, OpenFlags::TRUNC),
-            (APPEND, OpenFlags::APPEND),
-            (DIRECTORY, OpenFlags::DIRECTORY),
-            (NOFOLLOW, OpenFlags::NOFOLLOW),
-        ] {
-            if flags & bit != 0 {
-                options |= opt;
-            }
-        }
+        let (options, path_only, keep) = Self::parse_open_flags(flags, false).map_err(Err)?;
         let node = fs
             .open_at_as_fs_err(base, path, options, mode as u16 & 0o7777, creds)
             .map_err(Ok)?;
-        let (kind, keep) = if path_only {
-            (
-                Kind::PathOnly(node),
-                flags & (O_PATH | DIRECTORY | NOFOLLOW),
-            )
+        let kind = if path_only {
+            Kind::PathOnly(node)
         } else {
-            (
-                Kind::Node(node),
-                flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY),
-            )
+            Kind::Node(node)
         };
         self.table
             .borrow_mut()

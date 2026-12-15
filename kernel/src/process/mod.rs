@@ -256,7 +256,6 @@ struct Task {
     sched_reset_on_fork: bool,
     rr_ticks: i64,
     comm: [u8; 16],
-    exe_path: String,
     exe_file: Arc<OpenFileDescription>,
     pdeathsig: i32,
     dumpable: u8,
@@ -386,14 +385,18 @@ impl Task {
 
         let name = raw.to_string();
         let mut proc_path = None;
+        let root = self.fs_context.borrow().root.clone();
         if let Some(dir) = &dir
             && dir.belongs_to(&self.mount_ns)
-            && let Ok(path) = dir.directory_path(&self.mount_ns)
-            && (path == "/proc"
-                || path.starts_with("/proc/")
-                || (path == "/" && raw.starts_with("proc/")))
+            && let Ok(rel) = dir.directory_path_relative_to(&self.mount_ns, root.as_deref())
         {
-            proc_path = Some(format!("{}/{name}", path.trim_end_matches('/')));
+            let path = rel.strip_prefix("(unreachable)").unwrap_or(&rel);
+            if path == "/proc"
+                || path.starts_with("/proc/")
+                || (path == "/" && raw.starts_with("proc/"))
+            {
+                proc_path = Some(format!("{}/{name}", path.trim_end_matches('/')));
+            }
         }
         Ok(TaskPath {
             dir,
@@ -1323,7 +1326,6 @@ impl Scheduler {
             sched_reset_on_fork: false,
             rr_ticks: self.timer.slice() as i64,
             comm: task.comm,
-            exe_path: task.exe_path.clone(),
             exe_file: task.exe_file.clone(),
             pdeathsig: 0,
             dumpable: task.dumpable,
@@ -2139,7 +2141,6 @@ impl Scheduler {
 struct Program {
     memory: Memory,
     context: UserContext,
-    exe_path: String,
     exe_file: Arc<OpenFileDescription>,
     comm: [u8; 16],
     creds: Creds,
@@ -2194,7 +2195,6 @@ fn load_program(
             return Ok(Program {
                 memory,
                 context,
-                exe_path: file.path_hint().to_string(),
                 exe_file: file.description(),
                 comm,
                 creds,
@@ -2257,7 +2257,6 @@ pub unsafe fn run(
     let Program {
         mut memory,
         context,
-        exe_path,
         exe_file,
         comm,
         creds,
@@ -2340,7 +2339,6 @@ pub unsafe fn run(
         sched_reset_on_fork: false,
         rr_ticks: sched.timer.slice() as i64,
         comm,
-        exe_path,
         exe_file,
         pdeathsig: 0,
         dumpable,

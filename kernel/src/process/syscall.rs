@@ -296,7 +296,7 @@ impl Scheduler {
                 } else {
                     let path = task.path(a, &raw)?;
                     if let Some(target) = self.proc_exe_target(task, &path)? {
-                        target.exe_path.clone()
+                        self.proc_exe_path(task, target)
                     } else {
                         self.with_proc_view(task, || {
                             volume
@@ -2781,7 +2781,6 @@ impl Scheduler {
                 task.memory = Rc::new(RefCell::new(program.memory));
                 let _ = task.files.mappings.reap();
                 task.context = program.context;
-                task.exe_path = program.exe_path;
                 task.exe_file = program.exe_file;
                 task.comm = program.comm;
                 if program.creds.euid != task.creds.euid || program.creds.egid != task.creds.egid {
@@ -3034,15 +3033,30 @@ impl Scheduler {
         let Some(tgid) = path.proc_exe_tgid(task.tgid) else {
             return Ok(None);
         };
-        // 仅当调用方当前根目录视图下挂载了 ProcFs（/proc）时才解析 /proc/{self,<pid>}/exe。
-        let has_proc = task
-            .vfs()
-            .stats_as(PathBase::Root, "/proc", &FsCreds::root())
-            .is_ok_and(|s| s.magic == 0x9fa0);
-        if !has_proc {
+        let parent = if path.name == "exe" {
+            "."
+        } else if let Some(p) = path.name.strip_suffix("/exe") {
+            if p.is_empty() { "/" } else { p }
+        } else {
+            return Ok(None);
+        };
+        // 按路径实际起点解析父目录，确认目标确实位于 ProcFs（兼容 jail 内挂载 /proc 与 chroot 前打开的宿主 /proc dirfd）。
+        let on_proc = self.with_proc_view(task, || {
+            task.vfs()
+                .stats_as(path.base(), parent, &FsCreds::root())
+                .is_ok_and(|s| s.magic == crate::fs::vfs::pseudo::PROC_SUPER_MAGIC)
+        });
+        if !on_proc {
             return Ok(None);
         }
         Ok(Some(self.check_proc_ptrace_read(task, tgid)?))
+    }
+
+    fn proc_exe_path(&self, reader: &Task, target: &Task) -> alloc::string::String {
+        let root = reader.fs_context.borrow().root.clone();
+        target
+            .exe_file
+            .path_relative_to(&reader.mount_ns, root.as_deref())
     }
 
     fn info_at(&self, task: &Task, dirfd: usize, address: usize, flags: usize) -> Result<Metadata> {
@@ -3078,7 +3092,7 @@ impl Scheduler {
                     uid: target.creds.uid,
                     gid: target.creds.gid,
                     nlink: 1,
-                    size: target.exe_path.len() as u64,
+                    size: self.proc_exe_path(task, target).len() as u64,
                     blocks: 0,
                     atime: 0,
                     mtime: 0,

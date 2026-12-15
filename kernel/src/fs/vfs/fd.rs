@@ -113,7 +113,7 @@ impl OpenFileDescription {
         }
     }
 
-    /// 相对于可选 `chroot` 根目录重建当前目录路径；若当前目录不在 `root` 子树内则返回 `NotFound`（`-ENOENT`）。
+    /// 相对于可选 `chroot` 根目录重建当前目录路径；若当前目录不在 `root` 子树内则返回 `(unreachable)` 前缀路径。
     pub fn directory_path_relative_to(
         &self,
         ns: &MountNamespace,
@@ -126,6 +126,35 @@ impl OpenFileDescription {
         let _root_origin = root.mount.namespace.upgrade();
         let _op = self.core.op_lock.lock();
         self.directory_path_locked(ns, Some(root))
+    }
+
+    /// 相对于可选 `chroot` 根目录重建文件或目录的可显示路径（供 `/proc/*/exe` 等使用）。
+    pub fn path_relative_to(
+        &self,
+        ns: &MountNamespace,
+        root: Option<&OpenFileDescription>,
+    ) -> String {
+        if self.kind == NodeKind::Directory
+            && let Ok(path) = self.directory_path_relative_to(ns, root)
+        {
+            return path;
+        }
+        let full = self.path_hint();
+        if let Some(root) = root
+            && let Ok(root_path) = root.directory_path(ns)
+            && root_path != "/"
+            && !root_path.starts_with("(unreachable)")
+        {
+            if full == root_path {
+                return "/".into();
+            }
+            if let Some(rest) = full.strip_prefix(&root_path)
+                && rest.starts_with('/')
+            {
+                return rest.into();
+            }
+        }
+        full.into()
     }
 
     fn directory_path_locked(

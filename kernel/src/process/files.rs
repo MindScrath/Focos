@@ -346,10 +346,6 @@ impl Executable {
         self.node.is_nosuid()
     }
 
-    pub fn path_hint(&self) -> &str {
-        self.node.path_hint()
-    }
-
     pub fn check_range(&self, offset: u64, size: usize) -> Result<()> {
         offset
             .checked_add(size as u64)
