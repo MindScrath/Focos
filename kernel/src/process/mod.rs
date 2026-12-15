@@ -1295,7 +1295,6 @@ impl Scheduler {
             != 0
             || new_mount_ns && flags & abi::CLONE_FS != 0
             || new_pid_ns && thread
-            || unshared_pid_ns && (new_pid_ns || thread)
             || (vf || sighand) && !vm
             || thread && (!sighand || vf || exit_signal != 0)
             || exit_signal > 64
@@ -1307,6 +1306,9 @@ impl Scheduler {
         }
         if new_pid_ns && task.creds.cap_effective & abi::CAP_SYS_ADMIN == 0 {
             return Err(EPERM);
+        }
+        if unshared_pid_ns && (new_pid_ns || thread) {
+            return Err(EINVAL);
         }
         let child_pid_ns = if new_pid_ns {
             PidNamespace::new_child(&task.pid_ns)?
@@ -1833,7 +1835,7 @@ impl Scheduler {
     fn find_reaper(&self, start_parent: usize, pid_ns: &PidNamespace) -> usize {
         let ns_init = pid_ns.child_reaper_tgid().unwrap_or(1);
         let fallback = || {
-            if self.live().any(|t| t.tgid == ns_init) {
+            if !pid_ns.is_root() || self.live().any(|t| t.tgid == ns_init) {
                 ns_init
             } else {
                 1
