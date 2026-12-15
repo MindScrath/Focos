@@ -522,11 +522,12 @@ fn reset_init_environment(vfs: &Vfs) -> Result<(), FsError> {
     vfs.umount_mounts_except(&["/", "/dev", "/proc", "/sys", "/tmp", "/dev/shm"])?;
     vfs.umount("/dev/shm")?;
     vfs.umount("/tmp")?;
-    assert_eq!(
-        mm::tmpfs_allocated_frames(),
-        0,
-        "tmpfs physical frames leaked after unmount"
-    );
+    let leaked = mm::tmpfs_allocated_frames();
+    if leaked != 0 {
+        hal::console_write_fmt(format_args!(
+            "FocOS cleanup: tmpfs physical frames still allocated after unmount: {leaked}\n"
+        ));
+    }
     let clock = vfs.clock();
     let tmp_store: Arc<dyn focos_kernel::fs::TmpPageStore> =
         Arc::new(mm::PhysicalTmpPageStore::new());

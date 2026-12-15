@@ -12651,4 +12651,106 @@ fn check_tmpfs_page_store() {
     assert_eq!(call(NR_FTRUNCATE, fd, 0, 0), 0);
     assert_eq!(call(NR_CLOSE, fd, 0, 0), 0);
     assert_eq!(call(NR_UNLINKAT, AT_FDCWD, path.as_ptr() as usize, 0), 0);
+
+    // 校验 size=/nr_blocks= 解析、非法参数 EINVAL、size=0 不限与 MS_REMOUNT 调整配额。
+    const NR_MKDIRAT: usize = 34;
+    const NR_UMOUNT2: usize = 39;
+    const NR_MOUNT: usize = 40;
+    const AT_REMOVEDIR: usize = 0x200;
+    const MS_REMOUNT: usize = 0x20;
+    let mp = c"/tmp/tmpfs_opt_mnt";
+    let _ = call(NR_UNLINKAT, AT_FDCWD, mp.as_ptr() as usize, AT_REMOVEDIR);
+    assert_eq!(call(NR_MKDIRAT, AT_FDCWD, mp.as_ptr() as usize, 0o755), 0);
+    for bad in [c"size=", c"size=abc", c"size=101%"] {
+        assert_eq!(
+            syscall(
+                NR_MOUNT,
+                [
+                    c"tmpfs".as_ptr() as usize,
+                    mp.as_ptr() as usize,
+                    c"tmpfs".as_ptr() as usize,
+                    0,
+                    bad.as_ptr() as usize,
+                    0,
+                ]
+            ),
+            -22
+        );
+    }
+    // size=0 表示无实例上限（可正常写入，statfs f_blocks=0）；随后 remount 为 nr_blocks=8
+    assert_eq!(
+        syscall(
+            NR_MOUNT,
+            [
+                c"tmpfs".as_ptr() as usize,
+                mp.as_ptr() as usize,
+                c"tmpfs".as_ptr() as usize,
+                0,
+                c"size=0".as_ptr() as usize,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut st0 = StatFs::default();
+    assert_eq!(
+        call(
+            NR_STATFS,
+            mp.as_ptr() as usize,
+            (&mut st0 as *mut StatFs) as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(st0.f_blocks, 0);
+    let f0 = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/tmpfs_opt_mnt/a".as_ptr() as usize,
+            0x42,
+            0o644,
+            0,
+            0,
+        ],
+    );
+    assert!(f0 >= 0);
+    assert_eq!(
+        syscall(
+            NR_PWRITE64,
+            [f0 as usize, b"ok".as_ptr() as usize, 2, 0, 0, 0]
+        ),
+        2
+    );
+    assert_eq!(call(NR_CLOSE, f0 as usize, 0, 0), 0);
+    assert_eq!(
+        syscall(
+            NR_MOUNT,
+            [
+                0,
+                mp.as_ptr() as usize,
+                0,
+                MS_REMOUNT,
+                c"nr_blocks=8".as_ptr() as usize,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut st1 = StatFs::default();
+    assert_eq!(
+        call(
+            NR_STATFS,
+            mp.as_ptr() as usize,
+            (&mut st1 as *mut StatFs) as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(st1.f_blocks, 8);
+    assert_eq!(call(NR_UMOUNT2, mp.as_ptr() as usize, 0, 0), 0);
+    assert_eq!(
+        call(NR_UNLINKAT, AT_FDCWD, mp.as_ptr() as usize, AT_REMOVEDIR),
+        0
+    );
 }

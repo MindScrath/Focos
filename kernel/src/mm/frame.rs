@@ -176,10 +176,11 @@ pub fn tmpfs_allocated_frames() -> usize {
     }
 }
 
-/// 基于物理页帧分配器的 `TmpFs` 存储后端（绕开内核静态堆，按总物理内存 50% 或挂载 `size=` 设上限并预留安全水位）。
+/// 基于物理页帧分配器的 `TmpFs` 存储后端（绕开内核静态堆，按全局物理内存 50% 预算并预留安全水位，支持用户 `size=`/`nr_blocks=` 与 remount）。
 #[cfg(target_arch = "riscv64")]
 pub struct PhysicalTmpPageStore {
-    max_pages_override: Option<usize>,
+    /// `0` 表示使用默认 50% 上限；`usize::MAX` 表示不设实例上限（`size=0`）；其余为用户请求的页数上限。
+    max_pages_override: core::sync::atomic::AtomicUsize,
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -191,14 +192,24 @@ impl PhysicalTmpPageStore {
 
     pub const fn new() -> Self {
         Self {
-            max_pages_override: None,
+            max_pages_override: core::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     pub const fn with_max_pages(max_pages: usize) -> Self {
         Self {
-            max_pages_override: Some(max_pages),
+            max_pages_override: core::sync::atomic::AtomicUsize::new(if max_pages == 0 {
+                usize::MAX
+            } else {
+                max_pages
+            }),
         }
+    }
+
+    fn global_budget(total_pages: usize) -> usize {
+        (total_pages / 2)
+            .max(2048)
+            .min(total_pages.saturating_sub(Self::RESERVE_FRAMES))
     }
 }
 
@@ -217,16 +228,20 @@ impl crate::fs::TmpPageStore for PhysicalTmpPageStore {
         }
         let ppn = {
             let mut alloc = FRAME_ALLOCATOR.lock();
-            if alloc.available_pages() <= Self::RESERVE_FRAMES {
+            let budget = Self::global_budget(alloc.total_pages());
+            if TMPFS_ALLOCATED_FRAMES.load(core::sync::atomic::Ordering::Relaxed) >= budget
+                || alloc.available_pages() <= Self::RESERVE_FRAMES
+            {
                 return Err(crate::fs::FsError::NoSpace);
             }
-            alloc.alloc().ok_or(crate::fs::FsError::NoSpace)?
+            let ppn = alloc.alloc().ok_or(crate::fs::FsError::NoSpace)?;
+            TMPFS_ALLOCATED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ppn
         };
         // SAFETY: 新分配的物理页由本 TmpFs 条目独占，清零避免信息泄漏。
         unsafe {
             ppn.clear();
         }
-        TMPFS_ALLOCATED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Ok(ppn.0 as u64)
     }
 
@@ -254,17 +269,34 @@ impl crate::fs::TmpPageStore for PhysicalTmpPageStore {
     }
 
     fn max_pages(&self) -> usize {
-        let default_cap = (total_frames() / 2).max(2048);
-        match self.max_pages_override {
-            Some(limit) => limit.min(default_cap),
-            None => default_cap,
+        match self
+            .max_pages_override
+            .load(core::sync::atomic::Ordering::Relaxed)
+        {
+            0 => (total_frames() / 2).max(2048),
+            limit => limit,
         }
     }
 
+    fn set_max_pages(&self, max_pages: usize) -> Result<(), crate::fs::FsError> {
+        let encoded = if max_pages == 0 {
+            usize::MAX
+        } else {
+            max_pages
+        };
+        self.max_pages_override
+            .store(encoded, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     fn free_pages(&self, used_pages: usize) -> usize {
+        let global_rem =
+            Self::global_budget(total_frames()).saturating_sub(tmpfs_allocated_frames());
+        let alloc_rem = available_frames().saturating_sub(Self::RESERVE_FRAMES);
         self.max_pages()
             .saturating_sub(used_pages)
-            .min(available_frames().saturating_sub(Self::RESERVE_FRAMES))
+            .min(global_rem)
+            .min(alloc_rem)
     }
 }
 

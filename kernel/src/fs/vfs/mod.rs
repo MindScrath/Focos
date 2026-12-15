@@ -410,6 +410,10 @@ pub trait Filesystem: Send + Sync {
         new_name: &str,
     ) -> Result<Option<(u64, bool)>, FsError>;
     fn sync(&self) -> Result<(), FsError>;
+    /// 重挂载时动态调整文件系统最大页数配额（目前仅 `TmpFs` 使用）。
+    fn reconfigure_max_pages(&self, _max_pages: usize) -> Result<(), FsError> {
+        Ok(())
+    }
     /// 卸载后端前的持久化与清理；默认执行 `sync()`。
     fn unmount(&self) -> Result<(), FsError> {
         self.sync()
@@ -1706,7 +1710,7 @@ impl Vfs {
         read_only: bool,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
-        self.remount_mount_flags_inner(cwd, target, read_only, None, false, creds)
+        self.remount_mount_flags_inner(cwd, target, read_only, None, false, None, creds)
     }
 
     pub fn remount_mount_flags_with_nosuid<'a>(
@@ -1727,7 +1731,7 @@ impl Vfs {
         nosuid: bool,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
-        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), false, creds)
+        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), false, None, creds)
     }
 
     pub fn remount_mount_as<'a>(
@@ -1738,9 +1742,22 @@ impl Vfs {
         nosuid: bool,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
-        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), true, creds)
+        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), true, None, creds)
     }
 
+    pub fn remount_mount_with_max_pages_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        read_only: bool,
+        nosuid: bool,
+        max_pages: Option<usize>,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
+        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), true, max_pages, creds)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn remount_mount_flags_inner<'a>(
         &self,
         cwd: impl Into<PathBase<'a>>,
@@ -1748,6 +1765,7 @@ impl Vfs {
         read_only: bool,
         nosuid: Option<bool>,
         sync_on_ro: bool,
+        max_pages: Option<usize>,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
         let cwd = cwd.into();
@@ -1761,6 +1779,11 @@ impl Vfs {
         }
         if !read_only && node.mount.fs.is_read_only() {
             return Err(FsError::ReadOnly);
+        }
+        if let Some(pages) = max_pages
+            && node.mount.fs.name() == "tmpfs"
+        {
+            node.mount.fs.reconfigure_max_pages(pages)?;
         }
         let was_read_only = node.mount.effective_read_only();
         if read_only && !was_read_only {
