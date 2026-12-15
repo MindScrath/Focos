@@ -6084,6 +6084,7 @@ extern "C" fn start(stack: *const usize) -> ! {
             b"user: ltp signal cap msync rdhup edge",
             check_ltp_signal_cap_edge,
         ),
+        probe(b"user: pidns", check_pidns),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
@@ -12552,4 +12553,119 @@ fn check_ltp_signal_cap_edge() {
         exit(0);
     }
     assert_eq!(wait(cap_child), 0);
+}
+
+fn check_pidns() {
+    const NR_UNSHARE: usize = 97;
+    const NR_KILL: usize = 129;
+    const NR_SETUID: usize = 146;
+    const NR_GETPID: usize = 172;
+    const NR_GETPPID: usize = 173;
+    const NR_GETTID: usize = 178;
+    const NR_CLONE: usize = 220;
+    const CLONE_VM: usize = 0x0000_0100;
+    const CLONE_SIGHAND: usize = 0x0000_0800;
+    const CLONE_THREAD: usize = 0x0001_0000;
+    const CLONE_NEWPID: usize = 0x2000_0000;
+    const SIGCHLD: usize = 17;
+
+    // 1. 参数与权限边界：CLONE_NEWPID | CLONE_THREAD -> -EINVAL(-22)；非 root -> -EPERM(-1)。
+    assert_eq!(
+        syscall(
+            NR_CLONE,
+            [
+                CLONE_NEWPID | CLONE_VM | CLONE_SIGHAND | CLONE_THREAD,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+        ),
+        -22
+    );
+    let nonroot = fork();
+    if nonroot == 0 {
+        assert_eq!(call(NR_SETUID, 1000, 0, 0), 0);
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWPID, 0, 0), -1);
+        assert_eq!(
+            syscall(NR_CLONE, [CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0, 0]),
+            -1
+        );
+        exit(0);
+    }
+    assert_eq!(wait(nonroot), 0);
+
+    // 2. clone(CLONE_NEWPID | SIGCHLD)：子命名空间 PID 1 语义、内部信号免疫、父命名空间 SIGKILL 强制终止与 zap。
+    let mut ready_pipe = [-1i32; 2];
+    assert_eq!(call(59, ready_pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let mut hold_pipe = [-1i32; 2];
+    assert_eq!(call(59, hold_pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let outer_pid = call(NR_GETPID, 0, 0, 0);
+    let ns_init = syscall(NR_CLONE, [CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0, 0]);
+    assert!(ns_init >= 0);
+    if ns_init == 0 {
+        assert_eq!(call(NR_GETPID, 0, 0, 0), 1);
+        assert_eq!(call(NR_GETTID, 0, 0, 0), 1);
+        assert_eq!(call(NR_GETPPID, 0, 0, 0), 0);
+        // 命名空间内不能向外部父进程发信号。
+        if outer_pid != 1 {
+            assert_eq!(call(NR_KILL, outer_pid as usize, 0, 0), -3);
+        }
+        // 子进程在命名空间内看到 pid==2, ppid==1，且发往命名空间 PID 1 的未捕获 SIGKILL 被忽略。
+        let gc = fork();
+        assert!(gc >= 0);
+        if gc == 0 {
+            assert_eq!(call(NR_GETPID, 0, 0, 0), 2);
+            assert_eq!(call(NR_GETPPID, 0, 0, 0), 1);
+            assert_eq!(call(NR_KILL, 1, 9, 0), 0);
+            assert_eq!(call(NR_KILL, 1, 10, 0), 0);
+            let mut b = [0u8; 1];
+            assert_eq!(write(ready_pipe[1] as usize, b"R"), 1);
+            let _ = read(hold_pipe[0] as usize, &mut b);
+            exit(0);
+        }
+        // 嵌套第二层 PID 命名空间：内层仍为 PID 1。
+        let nested = syscall(NR_CLONE, [CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0, 0]);
+        assert!(nested >= 0);
+        if nested == 0 {
+            assert_eq!(call(NR_GETPID, 0, 0, 0), 1);
+            assert_eq!(call(NR_GETPPID, 0, 0, 0), 0);
+            exit(7);
+        }
+        assert!(nested > 1);
+        assert_eq!(wait(nested), 7 << 8);
+        // 阻塞等待父命名空间强制 SIGKILL，验证 zap 清理残留孙进程。
+        let mut b = [0u8; 1];
+        let _ = read(hold_pipe[0] as usize, &mut b);
+        exit(0);
+    }
+    assert_eq!(call(57, ready_pipe[1] as usize, 0, 0), 0);
+    let mut b = [0u8; 1];
+    assert_eq!(read(ready_pipe[0] as usize, &mut b), 1);
+    assert_eq!(b[0], b'R');
+    assert_eq!(call(57, ready_pipe[0] as usize, 0, 0), 0);
+    assert_eq!(call(NR_KILL, ns_init as usize, 9, 0), 0);
+    assert_eq!(wait(ns_init), 9);
+    assert_eq!(call(57, hold_pipe[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, hold_pipe[1] as usize, 0, 0), 0);
+
+    // 3. unshare(CLONE_NEWPID)：自身 PID 不变，首个子进程为新命名空间 PID 1，其退出后再次 fork 返 -ENOMEM(-12)。
+    let unshare_holder = fork();
+    if unshare_holder == 0 {
+        let before = call(NR_GETPID, 0, 0, 0);
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWPID, 0, 0), 0);
+        assert_eq!(call(NR_GETPID, 0, 0, 0), before);
+        let first = fork();
+        assert!(first >= 0);
+        if first == 0 {
+            assert_eq!(call(NR_GETPID, 0, 0, 0), 1);
+            assert_eq!(call(NR_GETPPID, 0, 0, 0), 0);
+            exit(0);
+        }
+        assert_eq!(wait(first), 0);
+        assert_eq!(syscall(NR_CLONE, [SIGCHLD, 0, 0, 0, 0, 0]), -12);
+        exit(0);
+    }
+    assert_eq!(wait(unshare_holder), 0);
 }

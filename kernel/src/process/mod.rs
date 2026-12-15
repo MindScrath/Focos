@@ -218,6 +218,172 @@ struct DeadThreads {
     leader_status: Option<i32>,
 }
 
+const MAX_PID_NS_LEVEL: usize = 32;
+
+pub(super) struct PidNamespace {
+    level: usize,
+    parent: Option<Rc<PidNamespace>>,
+    next_vpid: Cell<usize>,
+    global_to_local: RefCell<BTreeMap<usize, usize>>,
+    local_to_global: RefCell<BTreeMap<usize, usize>>,
+    child_reaper_tgid: Cell<Option<usize>>,
+    dead: Cell<bool>,
+}
+
+impl PidNamespace {
+    fn root() -> Rc<Self> {
+        Rc::new(Self {
+            level: 0,
+            parent: None,
+            next_vpid: Cell::new(2),
+            global_to_local: RefCell::new(BTreeMap::new()),
+            local_to_global: RefCell::new(BTreeMap::new()),
+            child_reaper_tgid: Cell::new(Some(1)),
+            dead: Cell::new(false),
+        })
+    }
+
+    pub(super) fn new_child(parent: &Rc<Self>) -> Result<Rc<Self>> {
+        if parent.level >= MAX_PID_NS_LEVEL {
+            return Err(EINVAL);
+        }
+        Ok(Rc::new(Self {
+            level: parent.level + 1,
+            parent: Some(parent.clone()),
+            next_vpid: Cell::new(1),
+            global_to_local: RefCell::new(BTreeMap::new()),
+            local_to_global: RefCell::new(BTreeMap::new()),
+            child_reaper_tgid: Cell::new(None),
+            dead: Cell::new(false),
+        }))
+    }
+
+    pub(super) fn is_root(&self) -> bool {
+        self.level == 0
+    }
+
+    pub(super) fn is_dead(&self) -> bool {
+        let mut cur = Some(self);
+        while let Some(ns) = cur {
+            if ns.dead.get() {
+                return true;
+            }
+            cur = ns.parent.as_deref();
+        }
+        false
+    }
+
+    pub(super) fn mark_dead(&self) {
+        self.dead.set(true);
+    }
+
+    pub(super) fn child_reaper_tgid(&self) -> Option<usize> {
+        self.child_reaper_tgid.get()
+    }
+
+    /// 在本命名空间及所有祖先命名空间登记新任务全局 ID。
+    pub(super) fn register_global(&self, global_id: usize, is_group_leader: bool) {
+        let mut cur = Some(self);
+        while let Some(ns) = cur {
+            if ns.level > 0 {
+                let mut vpid = ns.next_vpid.get();
+                let mut l2g = ns.local_to_global.borrow_mut();
+                while vpid == 0 || l2g.contains_key(&vpid) {
+                    vpid = vpid.wrapping_add(1).max(1);
+                }
+                ns.next_vpid.set(vpid.wrapping_add(1).max(1));
+                l2g.insert(vpid, global_id);
+                ns.global_to_local.borrow_mut().insert(global_id, vpid);
+                if vpid == 1 && is_group_leader && ns.child_reaper_tgid.get().is_none() {
+                    ns.child_reaper_tgid.set(Some(global_id));
+                }
+            }
+            cur = ns.parent.as_deref();
+        }
+    }
+
+    /// 从本命名空间及所有祖先命名空间注销已回收的全局 ID。
+    pub(super) fn unregister_global(&self, global_id: usize) {
+        let mut cur = Some(self);
+        while let Some(ns) = cur {
+            if ns.level > 0
+                && let Some(vpid) = ns.global_to_local.borrow_mut().remove(&global_id)
+            {
+                ns.local_to_global.borrow_mut().remove(&vpid);
+                if ns.child_reaper_tgid.get() == Some(global_id) {
+                    ns.child_reaper_tgid.set(None);
+                }
+            }
+            cur = ns.parent.as_deref();
+        }
+    }
+
+    /// 仅在 fork 写入 CHILD_SETTID/PARENT_SETTID 失败时回滚未提交的登记。
+    fn rollback_register(&self, global_id: usize) {
+        let mut cur = Some(self);
+        while let Some(ns) = cur {
+            if ns.level > 0
+                && let Some(vpid) = ns.global_to_local.borrow_mut().remove(&global_id)
+            {
+                ns.local_to_global.borrow_mut().remove(&vpid);
+                if ns.child_reaper_tgid.get() == Some(global_id) {
+                    ns.child_reaper_tgid.set(None);
+                    if vpid == 1 && ns.local_to_global.borrow().is_empty() {
+                        ns.next_vpid.set(1);
+                    }
+                }
+            }
+            cur = ns.parent.as_deref();
+        }
+    }
+
+    /// 将全局 ID 翻译为本命名空间内的局部 PID（不可见返回 0）。
+    pub(super) fn vpid_of(&self, global_id: usize) -> usize {
+        if global_id == 0 {
+            return 0;
+        }
+        if self.level == 0 {
+            return global_id;
+        }
+        self.global_to_local
+            .borrow()
+            .get(&global_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 将本命名空间内的局部 PID 翻译为全局 ID（不存在返回 `None`）。
+    pub(super) fn global_of(&self, vpid: usize) -> Option<usize> {
+        if vpid == 0 {
+            return None;
+        }
+        if self.level == 0 {
+            return Some(vpid);
+        }
+        self.local_to_global.borrow().get(&vpid).copied()
+    }
+
+    pub(super) fn contains_global(&self, global_id: usize) -> bool {
+        self.vpid_of(global_id) != 0
+    }
+
+    /// 判断 `self` 是否是 `other` 的严格祖先命名空间。
+    pub(super) fn is_strict_ancestor_of(self: &Rc<Self>, other: &Rc<Self>) -> bool {
+        let mut cur = other.parent.as_ref();
+        while let Some(ns) = cur {
+            if Rc::ptr_eq(self, ns) {
+                return true;
+            }
+            cur = ns.parent.as_ref();
+        }
+        false
+    }
+
+    pub(super) fn is_same_or_ancestor_of(self: &Rc<Self>, other: &Rc<Self>) -> bool {
+        Rc::ptr_eq(self, other) || self.is_strict_ancestor_of(other)
+    }
+}
+
 struct Task {
     pid: usize,
     tgid: usize,
@@ -231,6 +397,8 @@ struct Task {
     exit_signal: usize,
     files: Rc<ProcessFiles>,
     mount_ns: Arc<MountNamespace>,
+    pid_ns: Rc<PidNamespace>,
+    pid_ns_for_children: Rc<PidNamespace>,
     context: UserContext,
     memory: Rc<RefCell<Memory>>,
     fds: Fds,
@@ -301,6 +469,10 @@ impl Task {
             gid: self.creds.gid,
             groups: self.creds.groups.clone(),
         }
+    }
+
+    pub(super) fn is_ns_init(&self) -> bool {
+        self.pid_ns.vpid_of(self.tgid) == 1
     }
 
     fn vfs(&self) -> Vfs {
@@ -559,6 +731,7 @@ struct Zombie {
     status: i32,
     usage: Usage,
     total_usage: Usage,
+    pid_ns: Rc<PidNamespace>,
 }
 
 struct Scheduler {
@@ -1101,6 +1274,7 @@ impl Scheduler {
         let sighand = flags & SIGHAND != 0;
         let exit_signal = flags & abi::CSIGNAL;
         let new_mount_ns = flags & abi::CLONE_NEWNS != 0;
+        let new_pid_ns = flags & abi::CLONE_NEWPID != 0;
         if flags
             & !(abi::CSIGNAL
                 | VFORK_VM
@@ -1111,6 +1285,7 @@ impl Scheduler {
                 | abi::CLONE_FS
                 | abi::CLONE_FILES
                 | abi::CLONE_NEWNS
+                | abi::CLONE_NEWPID
                 | abi::CLONE_IO
                 | SIGHAND
                 | THREAD
@@ -1118,14 +1293,25 @@ impl Scheduler {
                 | DETACHED)
             != 0
             || new_mount_ns && flags & abi::CLONE_FS != 0
+            || new_pid_ns && (thread || sighand)
             || (vf || sighand) && !vm
             || thread && (!sighand || vf || exit_signal != 0)
             || exit_signal > 64
         {
             return Err(EINVAL);
         }
-        if new_mount_ns && task.creds.euid != 0 {
+        if (new_mount_ns || new_pid_ns) && task.creds.euid != 0 {
             return Err(EPERM);
+        }
+        let child_pid_ns = if new_pid_ns {
+            PidNamespace::new_child(&task.pid_ns)?
+        } else if thread {
+            task.pid_ns.clone()
+        } else {
+            task.pid_ns_for_children.clone()
+        };
+        if child_pid_ns.is_dead() {
+            return Err(ENOMEM);
         }
         if task.creds.uid != 0 && task.creds.euid != 0 {
             let uid = task.creds.uid;
@@ -1181,15 +1367,25 @@ impl Scheduler {
         }
         context.set_result(0);
         context.finish_syscall();
-        if flags & CHILD_SETTID != 0 {
-            memory
+        child_pid_ns.register_global(pid, !thread);
+        let child_vpid = child_pid_ns.vpid_of(pid);
+        let parent_vpid = task.pid_ns.vpid_of(pid);
+        if flags & CHILD_SETTID != 0
+            && let Err(err) = memory
                 .borrow()
-                .write(child_tid, &(pid as i32).to_le_bytes())?;
+                .write(child_tid, &(child_vpid as i32).to_le_bytes())
+        {
+            child_pid_ns.rollback_register(pid);
+            return Err(err);
         }
-        if flags & PARENT_SETTID != 0 {
-            task.memory
+        if flags & PARENT_SETTID != 0
+            && let Err(err) = task
+                .memory
                 .borrow()
-                .write(parent_tid, &(pid as i32).to_le_bytes())?;
+                .write(parent_tid, &(parent_vpid as i32).to_le_bytes())
+        {
+            child_pid_ns.rollback_register(pid);
+            return Err(err);
         }
         let child_stack_limit = if thread {
             task.stack_limit.clone()
@@ -1235,6 +1431,8 @@ impl Scheduler {
             },
             files: task.files.clone(),
             mount_ns,
+            pid_ns: child_pid_ns.clone(),
+            pid_ns_for_children: child_pid_ns,
             context,
             memory,
             fds: if flags & abi::CLONE_FILES != 0 {
@@ -1308,7 +1506,7 @@ impl Scheduler {
         if vf {
             Ok(Action::Block(Wait::Vfork(pid)))
         } else {
-            Ok(Action::Return(pid))
+            Ok(Action::Return(parent_vpid))
         }
     }
 
@@ -1323,8 +1521,22 @@ impl Scheduler {
         if wanted as i32 == i32::MIN {
             return Err(ESRCH);
         }
+        let raw_sel = wanted as i32 as isize;
+        let selector = if raw_sel > 0 {
+            let Some(g) = task.pid_ns.global_of(raw_sel as usize) else {
+                return Err(ECHILD);
+            };
+            g as isize
+        } else if raw_sel < -1 {
+            let Some(g) = task.pid_ns.global_of(raw_sel.unsigned_abs()) else {
+                return Err(ECHILD);
+            };
+            -(g as isize)
+        } else {
+            raw_sel
+        };
         let wanted = ChildWait {
-            selector: wanted as i32 as isize,
+            selector,
             options: flags,
             exited: true,
         };
@@ -1346,9 +1558,11 @@ impl Scheduler {
                 m.write(address, &z.status.to_le_bytes())?;
             }
             let child = self.zombies.swap_remove(i);
+            let ret_pid = task.pid_ns.vpid_of(child.pid);
+            child.pid_ns.unregister_global(child.pid);
             runtime::unregister_tgid(child.pid);
             task.children_usage.accumulate(child.total_usage);
-            return Ok(Action::Return(child.pid));
+            return Ok(Action::Return(ret_pid));
         }
         let mut children = self
             .live()
@@ -1372,7 +1586,7 @@ impl Scheduler {
                     m.write(address, &status.to_le_bytes())?;
                 }
                 child.group_signals.borrow_mut().wait_status = None;
-                return Ok(Action::Return(child.tgid));
+                return Ok(Action::Return(task.pid_ns.vpid_of(child.tgid)));
             }
         }
         if flags & abi::WNOHANG != 0 {
@@ -1401,13 +1615,23 @@ impl Scheduler {
                 if id == 0 || id > i32::MAX as usize {
                     return Err(EINVAL);
                 }
-                id as isize
+                let Some(g) = task.pid_ns.global_of(id) else {
+                    return Err(ECHILD);
+                };
+                g as isize
             }
             P_PGID => {
                 if id > i32::MAX as usize {
                     return Err(EINVAL);
                 }
-                if id == 0 { 0 } else { -(id as isize) }
+                if id == 0 {
+                    0
+                } else {
+                    let Some(g) = task.pid_ns.global_of(id) else {
+                        return Err(ECHILD);
+                    };
+                    -(g as isize)
+                }
             }
             _ => return Err(EINVAL),
         };
@@ -1449,10 +1673,11 @@ impl Scheduler {
                 z.total_usage.write(&m, usage, self.timer.frequency)?;
             }
             if infop != 0 {
-                m.write(infop, &encode_siginfo(z.pid, z.status))?;
+                m.write(infop, &encode_siginfo(task.pid_ns.vpid_of(z.pid), z.status))?;
             }
             if options & WNOWAIT == 0 {
                 let child = self.zombies.swap_remove(i);
+                child.pid_ns.unregister_global(child.pid);
                 runtime::unregister_tgid(child.pid);
                 task.children_usage.accumulate(child.total_usage);
             }
@@ -1477,7 +1702,10 @@ impl Scheduler {
                     total.write(&m, usage, self.timer.frequency)?;
                 }
                 if infop != 0 {
-                    m.write(infop, &encode_siginfo(child.tgid, status))?;
+                    m.write(
+                        infop,
+                        &encode_siginfo(task.pid_ns.vpid_of(child.tgid), status),
+                    )?;
                 }
                 if options & WNOWAIT == 0 {
                     child.group_signals.borrow_mut().wait_status = None;
@@ -1574,6 +1802,9 @@ impl Scheduler {
         let final_cpu_ns =
             signal::cpu_ticks_to_ns(task.usage.user.saturating_add(task.usage.system));
         task.freeze_thread_cpu_timers(final_cpu_ns);
+        if task.pid != task.tgid {
+            task.pid_ns.unregister_global(task.pid);
+        }
         let mut dead = task.dead_threads.borrow_mut();
         dead.usage.accumulate(task.usage);
         dead.children.accumulate(task.children_usage);
@@ -1594,11 +1825,16 @@ impl Scheduler {
         }
     }
 
-    fn find_reaper(&self, start_parent: usize) -> usize {
+    fn find_reaper(&self, start_parent: usize, pid_ns: &PidNamespace) -> usize {
+        let ns_init = pid_ns.child_reaper_tgid().unwrap_or(1);
         let mut cur = start_parent;
         for _ in 0..1024 {
-            if cur <= 1 {
-                return 1;
+            if cur <= 1 || cur == ns_init {
+                return if cur == ns_init && self.live().any(|t| t.tgid == ns_init) {
+                    ns_init
+                } else {
+                    1
+                };
             }
             if let Some(t) = self.live().find(|t| t.tgid == cur) {
                 if t.group_signals.borrow().is_child_subreaper {
@@ -1608,10 +1844,59 @@ impl Scheduler {
             } else if let Some(z) = self.zombies.iter().find(|z| z.pid == cur) {
                 cur = z.parent;
             } else {
-                return 1;
+                return if self.live().any(|t| t.tgid == ns_init) {
+                    ns_init
+                } else {
+                    1
+                };
             }
         }
-        1
+        if self.live().any(|t| t.tgid == ns_init) {
+            ns_init
+        } else {
+            1
+        }
+    }
+
+    /// 非根 PID 命名空间的 PID 1 退出时，标记命名空间死亡并强制清理其中全部残留任务与僵尸。
+    fn zap_pid_ns(&mut self, ns: &Rc<PidNamespace>) {
+        ns.mark_dead();
+        loop {
+            let member = if let Some(t) = self
+                .ready
+                .remove_where(|t| ns.is_same_or_ancestor_of(&t.pid_ns))
+            {
+                Some(t)
+            } else {
+                self.blocked
+                    .iter()
+                    .position(|(t, _)| ns.is_same_or_ancestor_of(&t.pid_ns))
+                    .map(|i| self.blocked.swap_remove(i).0)
+            };
+            let Some(member) = member else { break };
+            self.end_thread(&member);
+            if Rc::strong_count(&member.memory) == 1 {
+                member
+                    .files
+                    .shm
+                    .detach_all(&mut member.memory.borrow_mut(), member.tgid);
+            }
+            member.files.locks.release_pid(member.tgid);
+            member.pid_ns.unregister_global(member.pid);
+            runtime::unregister_tgid(member.tgid);
+            let mappings = member.files.mappings.clone();
+            drop(member);
+            let _ = mappings.reap();
+        }
+        self.zombies.retain(|z| {
+            if ns.is_same_or_ancestor_of(&z.pid_ns) {
+                z.pid_ns.unregister_global(z.pid);
+                runtime::unregister_tgid(z.pid);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn exit_task(&mut self, task: Task, status: i32, whole_group: bool) -> Option<i32> {
@@ -1664,7 +1949,10 @@ impl Scheduler {
             runtime::unregister_tgid(1);
             return Some(status);
         }
-        let reaper = self.find_reaper(task.parent);
+        if !task.pid_ns.is_root() && task.pid_ns.child_reaper_tgid() == Some(task.tgid) {
+            self.zap_pid_ns(&task.pid_ns);
+        }
+        let reaper = self.find_reaper(task.parent, &task.pid_ns);
         for child in self
             .ready
             .iter_mut()
@@ -1689,6 +1977,7 @@ impl Scheduler {
                 z.parent = reaper;
                 z.exit_signal = SIGCHLD;
                 if reaper_auto_reaps {
+                    z.pid_ns.unregister_global(z.pid);
                     runtime::unregister_tgid(z.pid);
                     return false;
                 }
@@ -1701,7 +1990,12 @@ impl Scheduler {
             && let Some(r) = self.live().find(|t| t.tgid == reaper)
         {
             for (zpid, zuid, zstatus) in reparented_zombies {
-                let _ = r.queue_group_signal(signal::Info::child(SIGCHLD, zpid, zuid, zstatus));
+                let _ = r.queue_group_signal(signal::Info::child(
+                    SIGCHLD,
+                    r.pid_ns.vpid_of(zpid),
+                    zuid,
+                    zstatus,
+                ));
             }
         }
         if task.exit_signal != 0
@@ -1709,7 +2003,7 @@ impl Scheduler {
         {
             let _ = parent.queue_group_signal(signal::Info::child(
                 task.exit_signal,
-                task.tgid,
+                parent.pid_ns.vpid_of(task.tgid),
                 task.creds.uid,
                 status,
             ));
@@ -1719,6 +2013,7 @@ impl Scheduler {
                 .live()
                 .any(|t| t.tgid == task.parent && t.auto_reap_children())
         {
+            task.pid_ns.unregister_global(task.tgid);
             runtime::unregister_tgid(task.tgid);
             return None;
         }
@@ -1738,6 +2033,7 @@ impl Scheduler {
             status,
             usage,
             total_usage,
+            pid_ns: task.pid_ns,
         });
         None
     }
@@ -2033,7 +2329,7 @@ impl Scheduler {
                             Ok(Action::Block(wait)) => {
                                 task.usage.voluntary += 1;
                                 if let Wait::Vfork(pid) = wait {
-                                    task.finish(pid as isize);
+                                    task.finish(task.pid_ns.vpid_of(pid) as isize);
                                 }
                                 runtime::set_task_state(&task, runtime::SLEEPING);
                                 self.blocked.push((task, wait));
@@ -2230,6 +2526,8 @@ pub unsafe fn run(
         exit_signal: SIGCHLD,
         files: files.clone(),
         mount_ns,
+        pid_ns: PidNamespace::root(),
+        pid_ns_for_children: PidNamespace::root(),
         context,
         memory: Rc::new(RefCell::new(memory)),
         fds,

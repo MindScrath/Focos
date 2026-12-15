@@ -20,6 +20,7 @@ pub(super) struct Info {
     timer_id: Option<i32>,
     overrun: i32,
     value: usize,
+    force_init: bool,
 }
 
 impl Info {
@@ -32,6 +33,7 @@ impl Info {
             timer_id: None,
             overrun: 0,
             value: 0,
+            force_init: false,
         }
     }
     pub fn timer(sig: usize, timer_id: i32, overrun: i32, value: usize) -> Self {
@@ -43,6 +45,7 @@ impl Info {
             timer_id: Some(timer_id),
             overrun,
             value,
+            force_init: false,
         }
     }
     pub fn child(sig: usize, pid: usize, uid: u32, status: i32) -> Self {
@@ -63,6 +66,7 @@ impl Info {
             timer_id: None,
             overrun: 0,
             value: value as usize,
+            force_init: false,
         }
     }
     pub fn fault(sig: usize, address: usize) -> Self {
@@ -74,6 +78,7 @@ impl Info {
             timer_id: None,
             overrun: 0,
             value: address,
+            force_init: false,
         }
     }
     pub fn to_signalfd_siginfo(self) -> abi::SignalfdSiginfo {
@@ -133,6 +138,13 @@ impl Signals {
     fn mask(&self) -> u64 {
         self.bits
     }
+    fn has_force_init(&self, sig: usize) -> bool {
+        if sig < 32 {
+            self.standard.get(&sig).is_some_and(|i| i.force_init)
+        } else {
+            self.realtime.iter().any(|i| i.sig == sig && i.force_init)
+        }
+    }
     fn recompute_bits(&mut self) {
         let mut bits = 0u64;
         for &sig in self.standard.keys() {
@@ -158,7 +170,10 @@ impl Signals {
             self.timers.try_reserve(1).map_err(|_| EAGAIN)?;
             self.timers.push_back(info);
         } else if info.sig < 32 {
-            if self.standard.contains_key(&info.sig) {
+            if let Some(existing) = self.standard.get_mut(&info.sig) {
+                if info.force_init {
+                    existing.force_init = true;
+                }
                 return Ok(false);
             }
             self.standard.insert(info.sig, info);
@@ -431,13 +446,18 @@ pub(super) struct TimerUpdates {
 impl Task {
     pub(super) fn ignores(&self, sig: usize) -> bool {
         let handler = self.signal_action(sig).handler;
-        if self.tgid == 1 && handler == 0 {
+        if self.is_ns_init() && handler == 0 {
             return true;
         }
         handler == 1 || handler == 0 && matches!(sig, 17 | 18 | 23 | 28)
     }
     pub(super) fn is_default_stop(&self, sig: usize) -> bool {
-        self.tgid != 1 && (19..=22).contains(&sig) && self.signal_action(sig).handler == 0
+        !self.is_ns_init() && (19..=22).contains(&sig) && self.signal_action(sig).handler == 0
+    }
+    fn is_forced_pending(&self, sig: usize) -> bool {
+        self.claimed.is_some_and(|i| i.sig == sig && i.force_init)
+            || self.pending.has_force_init(sig)
+            || self.group_signals.borrow().pending.has_force_init(sig)
     }
     pub(super) fn discard_signal(&mut self, sig: usize) {
         let mut dropped_timers = alloc::vec::Vec::new();
@@ -472,7 +492,7 @@ impl Task {
     }
     pub(super) fn consume_default_stop(&mut self) -> bool {
         if let Some(sig) = self.next_signal()
-            && self.is_default_stop(sig)
+            && (self.is_default_stop(sig) || (sig == 19 && self.is_forced_pending(sig)))
         {
             let _ = self.take_signal(sig);
             self.group_signals
@@ -487,7 +507,7 @@ impl Task {
         Ok(())
     }
     fn queue_thread_signal_checked(&mut self, info: Info) -> Result<bool> {
-        if !self.ignores(info.sig) || self.signal_mask & bit(info.sig) != 0 {
+        if info.force_init || !self.ignores(info.sig) || self.signal_mask & bit(info.sig) != 0 {
             return self.pending.push_checked(info);
         }
         Ok(false)
@@ -498,7 +518,10 @@ impl Task {
     }
     fn queue_group_signal_checked(&self, info: Info, group_blocked_mask: u64) -> Result<bool> {
         let mut group = self.group_signals.borrow_mut();
-        if !self.ignores(info.sig) || (self.signal_mask | group_blocked_mask) & bit(info.sig) != 0 {
+        if info.force_init
+            || !self.ignores(info.sig)
+            || (self.signal_mask | group_blocked_mask) & bit(info.sig) != 0
+        {
             return group.pending.push_checked(info);
         }
         Ok(false)
@@ -528,7 +551,7 @@ impl Task {
         let mut next = None;
         while mask != 0 {
             let sig = mask.trailing_zeros() as usize + 1;
-            if self.ignores(sig) {
+            if self.ignores(sig) && !self.is_forced_pending(sig) {
                 self.discard_signal(sig);
             } else if next.is_none() {
                 next = Some(sig);
@@ -1039,18 +1062,24 @@ impl Scheduler {
         if pid <= 0 {
             return Err(ESRCH);
         }
-        let pid_u = pid as usize;
+        let Some(pid_u) = task.pid_ns.global_of(pid as usize) else {
+            return Err(ESRCH);
+        };
         let target_tgid = if task.pid == pid_u || task.tgid == pid_u {
-            task.tgid as i32
+            task.tgid
         } else if let Some(t) = self.live().find(|t| t.pid == pid_u || t.tgid == pid_u) {
-            t.tgid as i32
+            t.tgid
         } else {
             return Err(ESRCH);
         };
+        let target_vpid = task.pid_ns.vpid_of(target_tgid);
+        if target_vpid == 0 {
+            return Err(ESRCH);
+        }
         self.send_signal_with_info(
             task,
             nr::KILL,
-            target_tgid as usize,
+            target_vpid,
             sig as usize,
             0,
             Some((code, value)),
@@ -1076,20 +1105,40 @@ impl Scheduler {
         }
         let sender = task.tgid;
         let pg = task.group;
+        let sender_ns = task.pid_ns.clone();
+        let global_target = if nr != nr::KILL || target > 0 {
+            sender_ns.global_of(target as usize)
+        } else if target < -1 {
+            sender_ns.global_of(target.unsigned_abs() as usize)
+        } else {
+            None
+        };
+        let global_tgid = if nr == nr::TGKILL {
+            sender_ns.global_of(a as u32 as usize)
+        } else {
+            None
+        };
         let matches = |t: &Task| {
             if nr != nr::KILL {
-                t.pid == target as usize && (nr != nr::TGKILL || t.tgid == a as u32 as usize)
+                global_target == Some(t.pid) && (nr != nr::TGKILL || global_tgid == Some(t.tgid))
             } else {
                 match target {
-                    0 => t.group == pg,
-                    -1 => t.tgid != 1 && t.tgid != sender,
-                    n if n < 0 => t.group == n.unsigned_abs() as usize,
-                    n => t.tgid == n as usize,
+                    0 => t.group == pg && sender_ns.contains_global(t.tgid),
+                    -1 => {
+                        sender_ns.contains_global(t.tgid)
+                            && t.tgid != sender
+                            && sender_ns.vpid_of(t.tgid) != 1
+                    }
+                    n if n < 0 => {
+                        global_target.is_some_and(|g| t.group == g)
+                            && sender_ns.contains_global(t.tgid)
+                    }
+                    _ => global_target == Some(t.tgid),
                 }
             }
         };
         let (code, value) = queued.unwrap_or((if nr == nr::KILL { 0 } else { -6 }, 0));
-        let info = Info {
+        let base_info = Info {
             sig: sig as usize,
             code,
             sender,
@@ -1097,6 +1146,7 @@ impl Scheduler {
             timer_id: None,
             overrun: 0,
             value,
+            force_init: false,
         };
         let mut found = false;
         let mut sent = BTreeSet::new();
@@ -1111,16 +1161,20 @@ impl Scheduler {
             }
             found = true;
             if sig != 0 {
+                let mut t_info = base_info;
+                t_info.sender = t.pid_ns.vpid_of(sender);
+                t_info.force_init =
+                    sender_ns.is_strict_ancestor_of(&t.pid_ns) && matches!(sig, 9 | 19);
                 if nr == nr::KILL {
                     if sent.insert(t.tgid) {
-                        t.queue_group_signal(info)?;
+                        t.queue_group_signal(t_info)?;
                     }
                     if target > 0 {
                         break;
                     }
                 } else {
                     sent.insert(t.tgid);
-                    t.queue_thread_signal(info)?;
+                    t.queue_thread_signal(t_info)?;
                 }
             }
         }
@@ -1140,7 +1194,7 @@ impl Scheduler {
             && !self
                 .zombies
                 .iter()
-                .any(|z| nr == nr::KILL && target > 0 && z.pid == target as usize)
+                .any(|z| nr == nr::KILL && target > 0 && global_target == Some(z.pid))
         {
             return Err(ESRCH);
         }
@@ -1350,13 +1404,17 @@ impl Scheduler {
                     if !(1..=64).contains(&sig) || tid <= 0 {
                         return Err(EINVAL);
                     }
-                    let tid = tid as usize;
-                    let valid =
-                        tid == task.pid || self.live().any(|t| t.pid == tid && t.tgid == task.tgid);
+                    let Some(global_tid) = task.pid_ns.global_of(tid as usize) else {
+                        return Err(EINVAL);
+                    };
+                    let valid = global_tid == task.pid
+                        || self
+                            .live()
+                            .any(|t| t.pid == global_tid && t.tgid == task.tgid);
                     if !valid {
                         return Err(EINVAL);
                     }
-                    (notify, sig as usize, val, Some(tid), false)
+                    (notify, sig as usize, val, Some(global_tid), false)
                 }
                 _ => return Err(EINVAL),
             }

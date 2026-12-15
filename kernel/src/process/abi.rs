@@ -216,6 +216,7 @@ pub const CLONE_FS: usize = 0x200;
 pub const CLONE_FILES: usize = 0x400;
 pub const CLONE_PIDFD: usize = 0x1000;
 pub const CLONE_NEWNS: usize = 0x0002_0000;
+pub const CLONE_NEWPID: usize = 0x2000_0000;
 pub const CLONE_IO: usize = 0x8000_0000;
 pub const CLONE_VFORK: usize = 0x4000;
 

@@ -311,14 +311,25 @@ impl Scheduler {
                 n
             }
             nr::UNSHARE => {
-                const SUPPORTED: usize = abi::CLONE_FS | abi::CLONE_FILES | abi::CLONE_NEWNS;
+                const SUPPORTED: usize =
+                    abi::CLONE_FS | abi::CLONE_FILES | abi::CLONE_NEWNS | abi::CLONE_NEWPID;
                 if a & !SUPPORTED != 0 {
                     return Err(EINVAL);
                 }
                 let new_mount_ns = a & abi::CLONE_NEWNS != 0;
-                if new_mount_ns && task.creds.euid != 0 {
+                let new_pid_ns = a & abi::CLONE_NEWPID != 0;
+                if (new_mount_ns || new_pid_ns) && task.creds.euid != 0 {
                     return Err(EPERM);
                 }
+                if new_pid_ns && self.live().any(|t| t.tgid == task.tgid) {
+                    return Err(EINVAL);
+                }
+                let next_pid_ns =
+                    if new_pid_ns && Rc::ptr_eq(&task.pid_ns_for_children, &task.pid_ns) {
+                        Some(super::PidNamespace::new_child(&task.pid_ns)?)
+                    } else {
+                        None
+                    };
                 if a & abi::CLONE_FILES != 0 {
                     task.fds = task.fds.fork_copy();
                 }
@@ -330,6 +341,9 @@ impl Scheduler {
                         task.mount_ns = ns;
                     }
                     task.fs_context = Rc::new(RefCell::new(ctx));
+                }
+                if let Some(pid_ns) = next_pid_ns {
+                    task.pid_ns_for_children = pid_ns;
                 }
                 0
             }
@@ -1454,7 +1468,7 @@ impl Scheduler {
             }
             nr::SET_TID_ADDRESS => {
                 task.clear_tid = a;
-                task.pid
+                task.pid_ns.vpid_of(task.pid)
             }
             nr::NANOSLEEP => {
                 let mut time = [0u8; 16];
@@ -1899,29 +1913,39 @@ impl Scheduler {
             }
             nr::GETPGID => {
                 let a = usize::try_from(a as i32).map_err(|_| ESRCH)?;
-                if a == 0 || a == task.pid || a == task.tgid {
+                let group = if a == 0 {
                     task.group
                 } else {
-                    self.live()
-                        .find(|t| t.pid == a || t.tgid == a)
-                        .map(|t| t.group)
-                        .or_else(|| self.zombies.iter().find(|z| z.pid == a).map(|z| z.group))
-                        .ok_or(ESRCH)?
-                }
+                    let g = task.pid_ns.global_of(a).ok_or(ESRCH)?;
+                    if g == task.pid || g == task.tgid {
+                        task.group
+                    } else {
+                        self.live()
+                            .find(|t| t.pid == g || t.tgid == g)
+                            .map(|t| t.group)
+                            .or_else(|| self.zombies.iter().find(|z| z.pid == g).map(|z| z.group))
+                            .ok_or(ESRCH)?
+                    }
+                };
+                task.pid_ns.vpid_of(group)
             }
             nr::GETSID => {
-                if a == 0 || a == task.tgid {
+                let a = usize::try_from(a as i32).map_err(|_| ESRCH)?;
+                let session = if a == 0 {
                     task.session
-                } else if let Some(target) = self
-                    .live()
-                    .find(|t| t.tgid == a)
-                    .map(|t| t.session)
-                    .or_else(|| self.zombies.iter().find(|z| z.pid == a).map(|z| z.session))
-                {
-                    target
                 } else {
-                    return Err(ESRCH);
-                }
+                    let g = task.pid_ns.global_of(a).ok_or(ESRCH)?;
+                    if g == task.tgid {
+                        task.session
+                    } else {
+                        self.live()
+                            .find(|t| t.tgid == g)
+                            .map(|t| t.session)
+                            .or_else(|| self.zombies.iter().find(|z| z.pid == g).map(|z| z.session))
+                            .ok_or(ESRCH)?
+                    }
+                };
+                task.pid_ns.vpid_of(session)
             }
             nr::SETSID => {
                 if task.group == task.tgid
@@ -1945,7 +1969,7 @@ impl Scheduler {
                         t.has_ctty = false;
                     }
                 }
-                tgid
+                task.pid_ns.vpid_of(tgid)
             }
             nr::PERSONALITY => {
                 let old = task.personality;
@@ -2092,9 +2116,9 @@ impl Scheduler {
                 }
                 0
             }
-            nr::GETPID => task.tgid,
-            nr::GETTID => task.pid,
-            nr::GETPPID => task.parent,
+            nr::GETPID => task.pid_ns.vpid_of(task.tgid),
+            nr::GETTID => task.pid_ns.vpid_of(task.pid),
+            nr::GETPPID => task.pid_ns.vpid_of(task.parent),
             nr::GETUID => task.creds.uid as usize,
             nr::GETEUID => task.creds.euid as usize,
             nr::GETGID => task.creds.gid as usize,
@@ -2923,8 +2947,16 @@ impl Scheduler {
     fn set_group(&mut self, task: &mut Task, pid: usize, pgid: usize) -> Result<()> {
         let pid = usize::try_from(pid as i32).map_err(|_| ESRCH)?;
         let pgid = usize::try_from(pgid as i32).map_err(|_| EINVAL)?;
-        let pid = if pid == 0 { task.tgid } else { pid };
-        let group = if pgid == 0 { pid } else { pgid };
+        let pid = if pid == 0 {
+            task.tgid
+        } else {
+            task.pid_ns.global_of(pid).ok_or(ESRCH)?
+        };
+        let group = if pgid == 0 {
+            pid
+        } else {
+            task.pid_ns.global_of(pgid).ok_or(EPERM)?
+        };
         let target_session = if pid == task.tgid {
             task.session
         } else {
@@ -2987,10 +3019,17 @@ impl Scheduler {
     }
 
     fn find_task<'a>(&'a self, current: &'a Task, pid: i32) -> Result<&'a Task> {
-        if pid == 0 || pid == current.pid as i32 {
+        if pid == 0 {
             return Ok(current);
         }
-        self.live().find(|t| t.pid as i32 == pid).ok_or(ESRCH)
+        if pid < 0 {
+            return Err(ESRCH);
+        }
+        let global_pid = current.pid_ns.global_of(pid as usize).ok_or(ESRCH)?;
+        if global_pid == current.pid {
+            return Ok(current);
+        }
+        self.live().find(|t| t.pid == global_pid).ok_or(ESRCH)
     }
 
     fn update_sched(&mut self, current: &mut Task, pid: i32, params: SchedUpdate) {
@@ -3005,14 +3044,22 @@ impl Scheduler {
             target.sched_reset_on_fork = params.reset;
             target.rr_ticks = slice;
         };
-        if pid == 0 || pid == current.pid as i32 {
+        let target_pid = if pid == 0 {
+            current.pid
+        } else {
+            current
+                .pid_ns
+                .global_of(pid as usize)
+                .expect("validated scheduling target")
+        };
+        if target_pid == current.pid {
             update(current);
-        } else if !self.ready.update_by_pid(pid as usize, update) {
+        } else if !self.ready.update_by_pid(target_pid, update) {
             // 分派前已查过 PID，单核上目标仍在就绪或阻塞队列。
             let (target, _) = self
                 .blocked
                 .iter_mut()
-                .find(|(task, _)| task.pid as i32 == pid)
+                .find(|(task, _)| task.pid == target_pid)
                 .expect("validated scheduling target");
             update(target);
         }
