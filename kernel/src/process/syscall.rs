@@ -318,18 +318,20 @@ impl Scheduler {
                 }
                 let new_mount_ns = a & abi::CLONE_NEWNS != 0;
                 let new_pid_ns = a & abi::CLONE_NEWPID != 0;
-                if (new_mount_ns || new_pid_ns) && task.creds.euid != 0 {
+                if new_mount_ns && task.creds.euid != 0 {
                     return Err(EPERM);
                 }
-                if new_pid_ns && self.live().any(|t| t.tgid == task.tgid) {
+                if new_pid_ns && task.creds.cap_effective & abi::CAP_SYS_ADMIN == 0 {
+                    return Err(EPERM);
+                }
+                if new_pid_ns && !Rc::ptr_eq(&task.pid_ns_for_children, &task.pid_ns) {
                     return Err(EINVAL);
                 }
-                let next_pid_ns =
-                    if new_pid_ns && Rc::ptr_eq(&task.pid_ns_for_children, &task.pid_ns) {
-                        Some(super::PidNamespace::new_child(&task.pid_ns)?)
-                    } else {
-                        None
-                    };
+                let next_pid_ns = if new_pid_ns {
+                    Some(super::PidNamespace::new_child(&task.pid_ns)?)
+                } else {
+                    None
+                };
                 if a & abi::CLONE_FILES != 0 {
                     task.fds = task.fds.fork_copy();
                 }

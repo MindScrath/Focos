@@ -247,6 +247,7 @@ pub const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
 pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 pub const CAP_SETPCAP: u64 = 1 << 8;
 pub const CAP_SYS_PTRACE: u64 = 1 << 19;
+pub const CAP_SYS_ADMIN: u64 = 1 << 21;
 pub const CAP_SYS_RESOURCE: u64 = 1 << 24;
 pub const CAP_SYS_TIME: u64 = 1 << 25;
 /// Linux 6.x `CAP_LAST_CAP = 40` 对应的 41 位全集掩码。

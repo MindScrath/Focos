@@ -12650,20 +12650,47 @@ fn check_pidns() {
     assert_eq!(call(57, hold_pipe[0] as usize, 0, 0), 0);
     assert_eq!(call(57, hold_pipe[1] as usize, 0, 0), 0);
 
-    // 3. unshare(CLONE_NEWPID)：自身 PID 不变，首个子进程为新命名空间 PID 1，其退出后再次 fork 返 -ENOMEM(-12)。
+    // 3. unshare(CLONE_NEWPID)：重复 unshare / clone(CLONE_NEWPID) 返 EINVAL；
+    //    两个子进程都在新 ns 中时，PID 1 退出后外部父进程 wait(second) 应收到 WIFSIGNALED(SIGKILL)=9；后续 fork 返 -ENOMEM(-12)。
     let unshare_holder = fork();
     if unshare_holder == 0 {
         let before = call(NR_GETPID, 0, 0, 0);
         assert_eq!(call(NR_UNSHARE, CLONE_NEWPID, 0, 0), 0);
         assert_eq!(call(NR_GETPID, 0, 0, 0), before);
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWPID, 0, 0), -22);
+        assert_eq!(
+            syscall(NR_CLONE, [CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0, 0]),
+            -22
+        );
+        let mut p1 = [-1i32; 2];
+        let mut p2 = [-1i32; 2];
+        assert_eq!(call(59, p1.as_mut_ptr() as usize, 0, 0), 0);
+        assert_eq!(call(59, p2.as_mut_ptr() as usize, 0, 0), 0);
         let first = fork();
         assert!(first >= 0);
         if first == 0 {
             assert_eq!(call(NR_GETPID, 0, 0, 0), 1);
             assert_eq!(call(NR_GETPPID, 0, 0, 0), 0);
+            let mut b = [0u8; 1];
+            let _ = read(p1[0] as usize, &mut b);
             exit(0);
         }
+        let second = fork();
+        assert!(second >= 0);
+        if second == 0 {
+            assert_eq!(call(NR_GETPID, 0, 0, 0), 2);
+            let mut b = [0u8; 1];
+            let _ = read(p2[0] as usize, &mut b);
+            exit(0);
+        }
+        // 只唤醒 first 退出，验证 zap_pid_ns 走正常 SIGKILL 退出路径，外部父进程能 wait 到 second=9。
+        assert_eq!(write(p1[1] as usize, b"1"), 1);
         assert_eq!(wait(first), 0);
+        assert_eq!(wait(second), 9);
+        assert_eq!(call(57, p1[0] as usize, 0, 0), 0);
+        assert_eq!(call(57, p1[1] as usize, 0, 0), 0);
+        assert_eq!(call(57, p2[0] as usize, 0, 0), 0);
+        assert_eq!(call(57, p2[1] as usize, 0, 0), 0);
         assert_eq!(syscall(NR_CLONE, [SIGCHLD, 0, 0, 0, 0, 0]), -12);
         exit(0);
     }

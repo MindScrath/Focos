@@ -245,7 +245,7 @@ impl PidNamespace {
 
     pub(super) fn new_child(parent: &Rc<Self>) -> Result<Rc<Self>> {
         if parent.level >= MAX_PID_NS_LEVEL {
-            return Err(EINVAL);
+            return Err(ENOSPC);
         }
         Ok(Rc::new(Self {
             level: parent.level + 1,
@@ -1275,6 +1275,7 @@ impl Scheduler {
         let exit_signal = flags & abi::CSIGNAL;
         let new_mount_ns = flags & abi::CLONE_NEWNS != 0;
         let new_pid_ns = flags & abi::CLONE_NEWPID != 0;
+        let unshared_pid_ns = !Rc::ptr_eq(&task.pid_ns_for_children, &task.pid_ns);
         if flags
             & !(abi::CSIGNAL
                 | VFORK_VM
@@ -1293,14 +1294,18 @@ impl Scheduler {
                 | DETACHED)
             != 0
             || new_mount_ns && flags & abi::CLONE_FS != 0
-            || new_pid_ns && (thread || sighand)
+            || new_pid_ns && thread
+            || unshared_pid_ns && (new_pid_ns || thread)
             || (vf || sighand) && !vm
             || thread && (!sighand || vf || exit_signal != 0)
             || exit_signal > 64
         {
             return Err(EINVAL);
         }
-        if (new_mount_ns || new_pid_ns) && task.creds.euid != 0 {
+        if new_mount_ns && task.creds.euid != 0 {
+            return Err(EPERM);
+        }
+        if new_pid_ns && task.creds.cap_effective & abi::CAP_SYS_ADMIN == 0 {
             return Err(EPERM);
         }
         let child_pid_ns = if new_pid_ns {
@@ -1827,14 +1832,21 @@ impl Scheduler {
 
     fn find_reaper(&self, start_parent: usize, pid_ns: &PidNamespace) -> usize {
         let ns_init = pid_ns.child_reaper_tgid().unwrap_or(1);
+        let fallback = || {
+            if self.live().any(|t| t.tgid == ns_init) {
+                ns_init
+            } else {
+                1
+            }
+        };
         let mut cur = start_parent;
         for _ in 0..1024 {
             if cur <= 1 || cur == ns_init {
-                return if cur == ns_init && self.live().any(|t| t.tgid == ns_init) {
-                    ns_init
-                } else {
-                    1
-                };
+                return fallback();
+            }
+            // 不跨越 PID 命名空间边界：若当前祖先在 `pid_ns` 中不可见，直接收归本 ns 的 reaper。
+            if !pid_ns.is_root() && pid_ns.vpid_of(cur) == 0 {
+                return fallback();
             }
             if let Some(t) = self.live().find(|t| t.tgid == cur) {
                 if t.group_signals.borrow().is_child_subreaper {
@@ -1844,21 +1856,14 @@ impl Scheduler {
             } else if let Some(z) = self.zombies.iter().find(|z| z.pid == cur) {
                 cur = z.parent;
             } else {
-                return if self.live().any(|t| t.tgid == ns_init) {
-                    ns_init
-                } else {
-                    1
-                };
+                return fallback();
             }
         }
-        if self.live().any(|t| t.tgid == ns_init) {
-            ns_init
-        } else {
-            1
-        }
+        fallback()
     }
 
-    /// 非根 PID 命名空间的 PID 1 退出时，标记命名空间死亡并强制清理其中全部残留任务与僵尸。
+    /// 非根 PID 命名空间的 PID 1 退出时，标记命名空间死亡并对残留成员走正常 SIGKILL 退出路径，
+    /// 保留父进程在命名空间之外的僵尸供外部 `wait` 观察 `WIFSIGNALED(SIGKILL)`。
     fn zap_pid_ns(&mut self, ns: &Rc<PidNamespace>) {
         ns.mark_dead();
         loop {
@@ -1874,22 +1879,16 @@ impl Scheduler {
                     .map(|i| self.blocked.swap_remove(i).0)
             };
             let Some(member) = member else { break };
-            self.end_thread(&member);
-            if Rc::strong_count(&member.memory) == 1 {
-                member
-                    .files
-                    .shm
-                    .detach_all(&mut member.memory.borrow_mut(), member.tgid);
-            }
-            member.files.locks.release_pid(member.tgid);
-            member.pid_ns.unregister_global(member.pid);
-            runtime::unregister_tgid(member.tgid);
-            let mappings = member.files.mappings.clone();
-            drop(member);
-            let _ = mappings.reap();
+            let _ = self.exit_task(member, 9, true);
         }
+        let parent_outside_ns = |parent_tgid: usize| {
+            self.ready
+                .iter()
+                .chain(self.blocked.iter().map(|(t, _)| t))
+                .any(|t| t.tgid == parent_tgid && !ns.is_same_or_ancestor_of(&t.pid_ns))
+        };
         self.zombies.retain(|z| {
-            if ns.is_same_or_ancestor_of(&z.pid_ns) {
+            if ns.is_same_or_ancestor_of(&z.pid_ns) && !parent_outside_ns(z.parent) {
                 z.pid_ns.unregister_global(z.pid);
                 runtime::unregister_tgid(z.pid);
                 false
@@ -1949,7 +1948,10 @@ impl Scheduler {
             runtime::unregister_tgid(1);
             return Some(status);
         }
-        if !task.pid_ns.is_root() && task.pid_ns.child_reaper_tgid() == Some(task.tgid) {
+        if !task.pid_ns.is_root()
+            && task.pid_ns.child_reaper_tgid() == Some(task.tgid)
+            && !task.pid_ns.is_dead()
+        {
             self.zap_pid_ns(&task.pid_ns);
         }
         let reaper = self.find_reaper(task.parent, &task.pid_ns);
