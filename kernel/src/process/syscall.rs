@@ -2583,19 +2583,19 @@ impl Scheduler {
                 task.fds.pidfd(state, flags & abi::PIDFD_NONBLOCK != 0)?
             }
             nr::PIDFD_SEND_SIGNAL => {
+                let flags = d as u32;
+                if flags != 0 {
+                    return Err(EINVAL);
+                }
                 let fd = i32::try_from(a as isize)
                     .ok()
                     .and_then(|v| usize::try_from(v).ok())
                     .ok_or(EBADF)?;
                 let sig = b as i32;
                 let info_ptr = c;
-                let flags = d as u32;
-                if flags != 0 {
-                    return Err(EINVAL);
-                }
                 let file = task.fds.get(fd)?;
-                let (target_tgid, exited) = if let Ok(state) = file.pidfd() {
-                    (state.tgid, state.exited.get())
+                let (target_tgid, exited, reaped) = if let Ok(state) = file.pidfd() {
+                    (state.tgid, state.exited.get(), state.reaped.get())
                 } else if let Ok(node) = file.node()
                     && node.kind() == NodeKind::Directory
                     && node
@@ -2605,7 +2605,8 @@ impl Scheduler {
                     && let Some(tgid) = crate::fs::vfs::pseudo::proc_pid_dir_tgid(node.identity().1)
                 {
                     let alive = task.tgid == tgid || self.live().any(|t| t.tgid == tgid);
-                    (tgid, !alive)
+                    let zombie = !alive && self.zombies.iter().any(|z| z.pid == tgid);
+                    (tgid, !alive, !alive && !zombie)
                 } else {
                     return Err(EBADF);
                 };
@@ -2621,15 +2622,31 @@ impl Scheduler {
                     }
                     let code = i32::from_le_bytes(info[8..12].try_into().unwrap());
                     let value = usize::from_le_bytes(info[24..32].try_into().unwrap());
-                    if (code >= 0 || code == -6) && target_tgid != task.tgid {
+                    if (code >= 0 || code == -6) && target_tgid != task.pid {
                         return Err(EPERM);
                     }
                     Some((code, value))
                 } else {
                     None
                 };
-                if exited {
+                if reaped {
                     return Err(ESRCH);
+                }
+                if exited {
+                    // 未回收僵尸：校验权限后返回 0（对齐 Linux pidfd_send_signal / kill 僵尸语义）。
+                    let z = self
+                        .zombies
+                        .iter()
+                        .find(|z| z.pid == target_tgid)
+                        .ok_or(ESRCH)?;
+                    if target_tgid != task.tgid && task.creds.cap_effective & abi::CAP_KILL == 0 {
+                        let same_session_cont = sig == 18 && z.session == task.session;
+                        let uid_ok = task.creds.euid == z.uid || task.creds.uid == z.uid;
+                        if !same_session_cont && !uid_ok {
+                            return Err(EPERM);
+                        }
+                    }
+                    return Ok(Action::Return(0));
                 }
                 if target_tgid != task.tgid && task.creds.cap_effective & abi::CAP_KILL == 0 {
                     let target = self.live_task_by_tgid(target_tgid).ok_or(ESRCH)?;
@@ -2652,6 +2669,10 @@ impl Scheduler {
                 );
             }
             nr::PIDFD_GETFD => {
+                let flags = c as u32;
+                if flags != 0 {
+                    return Err(EINVAL);
+                }
                 let fd = i32::try_from(a as isize)
                     .ok()
                     .and_then(|v| usize::try_from(v).ok())
@@ -2660,10 +2681,6 @@ impl Scheduler {
                     .ok()
                     .and_then(|v| usize::try_from(v).ok())
                     .ok_or(EBADF)?;
-                let flags = c as u32;
-                if flags != 0 {
-                    return Err(EINVAL);
-                }
                 let file = task.fds.get(fd)?;
                 let state = file.pidfd().map_err(|_| EBADF)?.clone();
                 if state.exited.get() {

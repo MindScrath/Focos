@@ -147,6 +147,12 @@ pub fn pid_maps(pid: Option<u64>) -> Result<String, FsError> {
 }
 
 pub fn pid_pagemap_read(pid: Option<u64>, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    if !offset.is_multiple_of(8) || !buf.len().is_multiple_of(8) {
+        return Err(FsError::InvalidInput);
+    }
     with_active_proc_view(|scheduler, caller| {
         let target_tgid = match pid {
             None => caller.tgid,

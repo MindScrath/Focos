@@ -1198,6 +1198,16 @@ impl Scheduler {
         }
         context.set_result(0);
         context.finish_syscall();
+        if flags & CHILD_SETTID != 0 {
+            memory
+                .borrow()
+                .write(child_tid, &(pid as i32).to_le_bytes())?;
+        }
+        if flags & PARENT_SETTID != 0 {
+            task.memory
+                .borrow()
+                .write(parent_tid, &(pid as i32).to_le_bytes())?;
+        }
         let child_pidfd_state = if thread {
             task.pidfd_state.clone()
         } else {
@@ -1223,16 +1233,6 @@ impl Scheduler {
             }
             copied
         };
-        if flags & CHILD_SETTID != 0 {
-            memory
-                .borrow()
-                .write(child_tid, &(pid as i32).to_le_bytes())?;
-        }
-        if flags & PARENT_SETTID != 0 {
-            task.memory
-                .borrow()
-                .write(parent_tid, &(pid as i32).to_le_bytes())?;
-        }
         let child_stack_limit = if thread {
             task.stack_limit.clone()
         } else {
@@ -1747,6 +1747,7 @@ impl Scheduler {
                 z.parent = reaper;
                 z.exit_signal = SIGCHLD;
                 if reaper_auto_reaps {
+                    z.pidfd_state.mark_reaped();
                     runtime::unregister_tgid(z.pid);
                     return false;
                 }
@@ -2015,6 +2016,7 @@ impl Scheduler {
                                 address,
                                 task.stack_limit.get()[0],
                                 task.creds.euid == 0,
+                                store_page_fault,
                             )
                         {
                             task.usage.minor_faults += 1;

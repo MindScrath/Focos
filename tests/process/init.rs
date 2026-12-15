@@ -12606,7 +12606,9 @@ fn check_pidfd_pagemap_growsdown() {
     const NR_CAPSET: usize = 91;
     const NR_WAITID: usize = 95;
     const NR_MUNMAP: usize = 215;
+    const NR_MREMAP: usize = 216;
     const NR_MMAP: usize = 222;
+    const NR_MPROTECT: usize = 226;
     const NR_PIDFD_SEND_SIGNAL: usize = 424;
     const NR_PIDFD_OPEN: usize = 434;
     const NR_CLONE3: usize = 435;
@@ -12657,9 +12659,17 @@ fn check_pidfd_pagemap_growsdown() {
     );
     assert_eq!(call(NR_CLOSE, ready_pipe[0] as usize, 0, 0), 0);
 
-    // 无效参数检查。
+    // 无效参数检查：flags != 0 优先返 -EINVAL(-22)。
     assert_eq!(call(NR_PIDFD_OPEN, 0, 0, 0), -22);
     assert_eq!(call(NR_PIDFD_OPEN, child as usize, 1, 0), -22);
+    assert_eq!(
+        syscall(NR_PIDFD_SEND_SIGNAL, [(-1isize) as usize, 0, 0, 1, 0, 0]),
+        -22
+    );
+    assert_eq!(
+        call(NR_PIDFD_GETFD, (-1isize) as usize, (-1isize) as usize, 1),
+        -22
+    );
     let pfd = call(NR_PIDFD_OPEN, child as usize, PIDFD_NONBLOCK, 0);
     assert!(pfd >= 0);
     // O_NONBLOCK pidfd 上 waitid 无 WNOHANG 时返 -EAGAIN(-11)。
@@ -12733,12 +12743,16 @@ fn check_pidfd_pagemap_growsdown() {
         syscall(NR_PIDFD_SEND_SIGNAL, [pfd as usize, 9, 0, 0, 0, 0]),
         0
     );
-    // 退出后 ppoll 立即可读（POLLIN），且 waitid(P_PIDFD) 成功回收，随后 pidfd_send_signal 返回 -ESRCH(-3)。
+    // 退出后 ppoll 立即可读（POLLIN），未回收僵尸 pidfd_send_signal 返 0，waitid(P_PIDFD) 回收后才返 -ESRCH(-3)。
     assert_eq!(
         syscall(NR_PPOLL, [(&mut pf as *mut PollFd) as usize, 1, 0, 0, 8, 0]),
         1
     );
     assert_ne!(pf.revents & 1, 0);
+    assert_eq!(
+        syscall(NR_PIDFD_SEND_SIGNAL, [pfd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
     assert_eq!(
         syscall(
             NR_WAITID,
@@ -12815,6 +12829,30 @@ fn check_pidfd_pagemap_growsdown() {
     let entry = u64::from_le_bytes(entry_raw);
     assert_ne!(entry & (1u64 << 63), 0);
     assert_ne!(entry & ((1u64 << 55) - 1), 0);
+    // 非 8 字节对齐读返 -EINVAL(-22)。
+    assert_eq!(
+        call(NR_LSEEK, pm_fd as usize, pm_off + 1, 0),
+        (pm_off + 1) as isize
+    );
+    assert_eq!(
+        call(NR_READ, pm_fd as usize, entry_raw.as_mut_ptr() as usize, 8),
+        -22
+    );
+    // MAP_SHARED | MAP_ANONYMOUS 共享匿名页在 pagemap 中置位 bit 61 (PM_FILE)。
+    let sh = syscall(NR_MMAP, [0, 4096, 3, 0x21, (-1isize) as usize, 0]);
+    assert!(sh > 0);
+    let sh_addr = sh as usize;
+    unsafe { core::ptr::write_volatile(sh_addr as *mut u8, 0x33) };
+    let sh_off = (sh_addr / 4096) * 8;
+    assert_eq!(call(NR_LSEEK, pm_fd as usize, sh_off, 0), sh_off as isize);
+    assert_eq!(
+        call(NR_READ, pm_fd as usize, entry_raw.as_mut_ptr() as usize, 8),
+        8
+    );
+    let sh_entry = u64::from_le_bytes(entry_raw);
+    assert_ne!(sh_entry & (1u64 << 63), 0);
+    assert_ne!(sh_entry & (1u64 << 61), 0);
+    assert_eq!(call(NR_MUNMAP, sh_addr, 4096, 0), 0);
     assert_eq!(call(NR_CLOSE, pm_fd as usize, 0, 0), 0);
 
     let pm_child = fork();
@@ -12888,4 +12926,38 @@ fn check_pidfd_pagemap_growsdown() {
     }
     assert_eq!(wait(gd_child) & 0x7f, 11);
     assert_eq!(call(NR_MUNMAP, guard_block, 5 * 4096, 0), 0);
+
+    // mprotect 改为 PROT_READ 后，下方写缺页不得扩页且触发 SIGSEGV(11)。
+    let ro_arena = syscall(NR_MMAP, [0, 4 * 4096, 3, 0x22, (-1isize) as usize, 0]);
+    assert!(ro_arena > 0);
+    let ro_base = ro_arena as usize;
+    assert_eq!(call(NR_MUNMAP, ro_base, 4 * 4096, 0), 0);
+    let ro_top = ro_base + 3 * 4096;
+    assert_eq!(
+        syscall(NR_MMAP, [ro_top, 4096, 3, 0x132, (-1isize) as usize, 0]) as usize,
+        ro_top
+    );
+    assert_eq!(call(NR_MPROTECT, ro_top, 4096, 1), 0);
+    let ro_child = fork();
+    if ro_child == 0 {
+        unsafe { core::ptr::write_volatile((ro_top - 4096) as *mut u8, 9) };
+        exit(0);
+    }
+    assert_eq!(wait(ro_child) & 0x7f, 11);
+    // 改回读写并经 mremap(MREMAP_MAYMOVE|MREMAP_FIXED) 搬迁后，新基址下方仍可自动扩页。
+    assert_eq!(call(NR_MPROTECT, ro_top, 4096, 3), 0);
+    let mv_arena = syscall(NR_MMAP, [0, 4 * 4096, 3, 0x22, (-1isize) as usize, 0]);
+    assert!(mv_arena > 0);
+    let mv_base = mv_arena as usize;
+    assert_eq!(call(NR_MUNMAP, mv_base, 4 * 4096, 0), 0);
+    let mv_top = mv_base + 3 * 4096;
+    assert_eq!(
+        syscall(NR_MREMAP, [ro_top, 4096, 4096, 3, mv_top, 0]) as usize,
+        mv_top
+    );
+    unsafe {
+        core::ptr::write_volatile((mv_top - 4096) as *mut u8, 0x77);
+        assert_eq!(core::ptr::read_volatile((mv_top - 4096) as *const u8), 0x77);
+    }
+    assert_eq!(call(NR_MUNMAP, mv_top - 4096, 2 * 4096, 0), 0);
 }

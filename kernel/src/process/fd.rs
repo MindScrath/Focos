@@ -1446,6 +1446,7 @@ impl OpenFile {
                 t.refresh();
                 t.canceled || t.expirations > 0
             }
+            Kind::PidFd(p) => p.exited.get(),
             _ => true,
         }
     }
