@@ -216,6 +216,7 @@ pub const CLONE_FS: usize = 0x200;
 pub const CLONE_FILES: usize = 0x400;
 pub const CLONE_PIDFD: usize = 0x1000;
 pub const CLONE_NEWNS: usize = 0x0002_0000;
+pub const CLONE_NEWUSER: usize = 0x1000_0000;
 pub const CLONE_IO: usize = 0x8000_0000;
 pub const CLONE_VFORK: usize = 0x4000;
 
@@ -244,6 +245,8 @@ pub const MAP_FIXED_NOREPLACE: usize = 0x100000;
 pub const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
 pub const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
 pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+pub const CAP_SETGID: u64 = 1 << 6;
+pub const CAP_SETUID: u64 = 1 << 7;
 pub const CAP_SETPCAP: u64 = 1 << 8;
 pub const CAP_SYS_PTRACE: u64 = 1 << 19;
 pub const CAP_SYS_RESOURCE: u64 = 1 << 24;

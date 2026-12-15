@@ -1387,7 +1387,7 @@ fn check_mount_namespace() {
             assert_eq!(call(147, 65534, 65534, 65534), 0);
             assert_eq!(call(220, NEWNS | CLONE_FS | 17, 0, 0), -22);
             assert_eq!(call(220, NEWNS | 17, 0, 0), -1);
-            assert_eq!(call(97, NEWNS | (1 << 28), 0, 0), -22);
+            assert_eq!(call(97, NEWNS | (1 << 25), 0, 0), -22);
             assert_eq!(call(97, NEWNS, 0, 0), -1);
             assert_eq!(umount(dst), -1);
             exit(0);
@@ -6084,6 +6084,7 @@ extern "C" fn start(stack: *const usize) -> ! {
             b"user: ltp signal cap msync rdhup edge",
             check_ltp_signal_cap_edge,
         ),
+        probe(b"user: userns uid_map gid_map setgroups", check_userns),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
@@ -12552,4 +12553,241 @@ fn check_ltp_signal_cap_edge() {
         exit(0);
     }
     assert_eq!(wait(cap_child), 0);
+}
+
+fn check_userns() {
+    const AT_FDCWD: usize = (-100isize) as usize;
+    const NR_OPENAT: usize = 56;
+    const NR_CLOSE: usize = 57;
+    const NR_READ: usize = 63;
+    const NR_WRITE: usize = 64;
+    const NR_READLINKAT: usize = 78;
+    const NR_UNSHARE: usize = 97;
+    const NR_SETGID: usize = 144;
+    const NR_SETUID: usize = 146;
+    const NR_SETGROUPS: usize = 159;
+    const NR_GETUID: usize = 174;
+    const NR_GETEUID: usize = 175;
+    const NR_GETGID: usize = 176;
+    const NR_GETEGID: usize = 177;
+    const NR_CLONE: usize = 220;
+    const CLONE_VM: usize = 0x0000_0100;
+    const CLONE_FS: usize = 0x0000_0200;
+    const CLONE_SIGHAND: usize = 0x0000_0800;
+    const CLONE_THREAD: usize = 0x0001_0000;
+    const CLONE_NEWUSER: usize = 0x1000_0000;
+    const SIGCHLD: usize = 17;
+    const O_WRONLY: usize = 1;
+
+    // 1. 参数冲突边界：CLONE_NEWUSER | CLONE_FS 与 CLONE_NEWUSER | CLONE_THREAD 返 -EINVAL(-22)。
+    assert_eq!(
+        syscall(
+            NR_CLONE,
+            [CLONE_NEWUSER | CLONE_FS | SIGCHLD, 0, 0, 0, 0, 0]
+        ),
+        -22
+    );
+    assert_eq!(
+        syscall(
+            NR_CLONE,
+            [
+                CLONE_NEWUSER | CLONE_VM | CLONE_SIGHAND | CLONE_THREAD,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+        ),
+        -22
+    );
+    assert_eq!(call(NR_UNSHARE, CLONE_NEWUSER | CLONE_FS, 0, 0), -22);
+
+    // 2. 非 root 进程可 unshare(CLONE_NEWUSER)：未映射前 getuid/getgid 返 65534；
+    //    写 setgroups="deny" 后不可改回 "allow"（返 -EPERM），随后写单条 uid_map/gid_map 映射为 0。
+    let mut parent_ns_link = [0u8; 64];
+    let plen = syscall(
+        NR_READLINKAT,
+        [
+            AT_FDCWD,
+            c"/proc/self/ns/user".as_ptr() as usize,
+            parent_ns_link.as_mut_ptr() as usize,
+            parent_ns_link.len(),
+            0,
+            0,
+        ],
+    );
+    assert!(plen > 6);
+    assert_eq!(&parent_ns_link[..6], b"user:[");
+
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        assert_eq!(call(NR_SETGID, 1000, 0, 0), 0);
+        assert_eq!(call(NR_SETUID, 1000, 0, 0), 0);
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWUSER, 0, 0), 0);
+        // 新命名空间 /proc/self/ns/user 与父命名空间不同。
+        let mut child_ns_link = [0u8; 64];
+        let clen = syscall(
+            NR_READLINKAT,
+            [
+                AT_FDCWD,
+                c"/proc/self/ns/user".as_ptr() as usize,
+                child_ns_link.as_mut_ptr() as usize,
+                child_ns_link.len(),
+                0,
+                0,
+            ],
+        );
+        assert!(clen > 6);
+        assert_ne!(
+            &parent_ns_link[..plen as usize],
+            &child_ns_link[..clen as usize]
+        );
+        // 未映射前返回 overflowuid/overflowgid = 65534。
+        assert_eq!(call(NR_GETUID, 0, 0, 0), 65534);
+        assert_eq!(call(NR_GETEUID, 0, 0, 0), 65534);
+        assert_eq!(call(NR_GETGID, 0, 0, 0), 65534);
+        assert_eq!(call(NR_GETEGID, 0, 0, 0), 65534);
+
+        // 未写 setgroups="deny" 时非特权写 gid_map 返 -EPERM(-1)。
+        let gfd = syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/proc/self/gid_map".as_ptr() as usize,
+                O_WRONLY,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(gfd >= 0);
+        assert_eq!(
+            call(NR_WRITE, gfd as usize, b"0 1000 1\n".as_ptr() as usize, 9),
+            -1
+        );
+        assert_eq!(call(NR_CLOSE, gfd as usize, 0, 0), 0);
+
+        // 写 setgroups="deny" 成功，再写 "allow" 返 -EPERM(-1)，setgroups(2) 返 -EPERM(-1)。
+        let sfd = syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/proc/self/setgroups".as_ptr() as usize,
+                O_WRONLY,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(sfd >= 0);
+        assert_eq!(
+            call(NR_WRITE, sfd as usize, b"deny".as_ptr() as usize, 4),
+            4
+        );
+        assert_eq!(call(NR_CLOSE, sfd as usize, 0, 0), 0);
+        let sfd2 = syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/proc/self/setgroups".as_ptr() as usize,
+                O_WRONLY,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(sfd2 >= 0);
+        assert_eq!(
+            call(NR_WRITE, sfd2 as usize, b"allow".as_ptr() as usize, 5),
+            -1
+        );
+        assert_eq!(call(NR_CLOSE, sfd2 as usize, 0, 0), 0);
+        assert_eq!(call(NR_SETGROUPS, 0, 0, 0), -1);
+
+        // 写 uid_map 与 gid_map（映射 0 -> 1000），重复写返 -EPERM(-1)。
+        let ufd = syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/proc/self/uid_map".as_ptr() as usize,
+                O_WRONLY,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(ufd >= 0);
+        assert_eq!(
+            call(NR_WRITE, ufd as usize, b"0 1000 1\n".as_ptr() as usize, 9),
+            9
+        );
+        assert_eq!(call(NR_CLOSE, ufd as usize, 0, 0), 0);
+        let ufd2 = syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/proc/self/uid_map".as_ptr() as usize,
+                O_WRONLY,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(ufd2 >= 0);
+        assert_eq!(
+            call(NR_WRITE, ufd2 as usize, b"0 1000 1\n".as_ptr() as usize, 9),
+            -1
+        );
+        assert_eq!(call(NR_CLOSE, ufd2 as usize, 0, 0), 0);
+
+        let gfd2 = syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/proc/self/gid_map".as_ptr() as usize,
+                O_WRONLY,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(gfd2 >= 0);
+        assert_eq!(
+            call(NR_WRITE, gfd2 as usize, b"0 1000 1\n".as_ptr() as usize, 9),
+            9
+        );
+        assert_eq!(call(NR_CLOSE, gfd2 as usize, 0, 0), 0);
+
+        // 映射后进程在命名空间内为 0:0，且可回读 uid_map。
+        assert_eq!(call(NR_GETUID, 0, 0, 0), 0);
+        assert_eq!(call(NR_GETEUID, 0, 0, 0), 0);
+        assert_eq!(call(NR_GETGID, 0, 0, 0), 0);
+        assert_eq!(call(NR_GETEGID, 0, 0, 0), 0);
+        let rfd = syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/proc/self/uid_map".as_ptr() as usize,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(rfd >= 0);
+        let mut mbuf = [0u8; 64];
+        let mn = call(
+            NR_READ,
+            rfd as usize,
+            mbuf.as_mut_ptr() as usize,
+            mbuf.len(),
+        );
+        assert!(mn > 0);
+        assert_eq!(&mbuf[..mn as usize], b"         0       1000          1\n");
+        assert_eq!(call(NR_CLOSE, rfd as usize, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
 }

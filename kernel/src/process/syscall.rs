@@ -311,18 +311,38 @@ impl Scheduler {
                 n
             }
             nr::UNSHARE => {
-                const SUPPORTED: usize = abi::CLONE_FS | abi::CLONE_FILES | abi::CLONE_NEWNS;
+                const SUPPORTED: usize =
+                    abi::CLONE_FS | abi::CLONE_FILES | abi::CLONE_NEWNS | abi::CLONE_NEWUSER;
                 if a & !SUPPORTED != 0 {
                     return Err(EINVAL);
                 }
                 let new_mount_ns = a & abi::CLONE_NEWNS != 0;
-                if new_mount_ns && task.creds.euid != 0 {
+                let new_user_ns = a & abi::CLONE_NEWUSER != 0;
+                if new_user_ns
+                    && (a & abi::CLONE_FS != 0 || self.live().any(|t| t.tgid == task.tgid))
+                {
+                    return Err(EINVAL);
+                }
+                if new_mount_ns
+                    && !new_user_ns
+                    && task.creds.euid != 0
+                    && task.user_ns.kuid_to_ns(task.creds.euid) != 0
+                {
                     return Err(EPERM);
                 }
+                let next_user_ns = if new_user_ns {
+                    Some(super::UserNamespace::new_child(
+                        &task.user_ns,
+                        task.creds.euid,
+                        task.creds.egid,
+                    )?)
+                } else {
+                    None
+                };
                 if a & abi::CLONE_FILES != 0 {
                     task.fds = task.fds.fork_copy();
                 }
-                if a & (abi::CLONE_FS | abi::CLONE_NEWNS) != 0 {
+                if a & (abi::CLONE_FS | abi::CLONE_NEWNS | abi::CLONE_NEWUSER) != 0 {
                     let mut ctx = task.fs_context.borrow().clone();
                     if new_mount_ns {
                         let ns = task.mount_ns.clone_namespace();
@@ -330,6 +350,14 @@ impl Scheduler {
                         task.mount_ns = ns;
                     }
                     task.fs_context = Rc::new(RefCell::new(ctx));
+                }
+                if let Some(uns) = next_user_ns {
+                    task.user_ns = uns;
+                    task.creds.cap_effective = abi::CAP_FULL_SET;
+                    task.creds.cap_permitted = abi::CAP_FULL_SET;
+                    task.creds.cap_inheritable = 0;
+                    task.creds.cap_bset = abi::CAP_FULL_SET;
+                    task.creds.securebits = 0;
                 }
                 0
             }
@@ -2095,17 +2123,17 @@ impl Scheduler {
             nr::GETPID => task.tgid,
             nr::GETTID => task.pid,
             nr::GETPPID => task.parent,
-            nr::GETUID => task.creds.uid as usize,
-            nr::GETEUID => task.creds.euid as usize,
-            nr::GETGID => task.creds.gid as usize,
-            nr::GETEGID => task.creds.egid as usize,
+            nr::GETUID => task.user_ns.kuid_to_ns(task.creds.uid) as usize,
+            nr::GETEUID => task.user_ns.kuid_to_ns(task.creds.euid) as usize,
+            nr::GETGID => task.user_ns.kgid_to_ns(task.creds.gid) as usize,
+            nr::GETEGID => task.user_ns.kgid_to_ns(task.creds.egid) as usize,
             nr::SETUID => {
-                let id = a as u32;
-                if id == u32::MAX {
-                    return Err(EINVAL);
-                }
+                let raw = a as u32;
+                let id = task.user_ns.map_to_kuid(raw).ok_or(EINVAL)?;
                 let (ou, oe, os) = (task.creds.uid, task.creds.euid, task.creds.suid);
-                if task.creds.euid == 0 {
+                let has_priv =
+                    task.creds.euid == 0 || (task.creds.cap_effective & abi::CAP_SETUID != 0);
+                if has_priv {
                     task.creds.uid = id;
                     task.creds.euid = id;
                     task.creds.suid = id;
@@ -2119,11 +2147,11 @@ impl Scheduler {
                 0
             }
             nr::SETGID => {
-                let id = a as u32;
-                if id == u32::MAX {
-                    return Err(EINVAL);
-                }
-                if task.creds.euid == 0 {
+                let raw = a as u32;
+                let id = task.user_ns.map_to_kgid(raw).ok_or(EINVAL)?;
+                let has_priv =
+                    task.creds.euid == 0 || (task.creds.cap_effective & abi::CAP_SETGID != 0);
+                if has_priv {
                     task.creds.gid = id;
                     task.creds.egid = id;
                     task.creds.sgid = id;
@@ -2136,14 +2164,25 @@ impl Scheduler {
                 0
             }
             nr::SETREUID => {
-                let (ruid, euid) = (a as u32, b as u32);
+                let (raw_r, raw_e) = (a as u32, b as u32);
+                let ruid = if raw_r == u32::MAX {
+                    u32::MAX
+                } else {
+                    task.user_ns.map_to_kuid(raw_r).ok_or(EINVAL)?
+                };
+                let euid = if raw_e == u32::MAX {
+                    u32::MAX
+                } else {
+                    task.user_ns.map_to_kuid(raw_e).ok_or(EINVAL)?
+                };
                 let old_uid = task.creds.uid;
                 let old_euid = task.creds.euid;
                 let old_suid = task.creds.suid;
+                let has_priv = old_euid == 0 || (task.creds.cap_effective & abi::CAP_SETUID != 0);
                 let ruid_ok = ruid == u32::MAX || ruid == old_uid || ruid == old_euid;
                 let euid_ok =
                     euid == u32::MAX || euid == old_uid || euid == old_euid || euid == old_suid;
-                if old_euid != 0 && (!ruid_ok || !euid_ok) {
+                if !has_priv && (!ruid_ok || !euid_ok) {
                     return Err(EPERM);
                 }
                 if ruid != u32::MAX {
@@ -2160,14 +2199,26 @@ impl Scheduler {
                 0
             }
             nr::SETREGID => {
-                let (rgid, egid) = (a as u32, b as u32);
+                let (raw_r, raw_e) = (a as u32, b as u32);
+                let rgid = if raw_r == u32::MAX {
+                    u32::MAX
+                } else {
+                    task.user_ns.map_to_kgid(raw_r).ok_or(EINVAL)?
+                };
+                let egid = if raw_e == u32::MAX {
+                    u32::MAX
+                } else {
+                    task.user_ns.map_to_kgid(raw_e).ok_or(EINVAL)?
+                };
                 let old_gid = task.creds.gid;
                 let old_egid = task.creds.egid;
                 let old_sgid = task.creds.sgid;
+                let has_priv =
+                    task.creds.euid == 0 || (task.creds.cap_effective & abi::CAP_SETGID != 0);
                 let rgid_ok = rgid == u32::MAX || rgid == old_gid || rgid == old_egid;
                 let egid_ok =
                     egid == u32::MAX || egid == old_gid || egid == old_egid || egid == old_sgid;
-                if task.creds.euid != 0 && (!rgid_ok || !egid_ok) {
+                if !has_priv && (!rgid_ok || !egid_ok) {
                     return Err(EPERM);
                 }
                 if rgid != u32::MAX {
@@ -2183,10 +2234,26 @@ impl Scheduler {
                 0
             }
             nr::SETRESUID => {
-                let (ruid, euid, suid) = (a as u32, b as u32, c as u32);
+                let (raw_r, raw_e, raw_s) = (a as u32, b as u32, c as u32);
+                let ruid = if raw_r == u32::MAX {
+                    u32::MAX
+                } else {
+                    task.user_ns.map_to_kuid(raw_r).ok_or(EINVAL)?
+                };
+                let euid = if raw_e == u32::MAX {
+                    u32::MAX
+                } else {
+                    task.user_ns.map_to_kuid(raw_e).ok_or(EINVAL)?
+                };
+                let suid = if raw_s == u32::MAX {
+                    u32::MAX
+                } else {
+                    task.user_ns.map_to_kuid(raw_s).ok_or(EINVAL)?
+                };
                 let (ou, oe, os) = (task.creds.uid, task.creds.euid, task.creds.suid);
+                let has_priv = oe == 0 || (task.creds.cap_effective & abi::CAP_SETUID != 0);
                 let allowed = |v: u32| v == u32::MAX || v == ou || v == oe || v == os;
-                if oe != 0 && (!allowed(ruid) || !allowed(euid) || !allowed(suid)) {
+                if !has_priv && (!allowed(ruid) || !allowed(euid) || !allowed(suid)) {
                     return Err(EPERM);
                 }
                 if ruid != u32::MAX {
@@ -2203,10 +2270,27 @@ impl Scheduler {
                 0
             }
             nr::SETRESGID => {
-                let (rgid, egid, sgid) = (a as u32, b as u32, c as u32);
+                let (raw_r, raw_e, raw_s) = (a as u32, b as u32, c as u32);
+                let rgid = if raw_r == u32::MAX {
+                    u32::MAX
+                } else {
+                    task.user_ns.map_to_kgid(raw_r).ok_or(EINVAL)?
+                };
+                let egid = if raw_e == u32::MAX {
+                    u32::MAX
+                } else {
+                    task.user_ns.map_to_kgid(raw_e).ok_or(EINVAL)?
+                };
+                let sgid = if raw_s == u32::MAX {
+                    u32::MAX
+                } else {
+                    task.user_ns.map_to_kgid(raw_s).ok_or(EINVAL)?
+                };
                 let (og, oe, os) = (task.creds.gid, task.creds.egid, task.creds.sgid);
+                let has_priv =
+                    task.creds.euid == 0 || (task.creds.cap_effective & abi::CAP_SETGID != 0);
                 let allowed = |v: u32| v == u32::MAX || v == og || v == oe || v == os;
-                if task.creds.euid != 0 && (!allowed(rgid) || !allowed(egid) || !allowed(sgid)) {
+                if !has_priv && (!allowed(rgid) || !allowed(egid) || !allowed(sgid)) {
                     return Err(EPERM);
                 }
                 if rgid != u32::MAX {
@@ -2222,10 +2306,11 @@ impl Scheduler {
                 0
             }
             nr::SETFSUID => {
-                let old = task.creds.fsuid;
-                let id = a as u32;
-                if id != u32::MAX
+                let old = task.user_ns.kuid_to_ns(task.creds.fsuid);
+                let raw = a as u32;
+                if let Some(id) = task.user_ns.map_to_kuid(raw)
                     && (task.creds.euid == 0
+                        || task.creds.cap_effective & abi::CAP_SETUID != 0
                         || id == task.creds.uid
                         || id == task.creds.euid
                         || id == task.creds.suid
@@ -2236,10 +2321,11 @@ impl Scheduler {
                 old as usize
             }
             nr::SETFSGID => {
-                let old = task.creds.fsgid;
-                let id = a as u32;
-                if id != u32::MAX
+                let old = task.user_ns.kgid_to_ns(task.creds.fsgid);
+                let raw = a as u32;
+                if let Some(id) = task.user_ns.map_to_kgid(raw)
                     && (task.creds.euid == 0
+                        || task.creds.cap_effective & abi::CAP_SETGID != 0
                         || id == task.creds.gid
                         || id == task.creds.egid
                         || id == task.creds.sgid
@@ -2251,16 +2337,16 @@ impl Scheduler {
             }
             nr::GETRESUID => {
                 let mem = task.memory.borrow();
-                mem.write(a, &task.creds.uid.to_le_bytes())?;
-                mem.write(b, &task.creds.euid.to_le_bytes())?;
-                mem.write(c, &task.creds.suid.to_le_bytes())?;
+                mem.write(a, &task.user_ns.kuid_to_ns(task.creds.uid).to_le_bytes())?;
+                mem.write(b, &task.user_ns.kuid_to_ns(task.creds.euid).to_le_bytes())?;
+                mem.write(c, &task.user_ns.kuid_to_ns(task.creds.suid).to_le_bytes())?;
                 0
             }
             nr::GETRESGID => {
                 let mem = task.memory.borrow();
-                mem.write(a, &task.creds.gid.to_le_bytes())?;
-                mem.write(b, &task.creds.egid.to_le_bytes())?;
-                mem.write(c, &task.creds.sgid.to_le_bytes())?;
+                mem.write(a, &task.user_ns.kgid_to_ns(task.creds.gid).to_le_bytes())?;
+                mem.write(b, &task.user_ns.kgid_to_ns(task.creds.egid).to_le_bytes())?;
+                mem.write(c, &task.user_ns.kgid_to_ns(task.creds.sgid).to_le_bytes())?;
                 0
             }
             nr::GETGROUPS => {
@@ -2278,13 +2364,21 @@ impl Scheduler {
                 if len != 0 {
                     let mut bytes = Vec::new();
                     bytes.try_reserve_exact(len * 4).map_err(|_| ENOMEM)?;
-                    bytes.extend(task.creds.groups.iter().flat_map(|gid| gid.to_le_bytes()));
+                    bytes.extend(
+                        task.creds
+                            .groups
+                            .iter()
+                            .flat_map(|&gid| task.user_ns.kgid_to_ns(gid).to_le_bytes()),
+                    );
                     task.memory.borrow().write(b, &bytes)?;
                 }
                 len
             }
             nr::SETGROUPS => {
-                if task.creds.euid != 0 {
+                if task.user_ns.setgroups_denied() {
+                    return Err(EPERM);
+                }
+                if task.creds.euid != 0 && task.creds.cap_effective & abi::CAP_SETGID == 0 {
                     return Err(EPERM);
                 }
                 if a > 65536 {
@@ -2300,10 +2394,8 @@ impl Scheduler {
                         let len = ((a - offset) * 4).min(bytes.len());
                         mem.read(b + offset * 4, &mut bytes[..len])?;
                         for &value in bytes[..len].as_chunks::<4>().0 {
-                            let gid = u32::from_le_bytes(value);
-                            if gid == u32::MAX {
-                                return Err(EINVAL);
-                            }
+                            let raw_gid = u32::from_le_bytes(value);
+                            let gid = task.user_ns.map_to_kgid(raw_gid).ok_or(EINVAL)?;
                             groups.push(gid);
                         }
                     }
@@ -2587,7 +2679,7 @@ impl Scheduler {
                         argv,
                         &env,
                         task.stack_limit.get()[0],
-                        (&task.creds, task.no_new_privs),
+                        (&task.creds, task.no_new_privs, &task.user_ns),
                     )
                 })?;
                 program.memory.set_stack_limit(task.stack_limit.clone());
@@ -3943,9 +4035,9 @@ fn pio(
                 let at = base.checked_add(pos).ok_or(EFAULT)?;
                 if write {
                     mem.read(at, &mut buf[..n])?;
-                    let got = node
-                        .write_at(offset, &buf[..n])
-                        .map_err(FsError::to_errno)?;
+                    let got = scheduler.with_proc_view(task, || {
+                        node.write_at(offset, &buf[..n]).map_err(FsError::to_errno)
+                    })?;
                     if mapped_file {
                         task.files.mappings.wrote(node, offset, &buf[..got]);
                     }
@@ -4026,7 +4118,9 @@ fn io(
                     let at = base.checked_add(pos).ok_or(EFAULT)?;
                     if write {
                         mem.read(at, &mut buf[..n])?;
-                        let got = file.write_with_append(&buf[..n], opts.append)?;
+                        let got = scheduler.with_proc_view(task, || {
+                            file.write_with_append(&buf[..n], opts.append)
+                        })?;
                         if mapped_file {
                             task.files.mappings.wrote(
                                 node,

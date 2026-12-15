@@ -238,6 +238,66 @@ pub fn check_pid_ptrace_read(pid: Option<u64>) -> Result<(), FsError> {
     .unwrap_or(Err(FsError::NotFound))
 }
 
+pub fn pid_id_map_read(pid: Option<u64>, is_gid: bool) -> Result<String, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = find_live_target(scheduler, caller, target_tgid).ok_or(FsError::NotFound)?;
+        Ok(target.user_ns.format_map(&caller.user_ns, is_gid))
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
+pub fn pid_user_ns_id(pid: Option<u64>) -> Result<u64, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = find_live_target(scheduler, caller, target_tgid).ok_or(FsError::NotFound)?;
+        Ok(target.user_ns.ns_id())
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
+pub fn pid_id_map_write(pid: Option<u64>, is_gid: bool, data: &[u8]) -> Result<(), FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = find_live_target(scheduler, caller, target_tgid).ok_or(FsError::NotFound)?;
+        target.user_ns.write_map(caller, is_gid, data)
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
+pub fn pid_setgroups_read(pid: Option<u64>) -> Result<String, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = find_live_target(scheduler, caller, target_tgid).ok_or(FsError::NotFound)?;
+        Ok(target.user_ns.format_setgroups())
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
+pub fn pid_setgroups_write(pid: Option<u64>, data: &[u8]) -> Result<(), FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = find_live_target(scheduler, caller, target_tgid).ok_or(FsError::NotFound)?;
+        target.user_ns.write_setgroups(caller, data)
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
 pub fn pid_fd_owner(pid: Option<u64>) -> Option<(u32, u32)> {
     with_active_proc_view(|scheduler, caller| {
         let target_tgid = match pid {

@@ -174,7 +174,13 @@ impl Creds {
         self.fsgid == gid || self.groups.contains(&gid)
     }
 
-    fn exec_transition(&self, meta: &Metadata, no_new_privs: bool, nosuid: bool) -> (Self, u8) {
+    fn exec_transition(
+        &self,
+        meta: &Metadata,
+        no_new_privs: bool,
+        nosuid: bool,
+        user_ns: &UserNamespace,
+    ) -> (Self, u8) {
         let mut creds = self.clone();
         if !no_new_privs && !nosuid {
             if meta.mode & 0o4000 != 0 {
@@ -191,16 +197,14 @@ impl Creds {
         if creds.securebits & abi::SECBIT_KEEP_CAPS_LOCKED == 0 {
             creds.securebits &= !abi::SECBIT_KEEP_CAPS;
         }
-        if creds.securebits & abi::SECBIT_NOROOT == 0 && (creds.euid == 0 || creds.uid == 0) {
+        let ns_euid = user_ns.kuid_to_ns(creds.euid);
+        let ns_uid = user_ns.kuid_to_ns(creds.uid);
+        if creds.securebits & abi::SECBIT_NOROOT == 0 && (ns_euid == 0 || ns_uid == 0) {
             creds.cap_permitted = (creds.cap_inheritable | creds.cap_bset) & abi::CAP_FULL_SET;
             if no_new_privs {
                 creds.cap_permitted &= self.cap_permitted;
             }
-            creds.cap_effective = if creds.euid == 0 {
-                creds.cap_permitted
-            } else {
-                0
-            };
+            creds.cap_effective = if ns_euid == 0 { creds.cap_permitted } else { 0 };
         } else {
             creds.cap_permitted = 0;
             creds.cap_effective = 0;
@@ -208,6 +212,376 @@ impl Creds {
         let readable = creds.fs_creds().check_access(meta, MAY_READ).is_ok();
         let dumpable = u8::from(creds.euid == creds.uid && creds.egid == creds.gid && readable);
         (creds, dumpable)
+    }
+}
+
+const MAX_USER_NS_LEVEL: usize = 32;
+const UID_GID_MAP_MAX_EXTENTS: usize = 340;
+pub(super) const OVERFLOW_UID: u32 = 65534;
+pub(super) const OVERFLOW_GID: u32 = 65534;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IdMapExtent {
+    pub first: u32,
+    pub lower_first: u32,
+    pub count: u32,
+}
+
+static NEXT_USER_NS_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0xF000_0001);
+
+pub(super) struct UserNamespace {
+    id: u64,
+    level: usize,
+    parent: Option<Rc<UserNamespace>>,
+    owner_uid: u32,
+    owner_gid: u32,
+    uid_map: RefCell<Option<Vec<IdMapExtent>>>,
+    gid_map: RefCell<Option<Vec<IdMapExtent>>>,
+    setgroups_denied: Cell<bool>,
+    setgroups_locked: Cell<bool>,
+}
+
+impl UserNamespace {
+    fn root() -> Rc<Self> {
+        let full = vec![IdMapExtent {
+            first: 0,
+            lower_first: 0,
+            count: u32::MAX,
+        }];
+        Rc::new(Self {
+            id: NEXT_USER_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            level: 0,
+            parent: None,
+            owner_uid: 0,
+            owner_gid: 0,
+            uid_map: RefCell::new(Some(full.clone())),
+            gid_map: RefCell::new(Some(full)),
+            setgroups_denied: Cell::new(false),
+            setgroups_locked: Cell::new(false),
+        })
+    }
+
+    pub(super) fn new_child(parent: &Rc<Self>, owner_uid: u32, owner_gid: u32) -> Result<Rc<Self>> {
+        // 对齐 Linux create_user_ns: parent_ns->level > 32 时返 -EUSERS。
+        if parent.level > MAX_USER_NS_LEVEL {
+            return Err(EUSERS);
+        }
+        Ok(Rc::new(Self {
+            id: NEXT_USER_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            level: parent.level + 1,
+            parent: Some(parent.clone()),
+            owner_uid,
+            owner_gid,
+            uid_map: RefCell::new(None),
+            gid_map: RefCell::new(None),
+            setgroups_denied: Cell::new(false),
+            setgroups_locked: Cell::new(false),
+        }))
+    }
+
+    pub(super) fn ns_id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn is_same_or_ancestor_of(self: &Rc<Self>, other: &Rc<Self>) -> bool {
+        if Rc::ptr_eq(self, other) {
+            return true;
+        }
+        let mut cur = other.parent.as_ref();
+        while let Some(ns) = cur {
+            if Rc::ptr_eq(self, ns) {
+                return true;
+            }
+            cur = ns.parent.as_ref();
+        }
+        false
+    }
+
+    fn map_to_lower(extents: &[IdMapExtent], id: u32) -> Option<u32> {
+        for ext in extents {
+            if id >= ext.first && id - ext.first < ext.count {
+                return Some(ext.lower_first + (id - ext.first));
+            }
+        }
+        None
+    }
+
+    fn map_from_lower(extents: &[IdMapExtent], lower: u32) -> Option<u32> {
+        for ext in extents {
+            if lower >= ext.lower_first && lower - ext.lower_first < ext.count {
+                return Some(ext.first + (lower - ext.lower_first));
+            }
+        }
+        None
+    }
+
+    pub(super) fn map_to_kuid(&self, ns_id: u32) -> Option<u32> {
+        if self.level == 0 {
+            return (ns_id != u32::MAX).then_some(ns_id);
+        }
+        let map = self.uid_map.borrow();
+        let lower = Self::map_to_lower(map.as_deref()?, ns_id)?;
+        self.parent.as_deref()?.map_to_kuid(lower)
+    }
+
+    pub(super) fn map_to_kgid(&self, ns_id: u32) -> Option<u32> {
+        if self.level == 0 {
+            return (ns_id != u32::MAX).then_some(ns_id);
+        }
+        let map = self.gid_map.borrow();
+        let lower = Self::map_to_lower(map.as_deref()?, ns_id)?;
+        self.parent.as_deref()?.map_to_kgid(lower)
+    }
+
+    pub(super) fn kuid_to_ns_opt(&self, kuid: u32) -> Option<u32> {
+        if self.level == 0 {
+            return Some(kuid);
+        }
+        let lower = self.parent.as_deref()?.kuid_to_ns_opt(kuid)?;
+        let map = self.uid_map.borrow();
+        Self::map_from_lower(map.as_deref()?, lower)
+    }
+
+    pub(super) fn kgid_to_ns_opt(&self, kgid: u32) -> Option<u32> {
+        if self.level == 0 {
+            return Some(kgid);
+        }
+        let lower = self.parent.as_deref()?.kgid_to_ns_opt(kgid)?;
+        let map = self.gid_map.borrow();
+        Self::map_from_lower(map.as_deref()?, lower)
+    }
+
+    pub(super) fn kuid_to_ns(&self, kuid: u32) -> u32 {
+        self.kuid_to_ns_opt(kuid).unwrap_or(OVERFLOW_UID)
+    }
+
+    pub(super) fn kgid_to_ns(&self, kgid: u32) -> u32 {
+        self.kgid_to_ns_opt(kgid).unwrap_or(OVERFLOW_GID)
+    }
+
+    pub(super) fn setgroups_denied(&self) -> bool {
+        self.setgroups_denied.get()
+    }
+
+    pub(super) fn format_map(self: &Rc<Self>, reader_ns: &Rc<Self>, is_gid: bool) -> String {
+        use core::fmt::Write;
+        let map = if is_gid {
+            self.gid_map.borrow()
+        } else {
+            self.uid_map.borrow()
+        };
+        let mut out = String::new();
+        if let Some(extents) = map.as_deref() {
+            for ext in extents {
+                // 对齐 Linux uid_m_show / gid_m_show：同命名空间直接显示父空间 lower_first，
+                // 跨命名空间则翻译到读者所在的 user_ns（不可见时为 u32::MAX）。
+                let lower_in_reader = if Rc::ptr_eq(self, reader_ns) {
+                    Some(ext.lower_first)
+                } else if self.level == 0 {
+                    if is_gid {
+                        reader_ns.kgid_to_ns_opt(ext.lower_first)
+                    } else {
+                        reader_ns.kuid_to_ns_opt(ext.lower_first)
+                    }
+                } else if let Some(parent) = self.parent.as_deref() {
+                    if is_gid {
+                        parent
+                            .map_to_kgid(ext.lower_first)
+                            .and_then(|k| reader_ns.kgid_to_ns_opt(k))
+                    } else {
+                        parent
+                            .map_to_kuid(ext.lower_first)
+                            .and_then(|k| reader_ns.kuid_to_ns_opt(k))
+                    }
+                } else {
+                    None
+                }
+                .unwrap_or(u32::MAX);
+                let _ = writeln!(
+                    out,
+                    "{:>10} {:>10} {:>10}",
+                    ext.first, lower_in_reader, ext.count
+                );
+            }
+        }
+        out
+    }
+
+    pub(super) fn format_setgroups(&self) -> String {
+        if self.setgroups_denied.get() {
+            String::from("deny\n")
+        } else {
+            String::from("allow\n")
+        }
+    }
+
+    fn write_setgroups(&self, writer: &Task, data: &[u8]) -> core::result::Result<(), FsError> {
+        let s = core::str::from_utf8(data).map_err(|_| FsError::InvalidInput)?;
+        let token = s.strip_suffix('\n').unwrap_or(s);
+        let deny = match token {
+            "deny" => true,
+            "allow" => false,
+            _ => return Err(FsError::InvalidInput),
+        };
+        if self.level == 0 {
+            return if deny {
+                Err(FsError::NotPermitted)
+            } else {
+                Ok(())
+            };
+        }
+        let permitted = (writer.creds.euid == self.owner_uid
+            && writer.creds.egid == self.owner_gid)
+            || writer.creds.euid == 0
+            || (self
+                .parent
+                .as_ref()
+                .is_some_and(|p| writer.user_ns.is_same_or_ancestor_of(p))
+                && writer.creds.cap_effective & abi::CAP_SETGID != 0);
+        if !permitted {
+            return Err(FsError::NotPermitted);
+        }
+        if deny {
+            if self.setgroups_locked.get() && !self.setgroups_denied.get() {
+                return Err(FsError::NotPermitted);
+            }
+            self.setgroups_denied.set(true);
+            Ok(())
+        } else {
+            if self.setgroups_denied.get() {
+                return Err(FsError::NotPermitted);
+            }
+            Ok(())
+        }
+    }
+
+    fn write_map(
+        &self,
+        writer: &Task,
+        is_gid: bool,
+        data: &[u8],
+    ) -> core::result::Result<(), FsError> {
+        if self.level == 0 {
+            return Err(FsError::NotPermitted);
+        }
+        let parent = self.parent.as_ref().ok_or(FsError::NotPermitted)?;
+        {
+            let cur = if is_gid {
+                self.gid_map.borrow()
+            } else {
+                self.uid_map.borrow()
+            };
+            if cur.is_some() {
+                return Err(FsError::NotPermitted);
+            }
+        }
+        let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidInput)?;
+        let mut extents: Vec<IdMapExtent> = Vec::new();
+        for raw_line in text.split('\n') {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if extents.len() >= UID_GID_MAP_MAX_EXTENTS {
+                return Err(FsError::InvalidInput);
+            }
+            let mut parts = line.split_ascii_whitespace();
+            let first: u32 = parts
+                .next()
+                .ok_or(FsError::InvalidInput)?
+                .parse()
+                .map_err(|_| FsError::InvalidInput)?;
+            let lower_first: u32 = parts
+                .next()
+                .ok_or(FsError::InvalidInput)?
+                .parse()
+                .map_err(|_| FsError::InvalidInput)?;
+            let count: u32 = parts
+                .next()
+                .ok_or(FsError::InvalidInput)?
+                .parse()
+                .map_err(|_| FsError::InvalidInput)?;
+            if parts.next().is_some() || count == 0 {
+                return Err(FsError::InvalidInput);
+            }
+            if first == u32::MAX
+                || lower_first == u32::MAX
+                || first.checked_add(count).is_none()
+                || lower_first.checked_add(count).is_none()
+            {
+                return Err(FsError::InvalidInput);
+            }
+            let end = first + count;
+            let lower_end = lower_first + count;
+            for prev in &extents {
+                let p_end = prev.first + prev.count;
+                let pl_end = prev.lower_first + prev.count;
+                if (first < p_end && prev.first < end)
+                    || (lower_first < pl_end && prev.lower_first < lower_end)
+                {
+                    return Err(FsError::InvalidInput);
+                }
+            }
+            let lower_mapped = if is_gid {
+                parent.map_to_kgid(lower_first).is_some()
+                    && parent.map_to_kgid(lower_end - 1).is_some()
+            } else {
+                parent.map_to_kuid(lower_first).is_some()
+                    && parent.map_to_kuid(lower_end - 1).is_some()
+            };
+            if !lower_mapped {
+                return Err(FsError::NotPermitted);
+            }
+            extents.push(IdMapExtent {
+                first,
+                lower_first,
+                count,
+            });
+        }
+        if extents.is_empty() {
+            return Err(FsError::InvalidInput);
+        }
+        let needed_cap = if is_gid {
+            abi::CAP_SETGID
+        } else {
+            abi::CAP_SETUID
+        };
+        let parent_privileged = writer.user_ns.is_same_or_ancestor_of(parent)
+            && (writer.creds.cap_effective & needed_cap != 0 || writer.creds.euid == 0);
+        if !parent_privileged {
+            if extents.len() != 1 || extents[0].count != 1 {
+                return Err(FsError::NotPermitted);
+            }
+            if is_gid && !self.setgroups_denied.get() {
+                return Err(FsError::NotPermitted);
+            }
+            let lower_k = if is_gid {
+                parent.map_to_kgid(extents[0].lower_first)
+            } else {
+                parent.map_to_kuid(extents[0].lower_first)
+            };
+            let self_k = if is_gid {
+                writer.creds.egid
+            } else {
+                writer.creds.euid
+            };
+            let owner_k = if is_gid {
+                self.owner_gid
+            } else {
+                self.owner_uid
+            };
+            if lower_k != Some(self_k) || self_k != owner_k {
+                return Err(FsError::NotPermitted);
+            }
+        }
+        if is_gid {
+            *self.gid_map.borrow_mut() = Some(extents);
+            self.setgroups_locked.set(true);
+        } else {
+            *self.uid_map.borrow_mut() = Some(extents);
+        }
+        Ok(())
     }
 }
 
@@ -231,6 +605,7 @@ struct Task {
     exit_signal: usize,
     files: Rc<ProcessFiles>,
     mount_ns: Arc<MountNamespace>,
+    user_ns: Rc<UserNamespace>,
     context: UserContext,
     memory: Rc<RefCell<Memory>>,
     fds: Fds,
@@ -1101,6 +1476,7 @@ impl Scheduler {
         let sighand = flags & SIGHAND != 0;
         let exit_signal = flags & abi::CSIGNAL;
         let new_mount_ns = flags & abi::CLONE_NEWNS != 0;
+        let new_user_ns = flags & abi::CLONE_NEWUSER != 0;
         if flags
             & !(abi::CSIGNAL
                 | VFORK_VM
@@ -1111,22 +1487,33 @@ impl Scheduler {
                 | abi::CLONE_FS
                 | abi::CLONE_FILES
                 | abi::CLONE_NEWNS
+                | abi::CLONE_NEWUSER
                 | abi::CLONE_IO
                 | SIGHAND
                 | THREAD
                 | SYSVSEM
                 | DETACHED)
             != 0
-            || new_mount_ns && flags & abi::CLONE_FS != 0
+            || (new_mount_ns || new_user_ns) && flags & abi::CLONE_FS != 0
+            || new_user_ns && (thread || sighand)
             || (vf || sighand) && !vm
             || thread && (!sighand || vf || exit_signal != 0)
             || exit_signal > 64
         {
             return Err(EINVAL);
         }
-        if new_mount_ns && task.creds.euid != 0 {
+        if new_mount_ns
+            && !new_user_ns
+            && task.creds.euid != 0
+            && task.user_ns.kuid_to_ns(task.creds.euid) != 0
+        {
             return Err(EPERM);
         }
+        let child_user_ns = if new_user_ns {
+            UserNamespace::new_child(&task.user_ns, task.creds.euid, task.creds.egid)?
+        } else {
+            task.user_ns.clone()
+        };
         if task.creds.uid != 0 && task.creds.euid != 0 {
             let uid = task.creds.uid;
             let count = 1
@@ -1218,6 +1605,14 @@ impl Scheduler {
             }
             Rc::new(RefCell::new(ctx))
         };
+        let mut child_creds = task.creds.clone();
+        if new_user_ns {
+            child_creds.cap_effective = abi::CAP_FULL_SET;
+            child_creds.cap_permitted = abi::CAP_FULL_SET;
+            child_creds.cap_inheritable = 0;
+            child_creds.cap_bset = abi::CAP_FULL_SET;
+            child_creds.securebits = 0;
+        }
         let child = Task {
             pid,
             tgid: if thread { task.tgid } else { pid },
@@ -1226,7 +1621,7 @@ impl Scheduler {
             session: task.session,
             has_ctty: task.has_ctty,
             tty_read_expired: false,
-            creds: task.creds.clone(),
+            creds: child_creds,
             did_exec: thread && task.did_exec,
             exit_signal: if thread {
                 task.exit_signal
@@ -1235,6 +1630,7 @@ impl Scheduler {
             },
             files: task.files.clone(),
             mount_ns,
+            user_ns: child_user_ns,
             context,
             memory,
             fds: if flags & abi::CLONE_FILES != 0 {
@@ -2089,7 +2485,7 @@ fn load_program(
     mut argv: Vec<Vec<u8>>,
     env: &[Vec<u8>],
     stack_limit: usize,
-    (caller_creds, no_new_privs): (&Creds, bool),
+    (caller_creds, no_new_privs, user_ns): (&Creds, bool, &UserNamespace),
 ) -> Result<Program> {
     let comm = executable_comm(path);
     let mut name = path.to_string();
@@ -2101,7 +2497,7 @@ fn load_program(
         file.read_exact_at(0, bytes)?;
         if !bytes.starts_with(b"#!") {
             let (creds, dumpable) =
-                caller_creds.exec_transition(&file.info, no_new_privs, file.is_nosuid());
+                caller_creds.exec_transition(&file.info, no_new_privs, file.is_nosuid(), user_ns);
             let (memory, context) = Memory::load(
                 fs,
                 &name,
@@ -2173,6 +2569,7 @@ pub unsafe fn run(
     ];
     let volume = BootVolume::new(vfs);
     let mount_ns = volume.vfs.namespace().clone();
+    let root_user_ns = UserNamespace::root();
     let Program {
         mut memory,
         context,
@@ -2186,7 +2583,7 @@ pub unsafe fn run(
         argv.into_iter().map(String::into_bytes).collect(),
         &env,
         memory::STACK_CAPACITY,
-        (&Creds::default(), false),
+        (&Creds::default(), false, &root_user_ns),
     )?;
     let init_stack_limit = Rc::new(Cell::new([memory::STACK_CAPACITY; 2]));
     memory.set_stack_limit(init_stack_limit.clone());
@@ -2230,6 +2627,7 @@ pub unsafe fn run(
         exit_signal: SIGCHLD,
         files: files.clone(),
         mount_ns,
+        user_ns: root_user_ns,
         context,
         memory: Rc::new(RefCell::new(memory)),
         fds,

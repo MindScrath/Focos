@@ -37,6 +37,7 @@ pub const ELOOP: isize = 40;
 pub const ENOMSG: isize = 42;
 pub const EIDRM: isize = 43;
 pub const EOVERFLOW: isize = 75;
+pub const EUSERS: isize = 87;
 pub const ENOTSOCK: isize = 88;
 pub const ENOPROTOOPT: isize = 92;
 pub const EOPNOTSUPP: isize = 95;
