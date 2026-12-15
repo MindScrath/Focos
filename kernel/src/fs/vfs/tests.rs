@@ -1952,3 +1952,74 @@ fn devfs_device_numbers_come_from_real_lookup() {
     vfs.sync_all().unwrap();
     root_fs.unmount().unwrap();
 }
+
+#[test]
+fn chroot_bounds_absolute_paths_symlinks_dotdot_and_getcwd() {
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mkdir("/", "/outside", 0o755).unwrap();
+    vfs.open(
+        "/",
+        "/outside/secret",
+        OpenFlags::CREAT | OpenFlags::WRONLY,
+        0o644,
+    )
+    .unwrap();
+    vfs.mkdir("/", "/jail", 0o755).unwrap();
+    vfs.mkdir("/", "/jail/sub", 0o755).unwrap();
+    let inside = vfs
+        .open(
+            "/",
+            "/jail/inside",
+            OpenFlags::CREAT | OpenFlags::WRONLY,
+            0o644,
+        )
+        .unwrap();
+    inside.write(b"ok").unwrap();
+    drop(inside);
+    vfs.symlink("/", "/inside", "/jail/abs_link").unwrap();
+    vfs.symlink("/", "../../outside/secret", "/jail/sub/rel_escape")
+        .unwrap();
+
+    let jail_root = vfs
+        .open("/", "/jail", OpenFlags::PATH | OpenFlags::DIRECTORY, 0)
+        .unwrap();
+    let jailed = Vfs::from_namespace_and_root(vfs.namespace().clone(), Some(jail_root.clone()));
+
+    // 绝对路径与 .. 均限制在 jail 内，无法访问 /outside/secret。
+    assert!(jailed.stat("/", "/inside", false).is_ok());
+    assert!(jailed.stat("/", "/../../inside", false).is_ok());
+    assert_eq!(
+        jailed.stat("/", "/../../outside/secret", false).err(),
+        Some(FsError::NotFound)
+    );
+    // 绝对符号链接与相对符号链接均不能逃出 jail。
+    assert!(jailed.stat("/", "/abs_link", true).is_ok());
+    assert_eq!(
+        jailed.stat("/", "/sub/rel_escape", true).err(),
+        Some(FsError::NotFound)
+    );
+
+    // getcwd 相对路径：外部目录不可达返 NotFound，jail 内返回相对路径。
+    let outside_dir = vfs
+        .open("/", "/outside", OpenFlags::PATH | OpenFlags::DIRECTORY, 0)
+        .unwrap();
+    let sub_dir = vfs
+        .open("/", "/jail/sub", OpenFlags::PATH | OpenFlags::DIRECTORY, 0)
+        .unwrap();
+    assert_eq!(
+        outside_dir.directory_path_relative_to(vfs.namespace(), Some(&jail_root)),
+        Err(FsError::NotFound)
+    );
+    assert_eq!(
+        jail_root
+            .directory_path_relative_to(vfs.namespace(), Some(&jail_root))
+            .unwrap(),
+        "/"
+    );
+    assert_eq!(
+        sub_dir
+            .directory_path_relative_to(vfs.namespace(), Some(&jail_root))
+            .unwrap(),
+        "/sub"
+    );
+}

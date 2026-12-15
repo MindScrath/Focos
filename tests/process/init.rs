@@ -13035,3 +13035,190 @@ fn check_pidfd_pagemap_growsdown() {
     }
     assert_eq!(call(NR_MUNMAP, mv_top - 4096, 2 * 4096, 0), 0);
 }
+
+fn check_chroot() {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    const NR_GETCWD: usize = 17;
+    const NR_MKDIRAT: usize = 34;
+    const NR_UNLINKAT: usize = 35;
+    const NR_SYMLINKAT: usize = 36;
+    const NR_CHDIR: usize = 49;
+    const NR_CHROOT: usize = 51;
+    const NR_OPENAT: usize = 56;
+    const NR_CLOSE: usize = 57;
+    const NR_CAPGET: usize = 90;
+    const NR_CAPSET: usize = 91;
+    const AT_FDCWD: usize = (-100isize) as usize;
+    const AT_REMOVEDIR: usize = 0x200;
+
+    let jail = b"/tmp/focos_chroot_jail\0";
+    let jail_sub = b"/tmp/focos_chroot_jail/sub\0";
+    let jail_file = b"/tmp/focos_chroot_jail/in_jail\0";
+    let jail_abs_link = b"/tmp/focos_chroot_jail/abs_link\0";
+    let outside_file = b"/tmp/focos_chroot_out\0";
+    assert_eq!(call(NR_MKDIRAT, AT_FDCWD, jail.as_ptr() as usize, 0o755), 0);
+    assert_eq!(
+        call(NR_MKDIRAT, AT_FDCWD, jail_sub.as_ptr() as usize, 0o755),
+        0
+    );
+    let fd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, jail_file.as_ptr() as usize, 0x42, 0o644, 0, 0],
+    );
+    assert!(fd >= 0);
+    assert_eq!(call(NR_CLOSE, fd as usize, 0, 0), 0);
+    let fd_out = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, outside_file.as_ptr() as usize, 0x42, 0o644, 0, 0],
+    );
+    assert!(fd_out >= 0);
+    assert_eq!(call(NR_CLOSE, fd_out as usize, 0, 0), 0);
+    let link_target = b"/in_jail\0";
+    assert_eq!(
+        call(
+            NR_SYMLINKAT,
+            link_target.as_ptr() as usize,
+            AT_FDCWD,
+            jail_abs_link.as_ptr() as usize
+        ),
+        0
+    );
+
+    // 1. 错误边界：坏指针返 -EFAULT(-14)、非目录返 -ENOTDIR(-20)、不存在返 -ENOENT(-2)。
+    assert_eq!(call(NR_CHROOT, 0x1000, 0, 0), -14);
+    assert_eq!(call(NR_CHROOT, outside_file.as_ptr() as usize, 0, 0), -20);
+    let missing = b"/tmp/focos_chroot_missing\0";
+    assert_eq!(call(NR_CHROOT, missing.as_ptr() as usize, 0, 0), -2);
+
+    // 2. 丢弃 CAP_SYS_CHROOT(18) 后，即使 euid==0，合法目录 chroot 必须返 -EPERM(-1)。
+    let cap_child = fork();
+    if cap_child == 0 {
+        let mut hdr = CapHeader {
+            version: 0x2008_0522,
+            pid: 0,
+        };
+        let mut data = [CapData::default(); 2];
+        assert_eq!(
+            call(
+                NR_CAPGET,
+                (&mut hdr as *mut CapHeader) as usize,
+                data.as_mut_ptr() as usize,
+                0
+            ),
+            0
+        );
+        data[0].effective &= !(1u32 << 18);
+        assert_eq!(
+            call(
+                NR_CAPSET,
+                (&mut hdr as *mut CapHeader) as usize,
+                data.as_ptr() as usize,
+                0
+            ),
+            0
+        );
+        assert_eq!(call(NR_CHROOT, jail.as_ptr() as usize, 0, 0), -1);
+        exit(0);
+    }
+    assert_eq!(wait(cap_child), 0);
+
+    // 3. chroot 成功后：未 chdir("/") 时 getcwd 返 -ENOENT(-2)；chdir("/") 后 getcwd 返 "/"；
+    //    绝对路径、.. 与绝对符号链接均受 jail 约束，且 fork 子进程继承 root。
+    let jail_child = fork();
+    if jail_child == 0 {
+        let tmp_dir = b"/tmp\0";
+        assert_eq!(call(NR_CHDIR, tmp_dir.as_ptr() as usize, 0, 0), 0);
+        assert_eq!(call(NR_CHROOT, jail.as_ptr() as usize, 0, 0), 0);
+        let mut cwd_buf = [0u8; 64];
+        assert_eq!(call(NR_GETCWD, cwd_buf.as_mut_ptr() as usize, 64, 0), -2);
+        let slash = b"/\0";
+        assert_eq!(call(NR_CHDIR, slash.as_ptr() as usize, 0, 0), 0);
+        assert_eq!(call(NR_GETCWD, cwd_buf.as_mut_ptr() as usize, 64, 0), 2);
+        assert_eq!(&cwd_buf[..2], b"/\0");
+
+        let sub = b"/sub\0";
+        assert_eq!(call(NR_CHDIR, sub.as_ptr() as usize, 0, 0), 0);
+        assert_eq!(call(NR_GETCWD, cwd_buf.as_mut_ptr() as usize, 64, 0), 5);
+        assert_eq!(&cwd_buf[..5], b"/sub\0");
+
+        let in_path = b"/in_jail\0";
+        let f1 = syscall(NR_OPENAT, [AT_FDCWD, in_path.as_ptr() as usize, 0, 0, 0, 0]);
+        assert!(f1 >= 0);
+        assert_eq!(call(NR_CLOSE, f1 as usize, 0, 0), 0);
+
+        let abs_l = b"/abs_link\0";
+        let f2 = syscall(NR_OPENAT, [AT_FDCWD, abs_l.as_ptr() as usize, 0, 0, 0, 0]);
+        assert!(f2 >= 0);
+        assert_eq!(call(NR_CLOSE, f2 as usize, 0, 0), 0);
+
+        let escape = b"/../../../tmp/focos_chroot_out\0";
+        assert_eq!(
+            syscall(NR_OPENAT, [AT_FDCWD, escape.as_ptr() as usize, 0, 0, 0, 0]),
+            -2
+        );
+        let proc_exe = b"/proc/self/exe\0";
+        assert_eq!(
+            syscall(
+                NR_OPENAT,
+                [AT_FDCWD, proc_exe.as_ptr() as usize, 0, 0, 0, 0]
+            ),
+            -2
+        );
+
+        let grand = fork();
+        if grand == 0 {
+            assert_eq!(
+                syscall(NR_OPENAT, [AT_FDCWD, escape.as_ptr() as usize, 0, 0, 0, 0]),
+                -2
+            );
+            let f3 = syscall(NR_OPENAT, [AT_FDCWD, in_path.as_ptr() as usize, 0, 0, 0, 0]);
+            assert!(f3 >= 0);
+            assert_eq!(call(NR_CLOSE, f3 as usize, 0, 0), 0);
+            exit(0);
+        }
+        assert_eq!(wait(grand), 0);
+        exit(0);
+    }
+    assert_eq!(wait(jail_child), 0);
+
+    // 清理临时目录与文件。
+    assert_eq!(
+        call(NR_UNLINKAT, AT_FDCWD, jail_abs_link.as_ptr() as usize, 0),
+        0
+    );
+    assert_eq!(
+        call(NR_UNLINKAT, AT_FDCWD, jail_file.as_ptr() as usize, 0),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            jail_sub.as_ptr() as usize,
+            AT_REMOVEDIR
+        ),
+        0
+    );
+    assert_eq!(
+        call(NR_UNLINKAT, AT_FDCWD, jail.as_ptr() as usize, AT_REMOVEDIR),
+        0
+    );
+    assert_eq!(
+        call(NR_UNLINKAT, AT_FDCWD, outside_file.as_ptr() as usize, 0),
+        0
+    );
+}
+

@@ -1217,6 +1217,7 @@ enum WalkOutcome {
 #[derive(Clone)]
 pub struct Vfs {
     ns: Arc<MountNamespace>,
+    root: Option<Arc<OpenFileDescription>>,
 }
 
 impl Vfs {
@@ -1266,7 +1267,14 @@ impl Vfs {
     }
 
     pub fn from_namespace(ns: Arc<MountNamespace>) -> Self {
-        Self { ns }
+        Self { ns, root: None }
+    }
+
+    pub fn from_namespace_and_root(
+        ns: Arc<MountNamespace>,
+        root: Option<Arc<OpenFileDescription>>,
+    ) -> Self {
+        Self { ns, root }
     }
 
     pub fn namespace(&self) -> &Arc<MountNamespace> {
@@ -2907,6 +2915,18 @@ impl Vfs {
     }
 
     fn root_node(&self) -> Result<ResolvedNode, FsError> {
+        if let Some(root) = &self.root {
+            if root.kind() != NodeKind::Directory {
+                return Err(FsError::NotADirectory);
+            }
+            return Ok(ResolvedNode {
+                mount: root.mount.clone(),
+                meta: root.stat()?,
+                parent_ino: None,
+                parent_meta: None,
+                abs_path: "/".into(),
+            });
+        }
         let mount = self.ns.mounts.read()[0].clone();
         let meta = mount.fs.stat(mount.root_ino)?;
         let mut root = ResolvedNode {
@@ -2921,6 +2941,14 @@ impl Vfs {
     }
 
     fn step_dotdot(&self, cur: &mut ResolvedNode) -> Result<(), FsError> {
+        if let Some(root) = &self.root
+            && Arc::ptr_eq(&cur.mount, &root.mount)
+            && cur.meta.ino == root.ino()
+        {
+            cur.parent_ino = None;
+            cur.parent_meta = None;
+            return Ok(());
+        }
         cur.parent_ino = None;
         cur.parent_meta = None;
         while cur.meta.ino == cur.mount.root_ino {

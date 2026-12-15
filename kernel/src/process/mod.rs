@@ -95,6 +95,7 @@ const SIGCHLD: usize = 17;
 
 #[derive(Clone)]
 struct FsContext {
+    root: Option<Arc<OpenFileDescription>>,
     cwd: Arc<OpenFileDescription>,
     umask: usize,
 }
@@ -305,7 +306,7 @@ impl Task {
     }
 
     fn vfs(&self) -> Vfs {
-        Vfs::from_namespace(self.mount_ns.clone())
+        Vfs::from_namespace_and_root(self.mount_ns.clone(), self.fs_context.borrow().root.clone())
     }
 
     // 每次从任务当前的挂载命名空间构建路径视图。
@@ -385,10 +386,12 @@ impl Task {
         {
             proc_path = Some(format!("{}/{name}", path.trim_end_matches('/')));
         }
+        let chrooted = dir.is_none() && self.fs_context.borrow().root.is_some();
         Ok(TaskPath {
             dir,
             name,
             proc_path,
+            chrooted,
         })
     }
 
@@ -402,6 +405,7 @@ struct TaskPath {
     dir: Option<Arc<OpenFileDescription>>,
     name: String,
     proc_path: Option<String>,
+    chrooted: bool,
 }
 
 impl TaskPath {
@@ -414,6 +418,9 @@ impl TaskPath {
     }
 
     fn proc_exe_tgid(&self, self_tgid: usize) -> Option<usize> {
+        if self.chrooted {
+            return None;
+        }
         let mid = self
             .proc_name()
             .strip_prefix("/proc/")?
@@ -430,6 +437,7 @@ impl TaskPath {
             dir: None,
             name,
             proc_path: None,
+            chrooted: false,
         }
     }
 }
@@ -1257,6 +1265,10 @@ impl Scheduler {
             let mut ctx = task.fs_context.borrow().clone();
             if new_mount_ns {
                 ctx.cwd = mount_ns.rebind_cwd(&task.mount_ns, &ctx.cwd);
+                ctx.root = ctx
+                    .root
+                    .as_ref()
+                    .map(|r| mount_ns.rebind_cwd(&task.mount_ns, r));
             }
             Rc::new(RefCell::new(ctx))
         };
@@ -2296,7 +2308,11 @@ pub unsafe fn run(
         context,
         memory: Rc::new(RefCell::new(memory)),
         fds,
-        fs_context: Rc::new(RefCell::new(FsContext { cwd, umask: 0o022 })),
+        fs_context: Rc::new(RefCell::new(FsContext {
+            root: None,
+            cwd,
+            umask: 0o022,
+        })),
         dead_threads: Rc::default(),
         stack_limit: init_stack_limit,
         rlimits: init_rlimits,

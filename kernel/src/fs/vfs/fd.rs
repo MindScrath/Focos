@@ -105,7 +105,7 @@ impl OpenFileDescription {
     pub fn directory_path(&self, ns: &MountNamespace) -> Result<String, FsError> {
         let _origin = self.mount.namespace.upgrade();
         let _op = self.core.op_lock.lock();
-        let path = self.directory_path_locked(ns)?;
+        let path = self.directory_path_locked(ns, None)?;
         if self.belongs_to(ns) {
             Ok(path)
         } else {
@@ -113,7 +113,26 @@ impl OpenFileDescription {
         }
     }
 
-    fn directory_path_locked(&self, ns: &MountNamespace) -> Result<String, FsError> {
+    /// 相对于可选 `chroot` 根目录重建当前目录路径；若当前目录不在 `root` 子树内则返回 `NotFound`（`-ENOENT`）。
+    pub fn directory_path_relative_to(
+        &self,
+        ns: &MountNamespace,
+        root: Option<&OpenFileDescription>,
+    ) -> Result<String, FsError> {
+        let Some(root) = root else {
+            return self.directory_path(ns);
+        };
+        let _origin = self.mount.namespace.upgrade();
+        let _root_origin = root.mount.namespace.upgrade();
+        let _op = self.core.op_lock.lock();
+        self.directory_path_locked(ns, Some(root))
+    }
+
+    fn directory_path_locked(
+        &self,
+        ns: &MountNamespace,
+        stop_root: Option<&OpenFileDescription>,
+    ) -> Result<String, FsError> {
         if self.kind != NodeKind::Directory {
             return Err(FsError::NotADirectory);
         }
@@ -136,8 +155,23 @@ impl OpenFileDescription {
             Ok(())
         };
         let mut hints = self.path_hint.rsplit('/').filter(|name| !name.is_empty());
+        let mut reached_stop = false;
         loop {
+            if let Some(root) = stop_root
+                && Arc::ptr_eq(&mount, &root.mount)
+                && ino == root.ino
+            {
+                reached_stop = true;
+                break;
+            }
             while ino != mount.root_ino {
+                if let Some(root) = stop_root
+                    && Arc::ptr_eq(&mount, &root.mount)
+                    && ino == root.ino
+                {
+                    reached_stop = true;
+                    break;
+                }
                 let parent = parent_inode(&mount, ino)?;
                 let name = mount
                     .fs
@@ -161,6 +195,16 @@ impl OpenFileDescription {
                 push(name)?;
                 ino = parent;
             }
+            if reached_stop {
+                break;
+            }
+            if let Some(root) = stop_root
+                && Arc::ptr_eq(&mount, &root.mount)
+                && ino == root.ino
+            {
+                reached_stop = true;
+                break;
+            }
             let Some(ns) = ns else { break };
             match &mount.attachment {
                 MountAttachment::Root => break,
@@ -183,6 +227,9 @@ impl OpenFileDescription {
                 }
             }
         }
+        if stop_root.is_some() && !reached_stop {
+            return Err(FsError::NotFound);
+        }
         if components.is_empty() {
             return Ok("/".into());
         }
@@ -204,7 +251,7 @@ impl OpenFileDescription {
 
     // 路径提示用于显示。目录已删除时，仍可从打开的 inode 开始查找。
     pub(super) fn path_hint_in(&self, ns: &MountNamespace) -> String {
-        self.directory_path_locked(ns)
+        self.directory_path_locked(ns, None)
             .unwrap_or_else(|_| self.path_hint.clone())
     }
 

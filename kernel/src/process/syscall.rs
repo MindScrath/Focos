@@ -51,12 +51,12 @@ impl Scheduler {
         let result = match number {
             nr::GETCWD => {
                 // getcwd
-                let cwd = task
-                    .fs_context
-                    .borrow()
+                let fs_ctx = task.fs_context.borrow();
+                let cwd = fs_ctx
                     .cwd
-                    .directory_path(&task.mount_ns)
+                    .directory_path_relative_to(&task.mount_ns, fs_ctx.root.as_deref())
                     .map_err(FsError::to_errno)?;
+                drop(fs_ctx);
                 let len = cwd.len() + 1;
                 if len > b {
                     return Err(ERANGE);
@@ -327,6 +327,7 @@ impl Scheduler {
                     if new_mount_ns {
                         let ns = task.mount_ns.clone_namespace();
                         ctx.cwd = ns.rebind_cwd(&task.mount_ns, &ctx.cwd);
+                        ctx.root = ctx.root.as_ref().map(|r| ns.rebind_cwd(&task.mount_ns, r));
                         task.mount_ns = ns;
                     }
                     task.fs_context = Rc::new(RefCell::new(ctx));
@@ -1008,6 +1009,38 @@ impl Scheduler {
                     .check_access(&meta, MAY_EXEC)
                     .map_err(FsError::to_errno)?;
                 task.fs_context.borrow_mut().cwd = dir.clone();
+                0
+            }
+            nr::CHROOT => {
+                let volume = task.volume();
+                let path =
+                    task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
+                let dir = self
+                    .with_proc_view(task, || {
+                        volume.open_at_as_fs_err(
+                            path.base(),
+                            &path.name,
+                            OpenFlags::PATH | OpenFlags::DIRECTORY,
+                            0,
+                            &task.fs_creds(),
+                        )
+                    })
+                    .map_err(|e| match e {
+                        FsError::ExternalFd(_, _) => ENOTDIR,
+                        other => other.to_errno(),
+                    })?;
+                let meta = self.with_proc_view(task, || {
+                    dir.check_open(OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                        .map_err(FsError::to_errno)?;
+                    dir.stat().map_err(FsError::to_errno)
+                })?;
+                task.fs_creds()
+                    .check_access(&meta, MAY_EXEC)
+                    .map_err(FsError::to_errno)?;
+                if task.creds.cap_effective & abi::CAP_SYS_CHROOT == 0 {
+                    return Err(EPERM);
+                }
+                task.fs_context.borrow_mut().root = Some(dir);
                 0
             }
             nr::OPENAT => {
