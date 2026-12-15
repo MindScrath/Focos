@@ -2488,7 +2488,33 @@ impl Scheduler {
             nr::BRK => {
                 let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
+                    let old_brk = mem.brk(0, task.creds.euid == 0);
+                    let old_end = old_brk.saturating_add(4095) & !4095;
+                    let new_end = a.saturating_add(4095) & !4095;
+                    let charge = if a > old_brk && new_end > old_end {
+                        new_end - old_end
+                    } else {
+                        0
+                    };
+                    if charge > 0
+                        && super::runtime::cgroup_hierarchy()
+                            .try_charge_memory(task.tgid, charge as i64)
+                            .is_err()
+                    {
+                        return Ok(Action::Return(old_brk));
+                    }
                     let res = mem.brk(a, task.creds.euid == 0);
+                    if charge > 0 && res <= old_brk {
+                        let _ = super::runtime::cgroup_hierarchy()
+                            .try_charge_memory(task.tgid, -(charge as i64));
+                    } else if res < old_brk {
+                        let res_end = res.saturating_add(4095) & !4095;
+                        let freed = old_end.saturating_sub(res_end);
+                        if freed > 0 {
+                            let _ = super::runtime::cgroup_hierarchy()
+                                .try_charge_memory(task.tgid, -(freed as i64));
+                        }
+                    }
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
@@ -2501,6 +2527,11 @@ impl Scheduler {
                     mem.munmap(a, b)?;
                     mem.take_detached_shm()
                 };
+                if b > 0 {
+                    let uncharge = b.saturating_add(4095) & !4095;
+                    let _ = super::runtime::cgroup_hierarchy()
+                        .try_charge_memory(task.tgid, -(uncharge as i64));
+                }
                 task.files.shm.release_ids(&detached, task.tgid);
                 let _ = task.files.mappings.reap();
                 0
@@ -2605,6 +2636,7 @@ impl Scheduler {
                         .detach_all(&mut task.memory.borrow_mut(), task.tgid);
                 }
                 task.memory = Rc::new(RefCell::new(program.memory));
+                super::runtime::cgroup_hierarchy().reset_process_memory(task.tgid);
                 let _ = task.files.mappings.reap();
                 task.context = program.context;
                 task.exe_path = program.exe_path;
@@ -2644,6 +2676,15 @@ impl Scheduler {
                 } else {
                     None
                 };
+                let cg_charge = if d & abi::MAP_ANONYMOUS != 0 && b > 0 && b <= (1usize << 40) {
+                    let aligned = b.saturating_add(4095) & !4095;
+                    super::runtime::cgroup_hierarchy()
+                        .try_charge_memory(task.tgid, aligned as i64)
+                        .map_err(FsError::to_errno)?;
+                    aligned
+                } else {
+                    0
+                };
                 let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
                     let res = mem.mmap(
@@ -2655,6 +2696,10 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
+                if cg_charge > 0 && result.is_err() {
+                    let _ = super::runtime::cgroup_hierarchy()
+                        .try_charge_memory(task.tgid, -(cg_charge as i64));
+                }
                 task.files.shm.release_ids(&detached, task.tgid);
                 // 即使其他 inode 的延迟写回失败，已经安装的映射仍需返回给调用者。
                 let _ = task.files.mappings.reap();
@@ -5086,13 +5131,20 @@ fn mount_fs(
         .map_err(FsError::to_errno);
     }
 
-    if source_ptr == 0 || fstype_ptr == 0 {
+    if fstype_ptr == 0 {
         return Err(EINVAL);
     }
     let (source_raw, fstype, data) = {
         let mem = task.memory.borrow();
         let fstype = mem.string(fstype_ptr, 256)?;
-        let source = mem.string(source_ptr, 4096)?;
+        if source_ptr == 0 && fstype != "cgroup2" {
+            return Err(EINVAL);
+        }
+        let source = if source_ptr == 0 {
+            alloc::string::String::new()
+        } else {
+            mem.string(source_ptr, 4096)?
+        };
         let data = if data_ptr == 0 {
             alloc::string::String::new()
         } else {
@@ -5106,15 +5158,26 @@ fn mount_fs(
     }
     if !matches!(
         fstype.as_str(),
-        "vfat" | "fat32" | "msdos" | "ext4" | "tmpfs"
+        "vfat" | "fat32" | "msdos" | "ext4" | "tmpfs" | "cgroup2"
     ) {
         return Err(ENODEV);
     }
-    if fstype != "tmpfs" && source_raw.is_empty() {
+    if !matches!(fstype.as_str(), "tmpfs" | "cgroup2") && source_raw.is_empty() {
         return Err(ENOENT);
     }
     let target = task.path(-100isize as usize, &target_raw)?;
     let clock = vfs.clock();
+    if fstype == "cgroup2" {
+        return vfs.mount_existing_with_flags_as(
+            target.base(),
+            &target.name,
+            None,
+            want_ro,
+            nosuid,
+            || Ok(crate::fs::CgroupFs::new(super::runtime::cgroup_hierarchy())),
+            &creds,
+        );
+    }
     if fstype == "tmpfs" {
         static NEXT_TMPFS_DEV: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(20);

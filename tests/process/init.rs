@@ -6084,6 +6084,7 @@ extern "C" fn start(stack: *const usize) -> ! {
             b"user: ltp signal cap msync rdhup edge",
             check_ltp_signal_cap_edge,
         ),
+        probe(b"user: cgroup v2 hierarchy", check_cgroupfs),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
@@ -12552,4 +12553,164 @@ fn check_ltp_signal_cap_edge() {
         exit(0);
     }
     assert_eq!(wait(cap_child), 0);
+}
+
+fn check_cgroupfs() {
+    const NR_MKDIRAT: usize = 34;
+    const NR_UNLINKAT: usize = 35;
+    const NR_UMOUNT2: usize = 39;
+    const NR_MOUNT: usize = 40;
+    const NR_STATFS: usize = 43;
+    const NR_OPENAT: usize = 56;
+    const NR_CLOSE: usize = 57;
+    const NR_READ: usize = 63;
+    const NR_WRITE: usize = 64;
+    const NR_MUNMAP: usize = 215;
+    const NR_MMAP: usize = 222;
+    const AT_FDCWD: usize = (-100isize) as usize;
+    const AT_REMOVEDIR: usize = 0x200;
+    const O_RDONLY: usize = 0;
+    const O_WRONLY: usize = 1;
+    const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
+
+    fn read_text(path: &core::ffi::CStr, buf: &mut [u8]) -> usize {
+        let fd = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, path.as_ptr() as usize, O_RDONLY, 0, 0, 0],
+        );
+        assert!(fd >= 0);
+        let n = call(NR_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len());
+        assert!(n >= 0);
+        assert_eq!(call(NR_CLOSE, fd as usize, 0, 0), 0);
+        n as usize
+    }
+
+    fn write_text(path: &core::ffi::CStr, text: &[u8]) {
+        let fd = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, path.as_ptr() as usize, O_WRONLY, 0, 0, 0],
+        );
+        assert!(fd >= 0);
+        let n = call(NR_WRITE, fd as usize, text.as_ptr() as usize, text.len());
+        assert_eq!(n, text.len() as isize);
+        assert_eq!(call(NR_CLOSE, fd as usize, 0, 0), 0);
+    }
+
+    let mut buf = [0u8; 256];
+    let n = read_text(c"/proc/cgroups", &mut buf);
+    let cgroups = core::str::from_utf8(&buf[..n]).unwrap();
+    assert!(cgroups.contains("pids\t0\t"));
+    assert!(cgroups.contains("memory\t0\t"));
+    assert!(cgroups.contains("cpu\t0\t"));
+
+    let n = read_text(c"/proc/self/cgroup", &mut buf);
+    assert_eq!(&buf[..n], b"0::/\n");
+
+    let _ = call(
+        NR_UNLINKAT,
+        AT_FDCWD,
+        c"/tmp/cg2".as_ptr() as usize,
+        AT_REMOVEDIR,
+    );
+    assert_eq!(
+        call(NR_MKDIRAT, AT_FDCWD, c"/tmp/cg2".as_ptr() as usize, 0o755),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_MOUNT,
+            [
+                c"cgroup2".as_ptr() as usize,
+                c"/tmp/cg2".as_ptr() as usize,
+                c"cgroup2".as_ptr() as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+
+    let mut stfs = [0u64; 16];
+    assert_eq!(
+        call(
+            NR_STATFS,
+            c"/tmp/cg2".as_ptr() as usize,
+            stfs.as_mut_ptr() as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(stfs[0], CGROUP2_SUPER_MAGIC);
+
+    let n = read_text(c"/tmp/cg2/cgroup.controllers", &mut buf);
+    assert_eq!(&buf[..n], b"pids memory cpu\n");
+    write_text(c"/tmp/cg2/cgroup.subtree_control", b"+pids +memory +cpu");
+    let n = read_text(c"/tmp/cg2/cgroup.subtree_control", &mut buf);
+    assert_eq!(&buf[..n], b"pids memory cpu\n");
+
+    assert_eq!(
+        call(
+            NR_MKDIRAT,
+            AT_FDCWD,
+            c"/tmp/cg2/sub".as_ptr() as usize,
+            0o755
+        ),
+        0
+    );
+
+    let child = fork();
+    assert!(child >= 0);
+    if child == 0 {
+        write_text(c"/tmp/cg2/sub/cgroup.procs", b"0\n");
+        let mut cb = [0u8; 256];
+        let n = read_text(c"/proc/self/cgroup", &mut cb);
+        assert_eq!(&cb[..n], b"0::/sub\n");
+
+        // pids.max = 1 拦截 fork -> -EAGAIN (-11)
+        write_text(c"/tmp/cg2/sub/pids.max", b"1\n");
+        assert_eq!(call(220, 17, 0, 0), -11);
+
+        // memory.max = 65536 拦截 128 KiB 匿名 mmap -> -ENOMEM (-12)，4 KiB 成功
+        write_text(c"/tmp/cg2/sub/memory.max", b"65536\n");
+        assert_eq!(syscall(NR_MMAP, [0, 131072, 3, 0x22, usize::MAX, 0]), -12);
+        let page = syscall(NR_MMAP, [0, 4096, 3, 0x22, usize::MAX, 0]);
+        assert!(page > 0);
+        let n = read_text(c"/tmp/cg2/sub/memory.current", &mut cb);
+        assert_eq!(&cb[..n], b"4096\n");
+        assert_eq!(call(NR_MUNMAP, page as usize, 4096, 0), 0);
+        let n = read_text(c"/tmp/cg2/sub/memory.current", &mut cb);
+        assert_eq!(&cb[..n], b"0\n");
+
+        // cpu.max / cpu.stat 读写
+        write_text(c"/tmp/cg2/sub/cpu.max", b"50000 100000\n");
+        let n = read_text(c"/tmp/cg2/sub/cpu.max", &mut cb);
+        assert_eq!(&cb[..n], b"50000 100000\n");
+        let n = read_text(c"/tmp/cg2/sub/cpu.stat", &mut cb);
+        let stat = core::str::from_utf8(&cb[..n]).unwrap();
+        assert!(stat.contains("usage_usec "));
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+
+    // 子进程退出后自动从 /sub 注销，rmdir 立即成功
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/cg2/sub".as_ptr() as usize,
+            AT_REMOVEDIR
+        ),
+        0
+    );
+    assert_eq!(call(NR_UMOUNT2, c"/tmp/cg2".as_ptr() as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/cg2".as_ptr() as usize,
+            AT_REMOVEDIR
+        ),
+        0
+    );
 }

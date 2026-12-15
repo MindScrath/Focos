@@ -78,6 +78,7 @@ UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单�
 
 - `ProcFs` 统一提供 `/proc/sys/kernel/{pid_max,ngroups_max,tainted,shmmax,shmall,shmmni}` 与 `/proc/sys/fs/pipe-max-size` 只读常量（与内核实际 `SHM*` / `PIPE_MAX_SZ` 上限一致，写入返回 `-EROFS`）。
 - `/proc/{self,<pid>}/maps` 与 `/proc/{self,<pid>}/fd`（含 `/proc/{self,<pid>}/fd/<n>` 符号链接，支持普通文件/目录路径、`pipe:[ino]`、`socket:[ino]` 与 `anon_inode:[eventfd|timerfd|eventpoll|signalfd]`）全部归入 `ProcFs` + `ProcStateProvider` 原生 VFS 节点，移除 `syscall.rs` 对 `/proc/<pid>/fd/<n>` 的字符串路径劫持；权限统一复用 `check_proc_ptrace_read`（含 `dumpable` 检查与 `/proc/<pid>/fd` `0500` 属主 DAC），严格拒绝前导零/`+` 号等非规范数字路径名。
+- `CgroupFs`（`mount -t cgroup2`，`CGROUP2_SUPER_MAGIC = 0x63677270`，架构无关且 `0 unsafe`）提供统一层级控制组与 `pids`/`memory`/`cpu` 三类控制器：支持目录创建/删除（有子目录或存活进程时 `rmdir` 返 `-EBUSY`）、`cgroup.{controllers,subtree_control,procs,events,type}`、`pids.{current,max}`（超限拦截 `fork()` 返 `-EAGAIN`）、`memory.{current,max}`（超限拦截匿名 `mmap` 返 `-ENOMEM`、`brk` 返回原值，进程退出/`munmap`/`execve` 自动退还）与 `cpu.{max,stat}`，并由 `ProcFs` 同步暴露 `/proc/cgroups` 与 `/proc/{self,<pid>}/cgroup`。
 
 ## 怎样验收
 

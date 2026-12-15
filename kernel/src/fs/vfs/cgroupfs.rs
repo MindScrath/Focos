@@ -1,0 +1,928 @@
+//! 架构无关、零 `unsafe` 的 Linux cgroup v2 统一层级文件系统（`CgroupFs`）。
+//!
+//! 支持 `pids`、`memory`、`cpu` 三个核心控制器：
+//! - 目录即 cgroup 节点（`mkdir` 创建子组、`rmdir` 删除空且无存活进程的子组）；
+//! - 统一暴露 `cgroup.{controllers,subtree_control,procs,events,type}`、
+//!   `pids.{current,max}`、`memory.{current,max}` 与 `cpu.{max,stat}`；
+//! - 同一 `Arc<CgroupHierarchy>` 跨挂载共享并与进程调度器/内存分配器联动。
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+use spin::Mutex;
+
+use super::{DirEntry, Filesystem, FsStats, Metadata, NodeKind};
+use crate::fs::error::FsError;
+
+/// Linux `CGROUP2_SUPER_MAGIC`。
+pub const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
+
+pub const CTRL_PIDS: u8 = 1 << 0;
+pub const CTRL_MEMORY: u8 = 1 << 1;
+pub const CTRL_CPU: u8 = 1 << 2;
+pub const CTRL_ALL: u8 = CTRL_PIDS | CTRL_MEMORY | CTRL_CPU;
+
+const ROOT_DIR_INO: u64 = 1;
+const FILE_TAG_MASK: u64 = 0xff;
+const FILE_SHIFT: u32 = 8;
+
+const TAG_CONTROLLERS: u64 = 1;
+const TAG_SUBTREE_CONTROL: u64 = 2;
+const TAG_PROCS: u64 = 3;
+const TAG_EVENTS: u64 = 4;
+const TAG_TYPE: u64 = 5;
+const TAG_PIDS_CURRENT: u64 = 6;
+const TAG_PIDS_MAX: u64 = 7;
+const TAG_MEMORY_CURRENT: u64 = 8;
+const TAG_MEMORY_MAX: u64 = 9;
+const TAG_CPU_MAX: u64 = 10;
+const TAG_CPU_STAT: u64 = 11;
+
+const MAX_CGROUP_NODES: usize = 512;
+
+/// 进程层回调接口，用于 `cgroup.procs` 解析 `0`（当前进程）及校验目标 TGID 存活。
+pub trait CgroupTaskBridge: Send + Sync {
+    fn current_tgid(&self) -> Option<usize>;
+    fn tgid_exists(&self, tgid: usize) -> bool;
+}
+
+struct NoopTaskBridge;
+impl CgroupTaskBridge for NoopTaskBridge {
+    fn current_tgid(&self) -> Option<usize> {
+        None
+    }
+    fn tgid_exists(&self, _tgid: usize) -> bool {
+        true
+    }
+}
+
+struct CgroupNode {
+    parent: Option<u64>,
+    name: String,
+    children: BTreeMap<String, u64>,
+    controllers_available: u8,
+    subtree_control: u8,
+    procs: BTreeSet<usize>,
+    pids_max: Option<usize>,
+    memory_max: Option<u64>,
+    memory_current: u64,
+    cpu_max_quota_us: Option<u64>,
+    cpu_max_period_us: u64,
+    cpu_usage_usec: u64,
+    owner: BTreeMap<u64, (u32, u32)>,
+    modes: BTreeMap<u64, u16>,
+}
+
+impl CgroupNode {
+    fn new(parent: Option<u64>, name: String, available: u8) -> Self {
+        Self {
+            parent,
+            name,
+            children: BTreeMap::new(),
+            controllers_available: available,
+            subtree_control: 0,
+            procs: BTreeSet::new(),
+            pids_max: None,
+            memory_max: None,
+            memory_current: 0,
+            cpu_max_quota_us: None,
+            cpu_max_period_us: 100_000,
+            cpu_usage_usec: 0,
+            owner: BTreeMap::new(),
+            modes: BTreeMap::new(),
+        }
+    }
+}
+
+struct HierarchyInner {
+    next_ino: u64,
+    nodes: BTreeMap<u64, CgroupNode>,
+    proc_to_node: BTreeMap<usize, u64>,
+    proc_memory: BTreeMap<usize, u64>,
+}
+
+impl HierarchyInner {
+    fn new() -> Self {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(ROOT_DIR_INO, CgroupNode::new(None, String::new(), CTRL_ALL));
+        Self {
+            next_ino: ROOT_DIR_INO + 1,
+            nodes,
+            proc_to_node: BTreeMap::new(),
+            proc_memory: BTreeMap::new(),
+        }
+    }
+
+    fn ancestors(&self, mut dir_ino: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        while let Some(node) = self.nodes.get(&dir_ino) {
+            out.push(dir_ino);
+            let Some(p) = node.parent else { break };
+            dir_ino = p;
+        }
+        out
+    }
+
+    fn subtree_pids_count(&self, dir_ino: u64) -> usize {
+        let Some(node) = self.nodes.get(&dir_ino) else {
+            return 0;
+        };
+        let mut total = node.procs.len();
+        for &child in node.children.values() {
+            total += self.subtree_pids_count(child);
+        }
+        total
+    }
+
+    fn subtree_memory_bytes(&self, dir_ino: u64) -> u64 {
+        let Some(node) = self.nodes.get(&dir_ino) else {
+            return 0;
+        };
+        let mut total = node.memory_current;
+        for &child in node.children.values() {
+            total = total.saturating_add(self.subtree_memory_bytes(child));
+        }
+        total
+    }
+
+    fn subtree_cpu_usec(&self, dir_ino: u64) -> u64 {
+        let Some(node) = self.nodes.get(&dir_ino) else {
+            return 0;
+        };
+        let mut total = node.cpu_usage_usec;
+        for &child in node.children.values() {
+            total = total.saturating_add(self.subtree_cpu_usec(child));
+        }
+        total
+    }
+
+    fn path_of_node(&self, dir_ino: u64) -> String {
+        let mut parts = Vec::new();
+        let mut cur = dir_ino;
+        while let Some(node) = self.nodes.get(&cur) {
+            if let Some(p) = node.parent {
+                parts.push(node.name.as_str());
+                cur = p;
+            } else {
+                break;
+            }
+        }
+        if parts.is_empty() {
+            return String::from("/");
+        }
+        let mut out = String::new();
+        for part in parts.into_iter().rev() {
+            out.push('/');
+            out.push_str(part);
+        }
+        out
+    }
+}
+
+/// 跨挂载共享的 cgroup v2 层级状态（供 `CgroupFs` 与进程调度器共用）。
+pub struct CgroupHierarchy {
+    inner: Mutex<HierarchyInner>,
+    bridge: Arc<dyn CgroupTaskBridge>,
+}
+
+impl Default for CgroupHierarchy {
+    fn default() -> Self {
+        Self::new(Arc::new(NoopTaskBridge))
+    }
+}
+
+impl CgroupHierarchy {
+    pub fn new(bridge: Arc<dyn CgroupTaskBridge>) -> Self {
+        Self {
+            inner: Mutex::new(HierarchyInner::new()),
+            bridge,
+        }
+    }
+
+    /// 清空并重置层级（供测试重启 init 环境时复用）。
+    pub fn reset(&self) {
+        *self.inner.lock() = HierarchyInner::new();
+    }
+
+    /// 登记新进程（`parent_tgid` 为 `None` 时归入根 cgroup）；若任一祖先超出 `pids.max` 则返 `FsError::WouldBlock`。
+    pub fn try_register_process(
+        &self,
+        tgid: usize,
+        parent_tgid: Option<usize>,
+    ) -> Result<(), FsError> {
+        let mut inner = self.inner.lock();
+        let target_ino = parent_tgid
+            .and_then(|p| inner.proc_to_node.get(&p).copied())
+            .filter(|ino| inner.nodes.contains_key(ino))
+            .unwrap_or(ROOT_DIR_INO);
+        for anc in inner.ancestors(target_ino) {
+            if let Some(limit) = inner.nodes.get(&anc).and_then(|n| n.pids_max)
+                && inner.subtree_pids_count(anc) >= limit
+            {
+                return Err(FsError::WouldBlock);
+            }
+        }
+        if let Some(node) = inner.nodes.get_mut(&target_ino) {
+            node.procs.insert(tgid);
+        }
+        inner.proc_to_node.insert(tgid, target_ino);
+        Ok(())
+    }
+
+    pub fn unregister_process(&self, tgid: usize) {
+        let mut inner = self.inner.lock();
+        let mem = inner.proc_memory.remove(&tgid).unwrap_or(0);
+        if let Some(ino) = inner.proc_to_node.remove(&tgid)
+            && let Some(node) = inner.nodes.get_mut(&ino)
+        {
+            node.procs.remove(&tgid);
+            node.memory_current = node.memory_current.saturating_sub(mem);
+        }
+    }
+
+    pub fn reset_process_memory(&self, tgid: usize) {
+        let mut inner = self.inner.lock();
+        let mem = inner.proc_memory.remove(&tgid).unwrap_or(0);
+        if mem == 0 {
+            return;
+        }
+        let node_ino = inner
+            .proc_to_node
+            .get(&tgid)
+            .copied()
+            .filter(|ino| inner.nodes.contains_key(ino))
+            .unwrap_or(ROOT_DIR_INO);
+        if let Some(node) = inner.nodes.get_mut(&node_ino) {
+            node.memory_current = node.memory_current.saturating_sub(mem);
+        }
+    }
+
+    pub fn move_process(&self, tgid: usize, target_dir_ino: u64) -> Result<(), FsError> {
+        let mut inner = self.inner.lock();
+        if !inner.nodes.contains_key(&target_dir_ino) {
+            return Err(FsError::NotFound);
+        }
+        let mem = inner.proc_memory.get(&tgid).copied().unwrap_or(0);
+        if let Some(old_ino) = inner.proc_to_node.get(&tgid).copied() {
+            if old_ino == target_dir_ino {
+                return Ok(());
+            }
+            if let Some(old) = inner.nodes.get_mut(&old_ino) {
+                old.procs.remove(&tgid);
+                old.memory_current = old.memory_current.saturating_sub(mem);
+            }
+        }
+        if let Some(dst) = inner.nodes.get_mut(&target_dir_ino) {
+            dst.procs.insert(tgid);
+            dst.memory_current = dst.memory_current.saturating_add(mem);
+        }
+        inner.proc_to_node.insert(tgid, target_dir_ino);
+        Ok(())
+    }
+
+    /// 为进程所在 cgroup 扣减/退还内存配额；超出任一祖先 `memory.max` 时返回 `FsError::NoMemory`。
+    pub fn try_charge_memory(&self, tgid: usize, delta_bytes: i64) -> Result<(), FsError> {
+        if delta_bytes == 0 {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock();
+        let node_ino = inner
+            .proc_to_node
+            .get(&tgid)
+            .copied()
+            .filter(|ino| inner.nodes.contains_key(ino))
+            .unwrap_or(ROOT_DIR_INO);
+        if delta_bytes > 0 {
+            let add = delta_bytes as u64;
+            for anc in inner.ancestors(node_ino) {
+                if let Some(limit) = inner.nodes.get(&anc).and_then(|n| n.memory_max)
+                    && inner.subtree_memory_bytes(anc).saturating_add(add) > limit
+                {
+                    return Err(FsError::NoMemory);
+                }
+            }
+            if let Some(node) = inner.nodes.get_mut(&node_ino) {
+                node.memory_current = node.memory_current.saturating_add(add);
+            }
+            let entry = inner.proc_memory.entry(tgid).or_insert(0);
+            *entry = entry.saturating_add(add);
+        } else {
+            let cur = inner.proc_memory.get(&tgid).copied().unwrap_or(0);
+            let sub = delta_bytes.unsigned_abs().min(cur);
+            if sub > 0 {
+                if let Some(node) = inner.nodes.get_mut(&node_ino) {
+                    node.memory_current = node.memory_current.saturating_sub(sub);
+                }
+                if let Some(entry) = inner.proc_memory.get_mut(&tgid) {
+                    *entry = entry.saturating_sub(sub);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn charge_cpu_usec(&self, tgid: usize, delta_usec: u64) {
+        if delta_usec == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        let node_ino = inner
+            .proc_to_node
+            .get(&tgid)
+            .copied()
+            .filter(|ino| inner.nodes.contains_key(ino))
+            .unwrap_or(ROOT_DIR_INO);
+        if let Some(node) = inner.nodes.get_mut(&node_ino) {
+            node.cpu_usage_usec = node.cpu_usage_usec.saturating_add(delta_usec);
+        }
+    }
+
+    pub fn path_of_process(&self, tgid: usize) -> String {
+        let inner = self.inner.lock();
+        let ino = inner
+            .proc_to_node
+            .get(&tgid)
+            .copied()
+            .filter(|i| inner.nodes.contains_key(i))
+            .unwrap_or(ROOT_DIR_INO);
+        inner.path_of_node(ino)
+    }
+
+    pub fn cgroup_count(&self) -> usize {
+        self.inner.lock().nodes.len()
+    }
+}
+
+/// cgroup v2 虚拟文件系统实例。
+pub struct CgroupFs {
+    hierarchy: Arc<CgroupHierarchy>,
+}
+
+impl CgroupFs {
+    pub fn new(hierarchy: Arc<CgroupHierarchy>) -> Arc<Self> {
+        Arc::new(Self { hierarchy })
+    }
+
+    fn encode_file_ino(dir_ino: u64, tag: u64) -> u64 {
+        (dir_ino << FILE_SHIFT) | (tag & FILE_TAG_MASK)
+    }
+
+    fn decode_ino(ino: u64) -> (u64, u64) {
+        if ino < (1u64 << FILE_SHIFT) {
+            (ino, 0)
+        } else {
+            (ino >> FILE_SHIFT, ino & FILE_TAG_MASK)
+        }
+    }
+
+    fn format_controllers(mask: u8) -> String {
+        let mut parts = Vec::new();
+        if mask & CTRL_PIDS != 0 {
+            parts.push("pids");
+        }
+        if mask & CTRL_MEMORY != 0 {
+            parts.push("memory");
+        }
+        if mask & CTRL_CPU != 0 {
+            parts.push("cpu");
+        }
+        if parts.is_empty() {
+            String::from("\n")
+        } else {
+            format!("{}\n", parts.join(" "))
+        }
+    }
+
+    fn file_mode(tag: u64) -> u16 {
+        match tag {
+            TAG_CONTROLLERS | TAG_EVENTS | TAG_TYPE | TAG_PIDS_CURRENT | TAG_MEMORY_CURRENT
+            | TAG_CPU_STAT => 0o100444,
+            TAG_SUBTREE_CONTROL | TAG_PROCS | TAG_PIDS_MAX | TAG_MEMORY_MAX | TAG_CPU_MAX => {
+                0o100644
+            }
+            _ => 0o100444,
+        }
+    }
+
+    fn control_files(is_root: bool, available: u8) -> Vec<(&'static str, u64)> {
+        let mut files = vec![
+            ("cgroup.controllers", TAG_CONTROLLERS),
+            ("cgroup.subtree_control", TAG_SUBTREE_CONTROL),
+            ("cgroup.procs", TAG_PROCS),
+            ("cgroup.events", TAG_EVENTS),
+            ("cgroup.type", TAG_TYPE),
+            ("cpu.stat", TAG_CPU_STAT),
+        ];
+        if !is_root {
+            if available & CTRL_PIDS != 0 {
+                files.push(("pids.current", TAG_PIDS_CURRENT));
+                files.push(("pids.max", TAG_PIDS_MAX));
+            }
+            if available & CTRL_MEMORY != 0 {
+                files.push(("memory.current", TAG_MEMORY_CURRENT));
+                files.push(("memory.max", TAG_MEMORY_MAX));
+            }
+            if available & CTRL_CPU != 0 {
+                files.push(("cpu.max", TAG_CPU_MAX));
+            }
+        }
+        files
+    }
+
+    fn meta(ino: u64, kind: NodeKind, mode: u16, nlink: u16, size: u64) -> Metadata {
+        Metadata {
+            dev: 5,
+            ino,
+            kind,
+            mode,
+            rdev: 0,
+            uid: 0,
+            gid: 0,
+            nlink,
+            size,
+            blocks: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+        }
+    }
+
+    fn render_file(&self, dir_ino: u64, tag: u64) -> Result<String, FsError> {
+        let inner = self.hierarchy.inner.lock();
+        let node = inner.nodes.get(&dir_ino).ok_or(FsError::NotFound)?;
+        let is_root = node.parent.is_none();
+        match tag {
+            TAG_CONTROLLERS => Ok(Self::format_controllers(node.controllers_available)),
+            TAG_SUBTREE_CONTROL => Ok(Self::format_controllers(node.subtree_control)),
+            TAG_PROCS => {
+                let mut out = String::new();
+                for &pid in &node.procs {
+                    let _ = writeln!(out, "{pid}");
+                }
+                Ok(out)
+            }
+            TAG_EVENTS => {
+                let populated = usize::from(inner.subtree_pids_count(dir_ino) > 0);
+                Ok(format!("populated {populated}\nfrozen 0\n"))
+            }
+            TAG_TYPE => Ok(String::from("domain\n")),
+            TAG_PIDS_CURRENT if !is_root && node.controllers_available & CTRL_PIDS != 0 => {
+                Ok(format!("{}\n", inner.subtree_pids_count(dir_ino)))
+            }
+            TAG_PIDS_MAX if !is_root && node.controllers_available & CTRL_PIDS != 0 => {
+                match node.pids_max {
+                    Some(v) => Ok(format!("{v}\n")),
+                    None => Ok(String::from("max\n")),
+                }
+            }
+            TAG_MEMORY_CURRENT if !is_root && node.controllers_available & CTRL_MEMORY != 0 => {
+                Ok(format!("{}\n", inner.subtree_memory_bytes(dir_ino)))
+            }
+            TAG_MEMORY_MAX if !is_root && node.controllers_available & CTRL_MEMORY != 0 => {
+                match node.memory_max {
+                    Some(v) => Ok(format!("{v}\n")),
+                    None => Ok(String::from("max\n")),
+                }
+            }
+            TAG_CPU_MAX if !is_root && node.controllers_available & CTRL_CPU != 0 => {
+                match node.cpu_max_quota_us {
+                    Some(q) => Ok(format!("{q} {}\n", node.cpu_max_period_us)),
+                    None => Ok(format!("max {}\n", node.cpu_max_period_us)),
+                }
+            }
+            TAG_CPU_STAT => Ok(format!("usage_usec {}\n", inner.subtree_cpu_usec(dir_ino))),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Filesystem for CgroupFs {
+    fn stats(&self) -> Result<FsStats, FsError> {
+        Ok(FsStats::pseudo(CGROUP2_SUPER_MAGIC, 5, false))
+    }
+
+    fn name(&self) -> &'static str {
+        "cgroup2"
+    }
+
+    fn root_inode(&self) -> u64 {
+        ROOT_DIR_INO
+    }
+
+    fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
+        let (dir_ino, tag) = Self::decode_ino(ino);
+        let inner = self.hierarchy.inner.lock();
+        let node = inner.nodes.get(&dir_ino).ok_or(FsError::NotFound)?;
+        let (uid, gid) = node.owner.get(&tag).copied().unwrap_or((0, 0));
+        if tag == 0 {
+            let nlink = 2u16.saturating_add(u16::try_from(node.children.len()).unwrap_or(u16::MAX));
+            let mode = node.modes.get(&0).copied().unwrap_or(0o040755);
+            let mut m = Self::meta(ino, NodeKind::Directory, mode, nlink, 0);
+            m.uid = uid;
+            m.gid = gid;
+            return Ok(m);
+        }
+        let is_root = node.parent.is_none();
+        let exists = Self::control_files(is_root, node.controllers_available)
+            .iter()
+            .any(|&(_, t)| t == tag);
+        if !exists {
+            return Err(FsError::NotFound);
+        }
+        let mode = node
+            .modes
+            .get(&tag)
+            .copied()
+            .unwrap_or_else(|| Self::file_mode(tag));
+        let mut m = Self::meta(ino, NodeKind::RegularFile, mode, 1, 0);
+        m.uid = uid;
+        m.gid = gid;
+        Ok(m)
+    }
+
+    fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError> {
+        let (dir_ino, tag) = Self::decode_ino(parent);
+        if tag != 0 {
+            return Err(FsError::NotADirectory);
+        }
+        if name == "." {
+            return self.stat(dir_ino).map(Some);
+        }
+        if name == ".." {
+            let inner = self.hierarchy.inner.lock();
+            let node = inner.nodes.get(&dir_ino).ok_or(FsError::NotFound)?;
+            let target = node.parent.unwrap_or(ROOT_DIR_INO);
+            drop(inner);
+            return self.stat(target).map(Some);
+        }
+        let found_ino = {
+            let inner = self.hierarchy.inner.lock();
+            let node = inner.nodes.get(&dir_ino).ok_or(FsError::NotFound)?;
+            if let Some(&child_ino) = node.children.get(name) {
+                Some(child_ino)
+            } else {
+                let is_root = node.parent.is_none();
+                Self::control_files(is_root, node.controllers_available)
+                    .iter()
+                    .find(|&&(fname, _)| fname == name)
+                    .map(|&(_, t)| Self::encode_file_ino(dir_ino, t))
+            }
+        };
+        match found_ino {
+            Some(ino) => self.stat(ino).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn read_dir(&self, dir_ino: u64) -> Result<Vec<DirEntry>, FsError> {
+        let (ino, tag) = Self::decode_ino(dir_ino);
+        if tag != 0 {
+            return Err(FsError::NotADirectory);
+        }
+        let inner = self.hierarchy.inner.lock();
+        let node = inner.nodes.get(&ino).ok_or(FsError::NotFound)?;
+        let parent = node.parent.unwrap_or(ROOT_DIR_INO);
+        let mut entries = vec![
+            DirEntry {
+                ino,
+                kind: NodeKind::Directory,
+                name: String::from("."),
+            },
+            DirEntry {
+                ino: parent,
+                kind: NodeKind::Directory,
+                name: String::from(".."),
+            },
+        ];
+        for (cname, &cino) in &node.children {
+            entries.push(DirEntry {
+                ino: cino,
+                kind: NodeKind::Directory,
+                name: cname.clone(),
+            });
+        }
+        let is_root = node.parent.is_none();
+        for (fname, ftag) in Self::control_files(is_root, node.controllers_available) {
+            entries.push(DirEntry {
+                ino: Self::encode_file_ino(ino, ftag),
+                kind: NodeKind::RegularFile,
+                name: fname.to_string(),
+            });
+        }
+        Ok(entries)
+    }
+
+    fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let (dir_ino, tag) = Self::decode_ino(ino);
+        if tag == 0 {
+            return Err(FsError::IsADirectory);
+        }
+        let text = self.render_file(dir_ino, tag)?;
+        let bytes = text.as_bytes();
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if start >= bytes.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(bytes.len() - start);
+        buf[..n].copy_from_slice(&bytes[start..start + n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, ino: u64, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let (dir_ino, tag) = Self::decode_ino(ino);
+        if tag == 0 {
+            return Err(FsError::IsADirectory);
+        }
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::InvalidInput)?
+            .trim();
+        match tag {
+            TAG_SUBTREE_CONTROL => {
+                let mut inner = self.hierarchy.inner.lock();
+                let node = inner.nodes.get(&dir_ino).ok_or(FsError::NotFound)?;
+                let mut next = node.subtree_control;
+                let avail = node.controllers_available;
+                for tok in text.split_ascii_whitespace() {
+                    let (add, name) = if let Some(rest) = tok.strip_prefix('+') {
+                        (true, rest)
+                    } else if let Some(rest) = tok.strip_prefix('-') {
+                        (false, rest)
+                    } else {
+                        return Err(FsError::InvalidInput);
+                    };
+                    let bit = match name {
+                        "pids" => CTRL_PIDS,
+                        "memory" => CTRL_MEMORY,
+                        "cpu" => CTRL_CPU,
+                        _ => return Err(FsError::NotFound),
+                    };
+                    if add {
+                        if avail & bit == 0 {
+                            return Err(FsError::NotFound);
+                        }
+                        next |= bit;
+                    } else {
+                        next &= !bit;
+                    }
+                }
+                let child_inos: Vec<u64> = {
+                    let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
+                    node.subtree_control = next;
+                    node.children.values().copied().collect()
+                };
+                for cino in child_inos {
+                    if let Some(child) = inner.nodes.get_mut(&cino) {
+                        child.controllers_available = next;
+                        child.subtree_control &= next;
+                    }
+                }
+                Ok(data.len())
+            }
+            TAG_PROCS => {
+                let raw: usize = text.parse().map_err(|_| FsError::InvalidInput)?;
+                let tgid = if raw == 0 {
+                    self.hierarchy
+                        .bridge
+                        .current_tgid()
+                        .ok_or(FsError::InvalidInput)?
+                } else {
+                    if !self.hierarchy.bridge.tgid_exists(raw) {
+                        return Err(FsError::NotFound);
+                    }
+                    raw
+                };
+                self.hierarchy.move_process(tgid, dir_ino)?;
+                Ok(data.len())
+            }
+            TAG_PIDS_MAX => {
+                let mut inner = self.hierarchy.inner.lock();
+                let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
+                if node.parent.is_none() || node.controllers_available & CTRL_PIDS == 0 {
+                    return Err(FsError::NotFound);
+                }
+                node.pids_max = if text == "max" {
+                    None
+                } else {
+                    Some(text.parse::<usize>().map_err(|_| FsError::InvalidInput)?)
+                };
+                Ok(data.len())
+            }
+            TAG_MEMORY_MAX => {
+                let mut inner = self.hierarchy.inner.lock();
+                let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
+                if node.parent.is_none() || node.controllers_available & CTRL_MEMORY == 0 {
+                    return Err(FsError::NotFound);
+                }
+                node.memory_max = if text == "max" {
+                    None
+                } else {
+                    Some(text.parse::<u64>().map_err(|_| FsError::InvalidInput)?)
+                };
+                Ok(data.len())
+            }
+            TAG_CPU_MAX => {
+                let mut inner = self.hierarchy.inner.lock();
+                let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
+                if node.parent.is_none() || node.controllers_available & CTRL_CPU == 0 {
+                    return Err(FsError::NotFound);
+                }
+                let mut parts = text.split_ascii_whitespace();
+                let q_str = parts.next().ok_or(FsError::InvalidInput)?;
+                let quota = if q_str == "max" {
+                    None
+                } else {
+                    let q: u64 = q_str.parse().map_err(|_| FsError::InvalidInput)?;
+                    if q == 0 {
+                        return Err(FsError::InvalidInput);
+                    }
+                    Some(q)
+                };
+                let period = if let Some(p_str) = parts.next() {
+                    let p: u64 = p_str.parse().map_err(|_| FsError::InvalidInput)?;
+                    if !(1_000..=1_000_000).contains(&p) {
+                        return Err(FsError::InvalidInput);
+                    }
+                    p
+                } else {
+                    node.cpu_max_period_us
+                };
+                if parts.next().is_some() {
+                    return Err(FsError::InvalidInput);
+                }
+                node.cpu_max_quota_us = quota;
+                node.cpu_max_period_us = period;
+                Ok(data.len())
+            }
+            _ => Err(FsError::PermissionDenied),
+        }
+    }
+
+    fn truncate(&self, ino: u64, _size: u64) -> Result<(), FsError> {
+        let (_, tag) = Self::decode_ino(ino);
+        if tag == 0 {
+            return Err(FsError::IsADirectory);
+        }
+        Ok(())
+    }
+
+    fn create_file(&self, _parent: u64, _name: &str, _mode: u16) -> Result<Metadata, FsError> {
+        Err(FsError::PermissionDenied)
+    }
+
+    fn create_dir(&self, parent: u64, name: &str, _mode: u16) -> Result<Metadata, FsError> {
+        let (parent_ino, tag) = Self::decode_ino(parent);
+        if tag != 0 {
+            return Err(FsError::NotADirectory);
+        }
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err(FsError::InvalidInput);
+        }
+        let mut inner = self.hierarchy.inner.lock();
+        if inner.nodes.len() >= MAX_CGROUP_NODES {
+            return Err(FsError::NoSpace);
+        }
+        let parent_node = inner.nodes.get(&parent_ino).ok_or(FsError::NotFound)?;
+        if parent_node.children.contains_key(name) {
+            return Err(FsError::AlreadyExists);
+        }
+        let avail = parent_node.subtree_control;
+        let new_ino = inner.next_ino;
+        inner.next_ino = inner.next_ino.checked_add(1).ok_or(FsError::NoSpace)?;
+        inner.nodes.insert(
+            new_ino,
+            CgroupNode::new(Some(parent_ino), name.to_string(), avail),
+        );
+        if let Some(p) = inner.nodes.get_mut(&parent_ino) {
+            p.children.insert(name.to_string(), new_ino);
+        }
+        drop(inner);
+        self.stat(new_ino)
+    }
+
+    fn create_symlink(
+        &self,
+        _parent: u64,
+        _name: &str,
+        _target: &str,
+    ) -> Result<Metadata, FsError> {
+        Err(FsError::PermissionDenied)
+    }
+
+    fn read_symlink(&self, _ino: u64) -> Result<String, FsError> {
+        Err(FsError::InvalidInput)
+    }
+
+    fn hard_link(&self, _target: u64, _parent: u64, _name: &str) -> Result<Metadata, FsError> {
+        Err(FsError::PermissionDenied)
+    }
+
+    fn unlink(&self, _parent: u64, _name: &str) -> Result<(u64, bool), FsError> {
+        Err(FsError::PermissionDenied)
+    }
+
+    fn rmdir(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+        let (parent_ino, tag) = Self::decode_ino(parent);
+        if tag != 0 {
+            return Err(FsError::NotADirectory);
+        }
+        let mut inner = self.hierarchy.inner.lock();
+        let child_ino = inner
+            .nodes
+            .get(&parent_ino)
+            .ok_or(FsError::NotFound)?
+            .children
+            .get(name)
+            .copied()
+            .ok_or(FsError::NotFound)?;
+        let child = inner.nodes.get(&child_ino).ok_or(FsError::NotFound)?;
+        if !child.children.is_empty() {
+            return Err(FsError::NotEmpty);
+        }
+        if !child.procs.is_empty() {
+            return Err(FsError::Busy);
+        }
+        inner.nodes.remove(&child_ino);
+        if let Some(p) = inner.nodes.get_mut(&parent_ino) {
+            p.children.remove(name);
+        }
+        Ok((child_ino, false))
+    }
+
+    fn reap_unlinked(&self, _ino: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    fn rename(
+        &self,
+        _old_parent: u64,
+        _old_name: &str,
+        _new_parent: u64,
+        _new_name: &str,
+    ) -> Result<Option<(u64, bool)>, FsError> {
+        Err(FsError::PermissionDenied)
+    }
+
+    fn set_owner_as(
+        &self,
+        ino: u64,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        creds: &super::FsCreds,
+    ) -> Result<(), FsError> {
+        let (dir_ino, tag) = Self::decode_ino(ino);
+        let mut inner = self.hierarchy.inner.lock();
+        let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
+        let (cur_uid, cur_gid) = node.owner.get(&tag).copied().unwrap_or((0, 0));
+        if creds.uid != 0 {
+            if cur_uid != creds.uid {
+                return Err(FsError::NotPermitted);
+            }
+            if let Some(u) = uid
+                && u != cur_uid
+            {
+                return Err(FsError::NotPermitted);
+            }
+            if let Some(g) = gid
+                && g != cur_gid
+                && !creds.in_group(g)
+            {
+                return Err(FsError::NotPermitted);
+            }
+        }
+        let entry = node.owner.entry(tag).or_insert((0, 0));
+        if let Some(u) = uid {
+            entry.0 = u;
+        }
+        if let Some(g) = gid {
+            entry.1 = g;
+        }
+        Ok(())
+    }
+
+    fn init_owner(&self, ino: u64, uid: u32, gid: u32) -> Result<(), FsError> {
+        let (dir_ino, tag) = Self::decode_ino(ino);
+        let mut inner = self.hierarchy.inner.lock();
+        let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
+        node.owner.insert(tag, (uid, gid));
+        Ok(())
+    }
+
+    fn set_mode(&self, ino: u64, mode: u16) -> Result<(), FsError> {
+        let (dir_ino, tag) = Self::decode_ino(ino);
+        let mut inner = self.hierarchy.inner.lock();
+        let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
+        let type_bits = if tag == 0 { 0o040000 } else { 0o100000 };
+        node.modes.insert(tag, type_bits | (mode & 0o7777));
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<(), FsError> {
+        Ok(())
+    }
+}

@@ -1172,6 +1172,22 @@ impl Scheduler {
             .checked_add(1)
             .filter(|p| *p <= i32::MAX as usize)
             .ok_or(EAGAIN)?;
+        struct CgroupRegGuard(Option<usize>);
+        impl Drop for CgroupRegGuard {
+            fn drop(&mut self) {
+                if let Some(tgid) = self.0.take() {
+                    runtime::cgroup_hierarchy().unregister_process(tgid);
+                }
+            }
+        }
+        let mut cgroup_guard = if !thread {
+            runtime::cgroup_hierarchy()
+                .try_register_process(pid, Some(task.tgid))
+                .map_err(FsError::to_errno)?;
+            CgroupRegGuard(Some(pid))
+        } else {
+            CgroupRegGuard(None)
+        };
         let mut context = task.context.clone();
         if flags & SETTLS != 0 {
             context.set_tls(tls);
@@ -1203,6 +1219,7 @@ impl Scheduler {
         if !vm {
             task.files.shm.on_fork(&memory.borrow(), task.tgid);
         }
+        cgroup_guard.0 = None;
         self.next_pid = next;
         let mount_ns = if new_mount_ns {
             task.mount_ns.clone_namespace()
@@ -1655,6 +1672,7 @@ impl Scheduler {
             return None;
         }
         task.files.locks.release_pid(task.tgid);
+        runtime::cgroup_hierarchy().unregister_process(task.tgid);
         let status = if whole_group {
             status
         } else {
@@ -1880,6 +1898,10 @@ impl Scheduler {
                 let trap_time = hal::read_time();
                 let elapsed = trap_time.wrapping_sub(start);
                 task.usage.user = task.usage.user.saturating_add(elapsed);
+                let user_usec = (u128::from(elapsed) * 1_000_000
+                    / u128::from(self.timer.frequency.max(1)))
+                    as u64;
+                runtime::cgroup_hierarchy().charge_cpu_usec(task.tgid, user_usec);
                 // RR 也会频繁进入系统调用。累计这些用户态片段，避免只记最后一段。
                 if task.uses_timeslice() && !matches!(event, UserEvent::Timer) {
                     task.charge_timeslice(elapsed, self.timer.slice());
@@ -1992,10 +2014,12 @@ impl Scheduler {
                             .usage
                             .output_blocks
                             .saturating_add(w1.saturating_sub(w0));
-                        task.usage.system = task
-                            .usage
-                            .system
-                            .saturating_add(hal::read_time().wrapping_sub(trap_time));
+                        let sys_elapsed = hal::read_time().wrapping_sub(trap_time);
+                        task.usage.system = task.usage.system.saturating_add(sys_elapsed);
+                        let sys_usec = (u128::from(sys_elapsed) * 1_000_000
+                            / u128::from(self.timer.frequency.max(1)))
+                            as u64;
+                        runtime::cgroup_hierarchy().charge_cpu_usec(task.tgid, sys_usec);
                         let (proc_ns, thread_ns) = self.task_cpu_clocks_ns(&task);
                         let group_mask = self.group_blocked_mask(task.tgid, Some(&task));
                         let updates = task.update_timer(proc_ns, thread_ns, group_mask);
@@ -2203,6 +2227,8 @@ pub unsafe fn run(
     let cwd = volume.open(cwd, OpenFlags::DIRECTORY, 0)?;
     drop(volume);
     runtime::clear_tgids();
+    runtime::cgroup_hierarchy().reset();
+    let _ = runtime::cgroup_hierarchy().try_register_process(1, None);
     let mut uts_nodename = [0u8; 65];
     uts_nodename[..5].copy_from_slice(b"focos");
     let mut sched = Scheduler {
@@ -2291,6 +2317,7 @@ pub unsafe fn run(
     ));
     drop(sched);
     runtime::clear_tgids();
+    runtime::cgroup_hierarchy().reset();
     let reap_result = files.mappings.reap();
     files.shm.clear_all();
     files.locks.clear_all();

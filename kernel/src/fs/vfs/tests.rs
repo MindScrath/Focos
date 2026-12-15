@@ -1952,3 +1952,69 @@ fn devfs_device_numbers_come_from_real_lookup() {
     vfs.sync_all().unwrap();
     root_fs.unmount().unwrap();
 }
+
+#[test]
+fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
+    use crate::fs::{CGROUP2_SUPER_MAGIC, CgroupFs, CgroupHierarchy};
+    use alloc::string::String;
+
+    let hierarchy = Arc::new(CgroupHierarchy::default());
+    hierarchy.try_register_process(1, None).unwrap();
+
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mkdir("/", "/cgroup", 0o755).unwrap();
+    vfs.mount("/cgroup", CgroupFs::new(hierarchy.clone()))
+        .unwrap();
+
+    let st = vfs.stats("/", "/cgroup").unwrap();
+    assert_eq!(st.magic, CGROUP2_SUPER_MAGIC);
+
+    let read_str = |path: &str| {
+        let f = vfs.open("/", path, OpenFlags::RDONLY, 0).unwrap();
+        let mut buf = vec![0u8; 512];
+        let n = f.read(&mut buf).unwrap();
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    };
+    let write_str = |path: &str, text: &str| {
+        let f = vfs.open("/", path, OpenFlags::WRONLY, 0).unwrap();
+        f.write(text.as_bytes()).unwrap()
+    };
+
+    assert_eq!(read_str("/cgroup/cgroup.controllers"), "pids memory cpu\n");
+    write_str("/cgroup/cgroup.subtree_control", "+pids +memory +cpu");
+    assert_eq!(
+        read_str("/cgroup/cgroup.subtree_control"),
+        "pids memory cpu\n"
+    );
+
+    vfs.mkdir("/", "/cgroup/child", 0o755).unwrap();
+    write_str("/cgroup/child/cgroup.procs", "1\n");
+    assert_eq!(hierarchy.path_of_process(1), "/child");
+    assert_eq!(read_str("/cgroup/child/pids.current"), "1\n");
+
+    // pids.max = 1 拦截第二次进程登记
+    write_str("/cgroup/child/pids.max", "1\n");
+    assert_eq!(
+        hierarchy.try_register_process(2, Some(1)),
+        Err(FsError::WouldBlock)
+    );
+    write_str("/cgroup/child/pids.max", "max\n");
+    hierarchy.try_register_process(2, Some(1)).unwrap();
+    assert_eq!(read_str("/cgroup/child/pids.current"), "2\n");
+
+    // memory.max 拦截超额内存扣减，进程退出自动退还
+    write_str("/cgroup/child/memory.max", "8192\n");
+    hierarchy.try_charge_memory(2, 4096).unwrap();
+    assert_eq!(read_str("/cgroup/child/memory.current"), "4096\n");
+    assert_eq!(hierarchy.try_charge_memory(2, 8192), Err(FsError::NoMemory));
+
+    // 有存活进程时 rmdir 必须返回 Busy
+    assert_eq!(vfs.rmdir("/", "/cgroup/child"), Err(FsError::Busy));
+
+    hierarchy.unregister_process(2);
+    assert_eq!(read_str("/cgroup/child/memory.current"), "0\n");
+    write_str("/cgroup/cgroup.procs", "1\n");
+    assert_eq!(hierarchy.path_of_process(1), "/");
+    vfs.rmdir("/", "/cgroup/child").unwrap();
+    vfs.umount("/cgroup").unwrap();
+}
