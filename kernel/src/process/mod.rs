@@ -1956,13 +1956,40 @@ impl Scheduler {
         {
             self.zap_pid_ns(&task.pid_ns);
         }
-        let reaper = self.find_reaper(task.parent, &task.pid_ns);
+        // 按每个子进程/僵尸自己的 PID 命名空间选取收养者；仅当子进程本身是其命名空间的
+        // `child_reaper` 时，才回退到退出父进程所在命名空间。
+        let reaper_of = |this: &Self, child_ns: &Rc<PidNamespace>, child_tgid: usize| -> usize {
+            let ns = if !child_ns.is_root() && child_ns.child_reaper_tgid() == Some(child_tgid) {
+                &task.pid_ns
+            } else {
+                child_ns
+            };
+            this.find_reaper(task.parent, ns)
+        };
+        let child_reapers: Vec<(usize, usize)> = self
+            .live()
+            .filter(|c| c.parent == task.tgid)
+            .map(|c| (c.tgid, reaper_of(self, &c.pid_ns, c.tgid)))
+            .collect();
+        let zombie_reapers: Vec<(usize, usize)> = self
+            .zombies
+            .iter()
+            .filter(|z| z.parent == task.tgid)
+            .map(|z| (z.pid, reaper_of(self, &z.pid_ns, z.pid)))
+            .collect();
+        let auto_reapers: Vec<usize> = self
+            .live()
+            .filter(|t| t.auto_reap_children())
+            .map(|t| t.tgid)
+            .collect();
         for child in self
             .ready
             .iter_mut()
             .chain(self.blocked.iter_mut().map(|(t, _)| t))
         {
-            if child.parent == task.tgid {
+            if child.parent == task.tgid
+                && let Some(&(_, reaper)) = child_reapers.iter().find(|(tg, _)| *tg == child.tgid)
+            {
                 child.parent = reaper;
                 runtime::reparent(child.tgid, reaper);
                 child.exit_signal = SIGCHLD;
@@ -1972,28 +1999,25 @@ impl Scheduler {
                 }
             }
         }
-        let reaper_auto_reaps = self
-            .live()
-            .any(|t| t.tgid == reaper && t.auto_reap_children());
         let mut reparented_zombies = Vec::new();
         self.zombies.retain_mut(|z| {
-            if z.parent == task.tgid {
+            if z.parent == task.tgid
+                && let Some(&(_, reaper)) = zombie_reapers.iter().find(|(pid, _)| *pid == z.pid)
+            {
                 z.parent = reaper;
                 z.exit_signal = SIGCHLD;
-                if reaper_auto_reaps {
+                if auto_reapers.contains(&reaper) {
                     z.pid_ns.unregister_global(z.pid);
                     runtime::unregister_tgid(z.pid);
                     return false;
                 }
                 runtime::reparent(z.pid, reaper);
-                reparented_zombies.push((z.pid, z.uid, z.status));
+                reparented_zombies.push((z.pid, z.uid, z.status, reaper));
             }
             true
         });
-        if !reparented_zombies.is_empty()
-            && let Some(r) = self.live().find(|t| t.tgid == reaper)
-        {
-            for (zpid, zuid, zstatus) in reparented_zombies {
+        for (zpid, zuid, zstatus, reaper) in reparented_zombies {
+            if let Some(r) = self.live().find(|t| t.tgid == reaper) {
                 let _ = r.queue_group_signal(signal::Info::child(
                     SIGCHLD,
                     r.pid_ns.vpid_of(zpid),

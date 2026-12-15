@@ -1839,7 +1839,7 @@ impl Scheduler {
                 task.memory.borrow().read(c, &mut info)?;
                 let code = i32::from_le_bytes(info[8..12].try_into().unwrap());
                 let value = usize::from_le_bytes(info[24..32].try_into().unwrap());
-                if (code >= 0 || code == -6) && pid != task.pid as i32 {
+                if (code >= 0 || code == -6) && pid != task.pid_ns.vpid_of(task.pid) as i32 {
                     return Err(EPERM);
                 }
                 if !(0..=64).contains(&sig) {
