@@ -579,7 +579,8 @@ impl Filesystem for CgroupFs {
         let (dir_ino, tag) = Self::decode_ino(ino);
         let inner = self.hierarchy.inner.lock();
         let node = inner.nodes.get(&dir_ino).ok_or(FsError::NotFound)?;
-        let (uid, gid) = node.owner.get(&tag).copied().unwrap_or((0, 0));
+        let default_owner = node.owner.get(&0).copied().unwrap_or((0, 0));
+        let (uid, gid) = node.owner.get(&tag).copied().unwrap_or(default_owner);
         if tag == 0 {
             let nlink = 2u16.saturating_add(u16::try_from(node.children.len()).unwrap_or(u16::MAX));
             let mode = node.modes.get(&0).copied().unwrap_or(0o040755);
@@ -862,7 +863,7 @@ impl Filesystem for CgroupFs {
         Err(FsError::PermissionDenied)
     }
 
-    fn create_dir(&self, parent: u64, name: &str, _mode: u16) -> Result<Metadata, FsError> {
+    fn create_dir(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
         let (parent_ino, tag) = Self::decode_ino(parent);
         if tag != 0 {
             return Err(FsError::NotADirectory);
@@ -879,12 +880,14 @@ impl Filesystem for CgroupFs {
             return Err(FsError::AlreadyExists);
         }
         let avail = parent_node.subtree_control;
+        let parent_sgid = parent_node.modes.get(&0).copied().unwrap_or(0o040755) & 0o2000;
         let new_ino = inner.next_ino;
         inner.next_ino = inner.next_ino.checked_add(1).ok_or(FsError::NoSpace)?;
-        inner.nodes.insert(
-            new_ino,
-            CgroupNode::new(Some(parent_ino), name.to_string(), avail),
-        );
+        let mut child_node = CgroupNode::new(Some(parent_ino), name.to_string(), avail);
+        child_node
+            .modes
+            .insert(0, 0o040000 | (mode & 0o7777) | parent_sgid);
+        inner.nodes.insert(new_ino, child_node);
         if let Some(p) = inner.nodes.get_mut(&parent_ino) {
             p.children.insert(name.to_string(), new_ino);
         }
@@ -931,9 +934,11 @@ impl Filesystem for CgroupFs {
         if !child.children.is_empty() || !child.procs.is_empty() {
             return Err(FsError::Busy);
         }
-        inner.nodes.remove(&child_ino);
+        let removed = inner.nodes.remove(&child_ino).ok_or(FsError::NotFound)?;
         if let Some(p) = inner.nodes.get_mut(&parent_ino) {
             p.children.remove(name);
+            // 将已删除空子组的历史 CPU 用量归并到父组，防止父组与根组 cpu.stat 倒退。
+            p.cpu_usage_usec = p.cpu_usage_usec.saturating_add(removed.cpu_usage_usec);
         }
         Ok((child_ino, false))
     }
@@ -962,7 +967,8 @@ impl Filesystem for CgroupFs {
         let (dir_ino, tag) = Self::decode_ino(ino);
         let mut inner = self.hierarchy.inner.lock();
         let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
-        let (cur_uid, cur_gid) = node.owner.get(&tag).copied().unwrap_or((0, 0));
+        let default_owner = node.owner.get(&0).copied().unwrap_or((0, 0));
+        let (cur_uid, cur_gid) = node.owner.get(&tag).copied().unwrap_or(default_owner);
         if creds.uid != 0 {
             if cur_uid != creds.uid {
                 return Err(FsError::NotPermitted);
@@ -979,7 +985,7 @@ impl Filesystem for CgroupFs {
                 return Err(FsError::NotPermitted);
             }
         }
-        let entry = node.owner.entry(tag).or_insert((0, 0));
+        let entry = node.owner.entry(tag).or_insert(default_owner);
         if let Some(u) = uid {
             entry.0 = u;
         }

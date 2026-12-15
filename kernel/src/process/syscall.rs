@@ -2496,6 +2496,9 @@ impl Scheduler {
                     } else {
                         0
                     };
+                    if charge > i64::MAX as usize {
+                        return Ok(Action::Return(old_brk));
+                    }
                     if charge > 0
                         && super::runtime::cgroup_hierarchy()
                             .try_charge_memory(task.tgid, charge as i64)
@@ -2545,8 +2548,17 @@ impl Scheduler {
             nr::MREMAP => {
                 let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
-                    let res =
-                        mem.mremap(&task.files.mappings, [a, b, c, d, e], task.creds.euid == 0);
+                    let tgid = task.tgid;
+                    let res = mem.mremap(
+                        &task.files.mappings,
+                        [a, b, c, d, e],
+                        task.creds.euid == 0,
+                        |delta| {
+                            super::runtime::cgroup_hierarchy()
+                                .try_charge_memory(tgid, delta)
+                                .map_err(|_| ENOMEM)
+                        },
+                    );
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
