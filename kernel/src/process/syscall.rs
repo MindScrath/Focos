@@ -1060,6 +1060,7 @@ impl Scheduler {
                     Err(Ok(FsError::ExternalFd(pid, target_fd))) => {
                         let orig = self.resolve_external_fd(task, pid, target_fd)?;
                         let reopened = orig.reopen_proc_fd(c)?;
+                        reopened.set_opener(task.opener_creds());
                         task.fds
                             .install_existing(reopened, c & super::fd::CLOEXEC != 0)?
                     }

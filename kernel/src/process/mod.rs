@@ -182,11 +182,15 @@ impl Creds {
         user_ns: &UserNamespace,
     ) -> (Self, u8) {
         let mut creds = self.clone();
-        if !no_new_privs && !nosuid {
-            if meta.mode & 0o4000 != 0 && user_ns.kuid_to_ns_opt(meta.uid).is_some() {
+        if !no_new_privs
+            && !nosuid
+            && user_ns.kuid_to_ns_opt(meta.uid).is_some()
+            && user_ns.kgid_to_ns_opt(meta.gid).is_some()
+        {
+            if meta.mode & 0o4000 != 0 {
                 creds.euid = meta.uid;
             }
-            if meta.mode & 0o2010 == 0o2010 && user_ns.kgid_to_ns_opt(meta.gid).is_some() {
+            if meta.mode & 0o2010 == 0o2010 {
                 creds.egid = meta.gid;
             }
         }
@@ -501,7 +505,7 @@ impl UserNamespace {
     }
 
     fn write_map(
-        &self,
+        self: &Rc<Self>,
         writer: &Task,
         opener: Option<&OpenerCreds>,
         is_gid: bool,
@@ -580,6 +584,13 @@ impl UserNamespace {
         if extents.is_empty() {
             return Err(FsError::InvalidInput);
         }
+        let Some(opener) = opener else {
+            return Err(FsError::NotPermitted);
+        };
+        // Linux map_write: 打开者所在 user_ns 必须是目标 ns 或其直接父 ns。
+        if !Rc::ptr_eq(&opener.user_ns, self) && !Rc::ptr_eq(&opener.user_ns, parent) {
+            return Err(FsError::NotPermitted);
+        }
         let needed_cap = if is_gid {
             abi::CAP_SETGID
         } else {
@@ -589,8 +600,7 @@ impl UserNamespace {
             ns.is_same_or_ancestor_of(parent) && (cap_eff & needed_cap != 0)
         };
         let writer_priv = has_parent_cap(&writer.user_ns, writer.creds.cap_effective);
-        let opener_priv =
-            opener.map_or(writer_priv, |o| has_parent_cap(&o.user_ns, o.cap_effective));
+        let opener_priv = has_parent_cap(&opener.user_ns, opener.cap_effective);
         let parent_privileged = writer_priv && opener_priv;
         if !parent_privileged {
             if extents.len() != 1 || extents[0].count != 1 {
@@ -609,19 +619,13 @@ impl UserNamespace {
             } else {
                 writer.creds.euid
             };
-            let owner_k = if is_gid {
-                self.owner_gid
-            } else {
-                self.owner_uid
-            };
-            if writer.creds.euid != self.owner_uid || lower_k != Some(self_k) || self_k != owner_k {
+            let opener_k = if is_gid { opener.egid } else { opener.euid };
+            if writer.creds.euid != self.owner_uid
+                || opener.euid != self.owner_uid
+                || lower_k != Some(self_k)
+                || lower_k != Some(opener_k)
+            {
                 return Err(FsError::NotPermitted);
-            }
-            if let Some(o) = opener {
-                let o_self_k = if is_gid { o.egid } else { o.euid };
-                if o.euid != self.owner_uid || o_self_k != owner_k {
-                    return Err(FsError::NotPermitted);
-                }
             }
         }
         if is_gid {
@@ -730,7 +734,7 @@ impl Task {
         let mut cur = target_ns;
         while let Some(parent) = cur.parent.as_ref() {
             if Rc::ptr_eq(&self.user_ns, parent) {
-                return cur.owner_uid == self.creds.euid;
+                return cur.owner_uid == self.creds.euid || (self.creds.cap_effective & cap != 0);
             }
             cur = parent;
         }
