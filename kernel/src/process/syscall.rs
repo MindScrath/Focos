@@ -5119,13 +5119,37 @@ fn mount_fs(
         static NEXT_TMPFS_DEV: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(20);
         let dev = NEXT_TMPFS_DEV.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let size_pages = data
+            .split(',')
+            .filter_map(|opt| opt.strip_prefix("size="))
+            .next_back()
+            .and_then(|val| {
+                let (num_str, mult): (&str, u64) = match val.as_bytes().last() {
+                    Some(b'k' | b'K') => (&val[..val.len() - 1], 1024),
+                    Some(b'm' | b'M') => (&val[..val.len() - 1], 1024 * 1024),
+                    Some(b'g' | b'G') => (&val[..val.len() - 1], 1024 * 1024 * 1024),
+                    _ => (val, 1),
+                };
+                let bytes = num_str.parse::<u64>().ok()?.checked_mul(mult)?;
+                usize::try_from(bytes.div_ceil(4096)).ok()
+            });
+        let store = match size_pages {
+            Some(pages) => crate::mm::PhysicalTmpPageStore::with_max_pages(pages),
+            None => crate::mm::PhysicalTmpPageStore::new(),
+        };
         return vfs.mount_existing_with_flags_as(
             target.base(),
             &target.name,
             None,
             want_ro,
             nosuid,
-            || Ok(Arc::new(TmpFs::with_clock(dev, clock))),
+            || {
+                Ok(Arc::new(TmpFs::with_clock_store(
+                    dev,
+                    clock,
+                    Arc::new(store),
+                )))
+            },
             &creds,
         );
     }

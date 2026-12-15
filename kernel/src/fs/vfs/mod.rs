@@ -27,7 +27,7 @@ pub use fat32_adapter::Fat32Filesystem;
 pub use fd::{FdTable, OpenFileDescription};
 pub use loopdev::{LoopConfig, LoopControl, LoopDevice, LoopInfo, LoopInfo64};
 pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider, ProcTaskStatus};
-pub use tmpfs::TmpFs;
+pub use tmpfs::{HeapPageStore, TmpFs, TmpPageStore};
 pub use tty::{SerialBackend, Termios, Termios2, TtyConsole, TtyReadWait, Winsize};
 
 const MAX_SYMLINK_DEPTH: usize = 40;

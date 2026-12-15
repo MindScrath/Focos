@@ -380,10 +380,18 @@ fn mount_boot_filesystems(vfs: &Vfs, blocks: DevBlocks, bootargs: &str, total_ki
     vfs.mount("/sys", Arc::new(SysFs::new(sys_blocks)))
         .expect("mount /sys");
     let clock = vfs.clock();
-    vfs.mount("/tmp", Arc::new(TmpFs::with_clock(5, clock)))
-        .expect("mount /tmp");
-    vfs.mount("/dev/shm", Arc::new(TmpFs::with_clock(6, clock)))
-        .expect("mount /dev/shm");
+    let tmp_store: Arc<dyn focos_kernel::fs::TmpPageStore> =
+        Arc::new(mm::PhysicalTmpPageStore::new());
+    vfs.mount(
+        "/tmp",
+        Arc::new(TmpFs::with_clock_store(5, clock, tmp_store.clone())),
+    )
+    .expect("mount /tmp");
+    vfs.mount(
+        "/dev/shm",
+        Arc::new(TmpFs::with_clock_store(6, clock, tmp_store)),
+    )
+    .expect("mount /dev/shm");
 }
 
 fn run_ext4_root(
@@ -514,9 +522,22 @@ fn reset_init_environment(vfs: &Vfs) -> Result<(), FsError> {
     vfs.umount_mounts_except(&["/", "/dev", "/proc", "/sys", "/tmp", "/dev/shm"])?;
     vfs.umount("/dev/shm")?;
     vfs.umount("/tmp")?;
+    assert_eq!(
+        mm::tmpfs_allocated_frames(),
+        0,
+        "tmpfs physical frames leaked after unmount"
+    );
     let clock = vfs.clock();
-    vfs.mount("/tmp", Arc::new(TmpFs::with_clock(5, clock)))?;
-    vfs.mount("/dev/shm", Arc::new(TmpFs::with_clock(6, clock)))
+    let tmp_store: Arc<dyn focos_kernel::fs::TmpPageStore> =
+        Arc::new(mm::PhysicalTmpPageStore::new());
+    vfs.mount(
+        "/tmp",
+        Arc::new(TmpFs::with_clock_store(5, clock, tmp_store.clone())),
+    )?;
+    vfs.mount(
+        "/dev/shm",
+        Arc::new(TmpFs::with_clock_store(6, clock, tmp_store)),
+    )
 }
 
 fn run_ext4_init(vfs: &Vfs, bootargs: &str, frequency: u64) {

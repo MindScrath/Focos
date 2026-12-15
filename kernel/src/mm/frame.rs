@@ -160,6 +160,114 @@ pub fn total_frames() -> usize {
     FRAME_ALLOCATOR.lock().total_pages()
 }
 
+#[cfg(target_arch = "riscv64")]
+static TMPFS_ALLOCATED_FRAMES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// 查询当前由 `PhysicalTmpPageStore` 持有的物理页帧数（供进程退出页帧守恒核对）。
+pub fn tmpfs_allocated_frames() -> usize {
+    #[cfg(target_arch = "riscv64")]
+    {
+        TMPFS_ALLOCATED_FRAMES.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        0
+    }
+}
+
+/// 基于物理页帧分配器的 `TmpFs` 存储后端（绕开内核静态堆，按总物理内存 50% 或挂载 `size=` 设上限并预留安全水位）。
+#[cfg(target_arch = "riscv64")]
+pub struct PhysicalTmpPageStore {
+    max_pages_override: Option<usize>,
+}
+
+#[cfg(target_arch = "riscv64")]
+impl PhysicalTmpPageStore {
+    /// 始终为内核页表与进程保留至少 512 页（2 MiB）物理页帧。
+    const RESERVE_FRAMES: usize = 512;
+    /// 写入新页前要求内核堆至少保留 512 KiB 余量（防止极端大文件 `BTreeMap` 触发堆 OOM）。
+    const MIN_HEAP_BYTES: usize = 512 * 1024;
+
+    pub const fn new() -> Self {
+        Self {
+            max_pages_override: None,
+        }
+    }
+
+    pub const fn with_max_pages(max_pages: usize) -> Self {
+        Self {
+            max_pages_override: Some(max_pages),
+        }
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+impl Default for PhysicalTmpPageStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+impl crate::fs::TmpPageStore for PhysicalTmpPageStore {
+    fn alloc_zero_page(&self) -> Result<u64, crate::fs::FsError> {
+        if super::available_heap_bytes() < Self::MIN_HEAP_BYTES {
+            return Err(crate::fs::FsError::NoSpace);
+        }
+        let ppn = {
+            let mut alloc = FRAME_ALLOCATOR.lock();
+            if alloc.available_pages() <= Self::RESERVE_FRAMES {
+                return Err(crate::fs::FsError::NoSpace);
+            }
+            alloc.alloc().ok_or(crate::fs::FsError::NoSpace)?
+        };
+        // SAFETY: 新分配的物理页由本 TmpFs 条目独占，清零避免信息泄漏。
+        unsafe {
+            ppn.clear();
+        }
+        TMPFS_ALLOCATED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Ok(ppn.0 as u64)
+    }
+
+    fn free_page(&self, handle: u64) {
+        TMPFS_ALLOCATED_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        dealloc_frame(PhysPageNum(handle as usize));
+    }
+
+    fn read_page(&self, handle: u64, offset: usize, dst: &mut [u8]) {
+        // SAFETY: 该物理页由 TmpFs 互斥锁保护且恒等映射可读写。
+        let page = unsafe { PhysPageNum(handle as usize).as_bytes_mut() };
+        dst.copy_from_slice(&page[offset..offset + dst.len()]);
+    }
+
+    fn write_page(&self, handle: u64, offset: usize, src: &[u8]) {
+        // SAFETY: 该物理页由 TmpFs 互斥锁保护且恒等映射可读写。
+        let page = unsafe { PhysPageNum(handle as usize).as_bytes_mut() };
+        page[offset..offset + src.len()].copy_from_slice(src);
+    }
+
+    fn zero_range(&self, handle: u64, offset: usize, len: usize) {
+        // SAFETY: 该物理页由 TmpFs 互斥锁保护且恒等映射可读写。
+        let page = unsafe { PhysPageNum(handle as usize).as_bytes_mut() };
+        page[offset..offset + len].fill(0);
+    }
+
+    fn max_pages(&self) -> usize {
+        let default_cap = (total_frames() / 2).max(2048);
+        match self.max_pages_override {
+            Some(limit) => limit.min(default_cap),
+            None => default_cap,
+        }
+    }
+
+    fn free_pages(&self, used_pages: usize) -> usize {
+        self.max_pages()
+            .saturating_sub(used_pages)
+            .min(available_frames().saturating_sub(Self::RESERVE_FRAMES))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
