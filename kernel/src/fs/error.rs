@@ -7,6 +7,7 @@ use rsext4::{Ext4Error, Ext4ErrorKind};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsError {
     NotFound,
+    NoSuchProcess,
     AlreadyExists,
     NotADirectory,
     IsADirectory,
@@ -43,6 +44,7 @@ impl FsError {
         match self {
             Self::NotPermitted => 1,      // EPERM
             Self::NotFound => 2,          // ENOENT
+            Self::NoSuchProcess => 3,     // ESRCH
             Self::Io => 5,                // EIO
             Self::BadFd => 9,             // EBADF
             Self::WouldBlock => 11,       // EAGAIN

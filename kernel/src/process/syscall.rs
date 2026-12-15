@@ -2625,6 +2625,7 @@ impl Scheduler {
                 program.memory.set_rlimits(task.rlimits.clone());
                 program.memory.set_privileged(program.creds.euid == 0);
                 self.end_peers(task.tgid);
+                super::runtime::cgroup_hierarchy().reset_process_threads(task.tgid);
                 self.release_thread_words(task);
                 task.pid = task.tgid;
                 task.dead_threads.borrow_mut().leader_status = None;

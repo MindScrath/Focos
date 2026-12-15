@@ -1992,15 +1992,46 @@ fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
     assert_eq!(hierarchy.path_of_process(1), "/child");
     assert_eq!(read_str("/cgroup/child/pids.current"), "1\n");
 
-    // pids.max = 1 拦截第二次进程登记
+    // pids.max = 1 拦截第二次进程登记与同组线程创建
     write_str("/cgroup/child/pids.max", "1\n");
     assert_eq!(
         hierarchy.try_register_process(2, Some(1)),
         Err(FsError::WouldBlock)
     );
+    assert_eq!(hierarchy.try_register_thread(1), Err(FsError::WouldBlock));
     write_str("/cgroup/child/pids.max", "max\n");
     hierarchy.try_register_process(2, Some(1)).unwrap();
+    hierarchy.try_register_thread(2).unwrap();
+    assert_eq!(read_str("/cgroup/child/pids.current"), "3\n");
+    hierarchy.unregister_thread(2);
     assert_eq!(read_str("/cgroup/child/pids.current"), "2\n");
+
+    // 写入未登记/僵尸 PID 返回 ESRCH；未知控制器返回 EINVAL；cpu.max < 1000 返回 EINVAL
+    {
+        let procs_f = vfs
+            .open("/", "/cgroup/child/cgroup.procs", OpenFlags::WRONLY, 0)
+            .unwrap();
+        assert_eq!(procs_f.write(b"9999\n"), Err(FsError::NoSuchProcess));
+        let sc_f = vfs
+            .open("/", "/cgroup/cgroup.subtree_control", OpenFlags::WRONLY, 0)
+            .unwrap();
+        assert_eq!(sc_f.write(b"+bogus"), Err(FsError::InvalidInput));
+        let cpu_f = vfs
+            .open("/", "/cgroup/child/cpu.max", OpenFlags::WRONLY, 0)
+            .unwrap();
+        assert_eq!(cpu_f.write(b"500 100000\n"), Err(FsError::InvalidInput));
+
+        // 无内部进程约束：非根 cgroup 有进程时启用 subtree_control 返 Busy
+        let child_sc = vfs
+            .open(
+                "/",
+                "/cgroup/child/cgroup.subtree_control",
+                OpenFlags::WRONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(child_sc.write(b"+pids"), Err(FsError::Busy));
+    }
 
     // memory.max 拦截超额内存扣减，进程退出自动退还
     write_str("/cgroup/child/memory.max", "8192\n");
@@ -2008,8 +2039,23 @@ fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
     assert_eq!(read_str("/cgroup/child/memory.current"), "4096\n");
     assert_eq!(hierarchy.try_charge_memory(2, 8192), Err(FsError::NoMemory));
 
-    // 有存活进程时 rmdir 必须返回 Busy
+    // 有存活进程或子目录时 rmdir 均必须返回 Busy
     assert_eq!(vfs.rmdir("/", "/cgroup/child"), Err(FsError::Busy));
+    vfs.mkdir("/", "/cgroup/child/leaf", 0o755).unwrap();
+    assert_eq!(vfs.rmdir("/", "/cgroup/child"), Err(FsError::Busy));
+    vfs.rmdir("/", "/cgroup/child/leaf").unwrap();
+
+    // 禁用 -pids 后撤销旧 pids.max 限制；超过 260 次 mkdir/rmdir 不与控制文件 ino 冲突
+    write_str("/cgroup/child/pids.max", "2\n");
+    write_str("/cgroup/cgroup.subtree_control", "-pids");
+    hierarchy.try_register_process(3, Some(1)).unwrap();
+    hierarchy.unregister_process(3);
+    write_str("/cgroup/cgroup.subtree_control", "+pids");
+    for i in 0..260u32 {
+        let path = alloc::format!("/cgroup/tmp_{i}");
+        vfs.mkdir("/", &path, 0o755).unwrap();
+        vfs.rmdir("/", &path).unwrap();
+    }
 
     hierarchy.unregister_process(2);
     assert_eq!(read_str("/cgroup/child/memory.current"), "0\n");

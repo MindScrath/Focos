@@ -27,6 +27,7 @@ pub const CTRL_CPU: u8 = 1 << 2;
 pub const CTRL_ALL: u8 = CTRL_PIDS | CTRL_MEMORY | CTRL_CPU;
 
 const ROOT_DIR_INO: u64 = 1;
+const FILE_INO_FLAG: u64 = 1u64 << 63;
 const FILE_TAG_MASK: u64 = 0xff;
 const FILE_SHIFT: u32 = 8;
 
@@ -100,8 +101,10 @@ impl CgroupNode {
 
 struct HierarchyInner {
     next_ino: u64,
+    free_inos: Vec<u64>,
     nodes: BTreeMap<u64, CgroupNode>,
     proc_to_node: BTreeMap<usize, u64>,
+    proc_threads: BTreeMap<usize, usize>,
     proc_memory: BTreeMap<usize, u64>,
 }
 
@@ -111,8 +114,10 @@ impl HierarchyInner {
         nodes.insert(ROOT_DIR_INO, CgroupNode::new(None, String::new(), CTRL_ALL));
         Self {
             next_ino: ROOT_DIR_INO + 1,
+            free_inos: Vec::new(),
             nodes,
             proc_to_node: BTreeMap::new(),
+            proc_threads: BTreeMap::new(),
             proc_memory: BTreeMap::new(),
         }
     }
@@ -131,9 +136,13 @@ impl HierarchyInner {
         let Some(node) = self.nodes.get(&dir_ino) else {
             return 0;
         };
-        let mut total = node.procs.len();
+        let mut total: usize = node
+            .procs
+            .iter()
+            .map(|tgid| self.proc_threads.get(tgid).copied().unwrap_or(1))
+            .sum();
         for &child in node.children.values() {
-            total += self.subtree_pids_count(child);
+            total = total.saturating_add(self.subtree_pids_count(child));
         }
         total
     }
@@ -220,7 +229,9 @@ impl CgroupHierarchy {
             .filter(|ino| inner.nodes.contains_key(ino))
             .unwrap_or(ROOT_DIR_INO);
         for anc in inner.ancestors(target_ino) {
-            if let Some(limit) = inner.nodes.get(&anc).and_then(|n| n.pids_max)
+            if let Some(node) = inner.nodes.get(&anc)
+                && node.controllers_available & CTRL_PIDS != 0
+                && let Some(limit) = node.pids_max
                 && inner.subtree_pids_count(anc) >= limit
             {
                 return Err(FsError::WouldBlock);
@@ -230,12 +241,53 @@ impl CgroupHierarchy {
             node.procs.insert(tgid);
         }
         inner.proc_to_node.insert(tgid, target_ino);
+        inner.proc_threads.insert(tgid, 1);
         Ok(())
+    }
+
+    /// 登记同线程组的新线程（`CLONE_THREAD`），受任一祖先 `pids.max` 约束。
+    pub fn try_register_thread(&self, tgid: usize) -> Result<(), FsError> {
+        let mut inner = self.inner.lock();
+        let target_ino = inner
+            .proc_to_node
+            .get(&tgid)
+            .copied()
+            .filter(|ino| inner.nodes.contains_key(ino))
+            .unwrap_or(ROOT_DIR_INO);
+        for anc in inner.ancestors(target_ino) {
+            if let Some(node) = inner.nodes.get(&anc)
+                && node.controllers_available & CTRL_PIDS != 0
+                && let Some(limit) = node.pids_max
+                && inner.subtree_pids_count(anc) >= limit
+            {
+                return Err(FsError::WouldBlock);
+            }
+        }
+        let count = inner.proc_threads.entry(tgid).or_insert(1);
+        *count = count.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn unregister_thread(&self, tgid: usize) {
+        let mut inner = self.inner.lock();
+        if let Some(count) = inner.proc_threads.get_mut(&tgid)
+            && *count > 1
+        {
+            *count -= 1;
+        }
+    }
+
+    pub fn reset_process_threads(&self, tgid: usize) {
+        let mut inner = self.inner.lock();
+        if inner.proc_to_node.contains_key(&tgid) {
+            inner.proc_threads.insert(tgid, 1);
+        }
     }
 
     pub fn unregister_process(&self, tgid: usize) {
         let mut inner = self.inner.lock();
         let mem = inner.proc_memory.remove(&tgid).unwrap_or(0);
+        inner.proc_threads.remove(&tgid);
         if let Some(ino) = inner.proc_to_node.remove(&tgid)
             && let Some(node) = inner.nodes.get_mut(&ino)
         {
@@ -263,18 +315,27 @@ impl CgroupHierarchy {
 
     pub fn move_process(&self, tgid: usize, target_dir_ino: u64) -> Result<(), FsError> {
         let mut inner = self.inner.lock();
-        if !inner.nodes.contains_key(&target_dir_ino) {
-            return Err(FsError::NotFound);
+        let dst_subtree_ctrl = inner
+            .nodes
+            .get(&target_dir_ino)
+            .ok_or(FsError::NotFound)?
+            .subtree_control;
+        let old_ino = inner
+            .proc_to_node
+            .get(&tgid)
+            .copied()
+            .ok_or(FsError::NoSuchProcess)?;
+        if old_ino == target_dir_ino {
+            return Ok(());
+        }
+        // Linux cgroup v2 "无内部进程"约束：非根 cgroup 启用了 subtree_control 时禁止迁入进程。
+        if target_dir_ino != ROOT_DIR_INO && dst_subtree_ctrl != 0 {
+            return Err(FsError::Busy);
         }
         let mem = inner.proc_memory.get(&tgid).copied().unwrap_or(0);
-        if let Some(old_ino) = inner.proc_to_node.get(&tgid).copied() {
-            if old_ino == target_dir_ino {
-                return Ok(());
-            }
-            if let Some(old) = inner.nodes.get_mut(&old_ino) {
-                old.procs.remove(&tgid);
-                old.memory_current = old.memory_current.saturating_sub(mem);
-            }
+        if let Some(old) = inner.nodes.get_mut(&old_ino) {
+            old.procs.remove(&tgid);
+            old.memory_current = old.memory_current.saturating_sub(mem);
         }
         if let Some(dst) = inner.nodes.get_mut(&target_dir_ino) {
             dst.procs.insert(tgid);
@@ -299,7 +360,9 @@ impl CgroupHierarchy {
         if delta_bytes > 0 {
             let add = delta_bytes as u64;
             for anc in inner.ancestors(node_ino) {
-                if let Some(limit) = inner.nodes.get(&anc).and_then(|n| n.memory_max)
+                if let Some(node) = inner.nodes.get(&anc)
+                    && node.controllers_available & CTRL_MEMORY != 0
+                    && let Some(limit) = node.memory_max
                     && inner.subtree_memory_bytes(anc).saturating_add(add) > limit
                 {
                     return Err(FsError::NoMemory);
@@ -368,14 +431,15 @@ impl CgroupFs {
     }
 
     fn encode_file_ino(dir_ino: u64, tag: u64) -> u64 {
-        (dir_ino << FILE_SHIFT) | (tag & FILE_TAG_MASK)
+        FILE_INO_FLAG | ((dir_ino & 0x00ff_ffff_ffff_ffff) << FILE_SHIFT) | (tag & FILE_TAG_MASK)
     }
 
     fn decode_ino(ino: u64) -> (u64, u64) {
-        if ino < (1u64 << FILE_SHIFT) {
-            (ino, 0)
+        if ino & FILE_INO_FLAG != 0 {
+            let body = ino & !FILE_INO_FLAG;
+            (body >> FILE_SHIFT, body & FILE_TAG_MASK)
         } else {
-            (ino >> FILE_SHIFT, ino & FILE_TAG_MASK)
+            (ino, 0)
         }
     }
 
@@ -646,7 +710,10 @@ impl Filesystem for CgroupFs {
             TAG_SUBTREE_CONTROL => {
                 let mut inner = self.hierarchy.inner.lock();
                 let node = inner.nodes.get(&dir_ino).ok_or(FsError::NotFound)?;
-                let mut next = node.subtree_control;
+                let is_root = node.parent.is_none();
+                let has_procs = !node.procs.is_empty();
+                let cur = node.subtree_control;
+                let mut next = cur;
                 let avail = node.controllers_available;
                 for tok in text.split_ascii_whitespace() {
                     let (add, name) = if let Some(rest) = tok.strip_prefix('+') {
@@ -660,7 +727,7 @@ impl Filesystem for CgroupFs {
                         "pids" => CTRL_PIDS,
                         "memory" => CTRL_MEMORY,
                         "cpu" => CTRL_CPU,
-                        _ => return Err(FsError::NotFound),
+                        _ => return Err(FsError::InvalidInput),
                     };
                     if add {
                         if avail & bit == 0 {
@@ -671,15 +738,40 @@ impl Filesystem for CgroupFs {
                         next &= !bit;
                     }
                 }
-                let child_inos: Vec<u64> = {
-                    let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
+                let added = next & !cur;
+                let removed = cur & !next;
+                // 非根 cgroup 有存活进程时禁止启用子控制器（"无内部进程"约束）。
+                if !is_root && added != 0 && has_procs {
+                    return Err(FsError::Busy);
+                }
+                let child_inos: Vec<u64> = node.children.values().copied().collect();
+                // 任意直接子组仍在 subtree_control 中使用待禁用控制器时拒绝禁用。
+                if removed != 0 {
+                    for &cino in &child_inos {
+                        if inner
+                            .nodes
+                            .get(&cino)
+                            .is_some_and(|c| c.subtree_control & removed != 0)
+                        {
+                            return Err(FsError::Busy);
+                        }
+                    }
+                }
+                if let Some(node) = inner.nodes.get_mut(&dir_ino) {
                     node.subtree_control = next;
-                    node.children.values().copied().collect()
-                };
+                }
                 for cino in child_inos {
                     if let Some(child) = inner.nodes.get_mut(&cino) {
                         child.controllers_available = next;
-                        child.subtree_control &= next;
+                        if removed & CTRL_PIDS != 0 {
+                            child.pids_max = None;
+                        }
+                        if removed & CTRL_MEMORY != 0 {
+                            child.memory_max = None;
+                        }
+                        if removed & CTRL_CPU != 0 {
+                            child.cpu_max_quota_us = None;
+                        }
                     }
                 }
                 Ok(data.len())
@@ -692,9 +784,6 @@ impl Filesystem for CgroupFs {
                         .current_tgid()
                         .ok_or(FsError::InvalidInput)?
                 } else {
-                    if !self.hierarchy.bridge.tgid_exists(raw) {
-                        return Err(FsError::NotFound);
-                    }
                     raw
                 };
                 self.hierarchy.move_process(tgid, dir_ino)?;
@@ -738,7 +827,7 @@ impl Filesystem for CgroupFs {
                     None
                 } else {
                     let q: u64 = q_str.parse().map_err(|_| FsError::InvalidInput)?;
-                    if q == 0 {
+                    if q < 1_000 {
                         return Err(FsError::InvalidInput);
                     }
                     Some(q)
@@ -792,8 +881,13 @@ impl Filesystem for CgroupFs {
             return Err(FsError::AlreadyExists);
         }
         let avail = parent_node.subtree_control;
-        let new_ino = inner.next_ino;
-        inner.next_ino = inner.next_ino.checked_add(1).ok_or(FsError::NoSpace)?;
+        let new_ino = if let Some(reused) = inner.free_inos.pop() {
+            reused
+        } else {
+            let ino = inner.next_ino;
+            inner.next_ino = inner.next_ino.checked_add(1).ok_or(FsError::NoSpace)?;
+            ino
+        };
         inner.nodes.insert(
             new_ino,
             CgroupNode::new(Some(parent_ino), name.to_string(), avail),
@@ -841,13 +935,11 @@ impl Filesystem for CgroupFs {
             .copied()
             .ok_or(FsError::NotFound)?;
         let child = inner.nodes.get(&child_ino).ok_or(FsError::NotFound)?;
-        if !child.children.is_empty() {
-            return Err(FsError::NotEmpty);
-        }
-        if !child.procs.is_empty() {
+        if !child.children.is_empty() || !child.procs.is_empty() {
             return Err(FsError::Busy);
         }
         inner.nodes.remove(&child_ino);
+        inner.free_inos.push(child_ino);
         if let Some(p) = inner.nodes.get_mut(&parent_ino) {
             p.children.remove(name);
         }

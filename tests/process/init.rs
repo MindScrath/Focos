@@ -12682,7 +12682,29 @@ fn check_cgroupfs() {
         let n = read_text(c"/tmp/cg2/sub/memory.current", &mut cb);
         assert_eq!(&cb[..n], b"0\n");
 
-        // cpu.max / cpu.stat 读写
+        // cpu.max (<1000 拒 EINVAL) / cpu.stat 读写
+        let bad_cpu_fd = syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/tmp/cg2/sub/cpu.max".as_ptr() as usize,
+                O_WRONLY,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(bad_cpu_fd >= 0);
+        assert_eq!(
+            call(
+                NR_WRITE,
+                bad_cpu_fd as usize,
+                b"500 100000\n".as_ptr() as usize,
+                11
+            ),
+            -22
+        );
+        assert_eq!(call(NR_CLOSE, bad_cpu_fd as usize, 0, 0), 0);
         write_text(c"/tmp/cg2/sub/cpu.max", b"50000 100000\n");
         let n = read_text(c"/tmp/cg2/sub/cpu.max", &mut cb);
         assert_eq!(&cb[..n], b"50000 100000\n");

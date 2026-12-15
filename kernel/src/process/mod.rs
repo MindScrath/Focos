@@ -1172,11 +1172,15 @@ impl Scheduler {
             .checked_add(1)
             .filter(|p| *p <= i32::MAX as usize)
             .ok_or(EAGAIN)?;
-        struct CgroupRegGuard(Option<usize>);
+        struct CgroupRegGuard(Option<(usize, bool)>);
         impl Drop for CgroupRegGuard {
             fn drop(&mut self) {
-                if let Some(tgid) = self.0.take() {
-                    runtime::cgroup_hierarchy().unregister_process(tgid);
+                if let Some((tgid, is_thread)) = self.0.take() {
+                    if is_thread {
+                        runtime::cgroup_hierarchy().unregister_thread(tgid);
+                    } else {
+                        runtime::cgroup_hierarchy().unregister_process(tgid);
+                    }
                 }
             }
         }
@@ -1184,9 +1188,12 @@ impl Scheduler {
             runtime::cgroup_hierarchy()
                 .try_register_process(pid, Some(task.tgid))
                 .map_err(FsError::to_errno)?;
-            CgroupRegGuard(Some(pid))
+            CgroupRegGuard(Some((pid, false)))
         } else {
-            CgroupRegGuard(None)
+            runtime::cgroup_hierarchy()
+                .try_register_thread(task.tgid)
+                .map_err(FsError::to_errno)?;
+            CgroupRegGuard(Some((task.tgid, true)))
         };
         let mut context = task.context.clone();
         if flags & SETTLS != 0 {
@@ -1634,6 +1641,7 @@ impl Scheduler {
     fn exit_task(&mut self, task: Task, status: i32, whole_group: bool) -> Option<i32> {
         if whole_group {
             self.end_peers(task.tgid);
+            runtime::cgroup_hierarchy().reset_process_threads(task.tgid);
         }
         self.end_thread(&task);
         if task.pid == task.tgid {
@@ -1669,6 +1677,7 @@ impl Scheduler {
         drop(task.mount_ns);
         let _ = task.files.mappings.reap();
         if survivor.is_some() {
+            runtime::cgroup_hierarchy().unregister_thread(task.tgid);
             return None;
         }
         task.files.locks.release_pid(task.tgid);
