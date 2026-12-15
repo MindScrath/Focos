@@ -6103,6 +6103,7 @@ extern "C" fn start(stack: *const usize) -> ! {
             b"user: pidfd pagemap growsdown",
             check_pidfd_pagemap_growsdown,
         ),
+        probe(b"user: inotify", check_inotify),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
@@ -13034,4 +13035,201 @@ fn check_pidfd_pagemap_growsdown() {
         assert_eq!(core::ptr::read_volatile((mv_top - 4096) as *const u8), 0x77);
     }
     assert_eq!(call(NR_MUNMAP, mv_top - 4096, 2 * 4096, 0), 0);
+}
+
+fn check_inotify() {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct InotifyEvent {
+        wd: i32,
+        mask: u32,
+        cookie: u32,
+        len: u32,
+    }
+    const _: () = assert!(core::mem::size_of::<InotifyEvent>() == 16);
+    const _: () = assert!(core::mem::offset_of!(InotifyEvent, wd) == 0);
+    const _: () = assert!(core::mem::offset_of!(InotifyEvent, mask) == 4);
+    const _: () = assert!(core::mem::offset_of!(InotifyEvent, cookie) == 8);
+    const _: () = assert!(core::mem::offset_of!(InotifyEvent, len) == 12);
+
+    const NR_INOTIFY_INIT1: usize = 26;
+    const NR_INOTIFY_ADD_WATCH: usize = 27;
+    const NR_INOTIFY_RM_WATCH: usize = 28;
+    const NR_IOCTL: usize = 29;
+    const NR_MKDIRAT: usize = 34;
+    const NR_UNLINKAT: usize = 35;
+    const NR_RENAMEAT: usize = 38;
+    const NR_OPENAT: usize = 56;
+    const NR_CLOSE: usize = 57;
+    const NR_READ: usize = 63;
+    const NR_WRITE: usize = 64;
+    const NR_PPOLL: usize = 73;
+
+    const AT_FDCWD: usize = (-100isize) as usize;
+    const IN_NONBLOCK: usize = 0o4000;
+    const IN_CLOEXEC: usize = 0o2000000;
+    const IN_MODIFY: u32 = 0x0000_0002;
+    const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+    const IN_OPEN: u32 = 0x0000_0020;
+    const IN_MOVED_FROM: u32 = 0x0000_0040;
+    const IN_MOVED_TO: u32 = 0x0000_0080;
+    const IN_CREATE: u32 = 0x0000_0100;
+    const IN_DELETE: u32 = 0x0000_0200;
+    const IN_ALL_EVENTS: u32 = 0x0000_0fff;
+    const IN_MASK_CREATE: u32 = 0x1000_0000;
+    const IN_MASK_ADD: u32 = 0x2000_0000;
+    const FIONREAD: usize = 0x541B;
+
+    // 非法标志返回 -EINVAL(-22)
+    assert_eq!(call(NR_INOTIFY_INIT1, 1, 0, 0), -22);
+    let ifd = call(NR_INOTIFY_INIT1, IN_NONBLOCK | IN_CLOEXEC, 0, 0);
+    assert!(ifd >= 0);
+    let ifd = ifd as usize;
+
+    // 写 inotify fd 返回 -EINVAL(-22)，空队列非阻塞读返回 -EAGAIN(-11)
+    let mut dummy = [0u8; 32];
+    assert_eq!(call(NR_WRITE, ifd, dummy.as_ptr() as usize, 16), -22);
+    assert_eq!(call(NR_READ, ifd, dummy.as_mut_ptr() as usize, 32), -11);
+
+    let dir = c"/tmp/inotify_smoke";
+    let _ = call(NR_MKDIRAT, AT_FDCWD, dir.as_ptr() as usize, 0o755);
+
+    // 空掩码与 IN_MASK_ADD|IN_MASK_CREATE 均返 -EINVAL(-22)
+    assert_eq!(
+        call(NR_INOTIFY_ADD_WATCH, ifd, dir.as_ptr() as usize, 0),
+        -22
+    );
+    assert_eq!(
+        call(
+            NR_INOTIFY_ADD_WATCH,
+            ifd,
+            dir.as_ptr() as usize,
+            (IN_CREATE | IN_MASK_ADD | IN_MASK_CREATE) as usize
+        ),
+        -22
+    );
+
+    let wd = call(
+        NR_INOTIFY_ADD_WATCH,
+        ifd,
+        dir.as_ptr() as usize,
+        IN_ALL_EVENTS as usize,
+    );
+    assert!(wd > 0);
+    assert_eq!(
+        call(
+            NR_INOTIFY_ADD_WATCH,
+            ifd,
+            dir.as_ptr() as usize,
+            (IN_CREATE | IN_MASK_CREATE) as usize
+        ),
+        -17 // EEXIST
+    );
+
+    // 验证 /proc/sys/fs/inotify/max_queued_events 与 /proc/self/fdinfo/<ifd>
+    let sys_fd = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/proc/sys/fs/inotify/max_queued_events".as_ptr() as usize,
+            0,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(sys_fd >= 0);
+    let mut txt = [0u8; 64];
+    let n = call(
+        NR_READ,
+        sys_fd as usize,
+        txt.as_mut_ptr() as usize,
+        txt.len(),
+    );
+    assert!(n > 0);
+    assert_eq!(&txt[..n as usize], b"16384\n");
+    assert_eq!(call(NR_CLOSE, sys_fd as usize, 0, 0), 0);
+
+    // 触发文件创建、写入、关闭、重命名、删除事件
+    let f1 = c"/tmp/inotify_smoke/f1";
+    let f2 = c"/tmp/inotify_smoke/f2";
+    let fd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, f1.as_ptr() as usize, 0x42, 0o644, 0, 0],
+    );
+    assert!(fd >= 0);
+    assert_eq!(call(NR_WRITE, fd as usize, b"abc".as_ptr() as usize, 3), 3);
+    assert_eq!(call(NR_CLOSE, fd as usize, 0, 0), 0);
+    assert_eq!(
+        syscall(
+            NR_RENAMEAT,
+            [
+                AT_FDCWD,
+                f1.as_ptr() as usize,
+                AT_FDCWD,
+                f2.as_ptr() as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(call(NR_UNLINKAT, AT_FDCWD, f2.as_ptr() as usize, 0), 0);
+
+    // FIONREAD 与 ppoll 报告可读
+    let mut queued: i32 = 0;
+    assert_eq!(
+        call(NR_IOCTL, ifd, FIONREAD, (&mut queued as *mut i32) as usize),
+        0
+    );
+    assert!(queued >= 16);
+    let mut pfd = PollFd {
+        fd: ifd as i32,
+        events: 1, // POLLIN
+        revents: 0,
+    };
+    assert_eq!(
+        syscall(
+            NR_PPOLL,
+            [(&mut pfd as *mut PollFd) as usize, 1, 0, 0, 8, 0]
+        ),
+        1
+    );
+    assert_ne!(pfd.revents & 1, 0);
+
+    // 过小缓冲区返 -EINVAL(-22) 且不丢失事件
+    assert_eq!(call(NR_READ, ifd, dummy.as_mut_ptr() as usize, 8), -22);
+
+    let mut evbuf = [0u8; 512];
+    let got = call(NR_READ, ifd, evbuf.as_mut_ptr() as usize, evbuf.len());
+    assert!(got >= 16);
+    let mut seen_mask = 0u32;
+    let mut move_from_cookie = 0u32;
+    let mut move_to_cookie = 0u32;
+    let mut pos = 0usize;
+    while pos < got as usize {
+        let ev =
+            unsafe { core::ptr::read_unaligned(evbuf.as_ptr().add(pos) as *const InotifyEvent) };
+        assert_eq!(ev.wd, wd as i32);
+        seen_mask |= ev.mask;
+        if ev.mask & IN_MOVED_FROM != 0 {
+            move_from_cookie = ev.cookie;
+        }
+        if ev.mask & IN_MOVED_TO != 0 {
+            move_to_cookie = ev.cookie;
+        }
+        pos += core::mem::size_of::<InotifyEvent>() + ev.len as usize;
+    }
+    assert_ne!(seen_mask & IN_CREATE, 0);
+    assert_ne!(seen_mask & IN_OPEN, 0);
+    assert_ne!(seen_mask & IN_MODIFY, 0);
+    assert_ne!(seen_mask & IN_CLOSE_WRITE, 0);
+    assert_ne!(seen_mask & IN_DELETE, 0);
+    assert_ne!(move_from_cookie, 0);
+    assert_eq!(move_from_cookie, move_to_cookie);
+
+    assert_eq!(call(NR_INOTIFY_RM_WATCH, ifd, wd as usize, 0), 0);
+    assert_eq!(call(NR_INOTIFY_RM_WATCH, ifd, wd as usize, 0), -22);
+    assert_eq!(call(NR_CLOSE, ifd, 0, 0), 0);
+    assert_eq!(call(NR_UNLINKAT, AT_FDCWD, dir.as_ptr() as usize, 0x200), 0);
 }

@@ -223,6 +223,20 @@ pub fn pid_fd_target(pid: Option<u64>, fd: usize) -> Result<String, FsError> {
     .unwrap_or(Err(FsError::NotFound))
 }
 
+pub fn pid_fdinfo(pid: Option<u64>, fd: usize) -> Result<String, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = scheduler
+            .check_proc_ptrace_read(caller, target_tgid)
+            .map_err(map_ptrace_err)?;
+        target.fds.proc_fdinfo(fd).ok_or(FsError::NotFound)
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
 pub fn pid_fd_magic_target(
     pid: Option<u64>,
     fd: usize,

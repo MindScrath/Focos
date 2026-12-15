@@ -76,8 +76,9 @@ UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单�
 
 ## `/proc` 统一视图与只读 `/proc/sys/*` 常量
 
-- `ProcFs` 统一提供 `/proc/sys/kernel/{pid_max,ngroups_max,tainted,shmmax,shmall,shmmni}` 与 `/proc/sys/fs/pipe-max-size` 只读常量（与内核实际 `SHM*` / `PIPE_MAX_SZ` 上限一致，写入返回 `-EROFS`）。
-- `/proc/{self,<pid>}/maps` 与 `/proc/{self,<pid>}/fd`（含 `/proc/{self,<pid>}/fd/<n>` 符号链接，支持普通文件/目录路径、`pipe:[ino]`、`socket:[ino]` 与 `anon_inode:[eventfd|timerfd|eventpoll|signalfd]`）全部归入 `ProcFs` + `ProcStateProvider` 原生 VFS 节点，移除 `syscall.rs` 对 `/proc/<pid>/fd/<n>` 的字符串路径劫持；权限统一复用 `check_proc_ptrace_read`（含 `dumpable` 检查与 `/proc/<pid>/fd` `0500` 属主 DAC），严格拒绝前导零/`+` 号等非规范数字路径名。
+- `ProcFs` 统一提供 `/proc/sys/kernel/{pid_max,ngroups_max,tainted,shmmax,shmall,shmmni}` 与 `/proc/sys/fs/{pipe-max-size,inotify/{max_queued_events,max_user_instances,max_user_watches}}` 只读常量（与内核实际 `SHM*` / `PIPE_MAX_SZ` / `INOTIFY_MAX_*` 上限一致，写入返回 `-EROFS`）。
+- `/proc/{self,<pid>}/maps`、`/proc/{self,<pid>}/fd`（含 `/proc/{self,<pid>}/fd/<n>` 符号链接，支持普通文件/目录路径、`pipe:[ino]`、`socket:[ino]` 与 `anon_inode:[eventfd|timerfd|eventpoll|signalfd]`、`anon_inode:inotify`）及 `/proc/{self,<pid>}/fdinfo/<n>`（含 `inotify` watch 行）全部归入 `ProcFs` + `ProcStateProvider` 原生 VFS 节点，移除 `syscall.rs` 对 `/proc/<pid>/fd/<n>` 的字符串路径劫持；权限统一复用 `check_proc_ptrace_read`（含 `dumpable` 检查与 `/proc/<pid>/{fd,fdinfo}` `0500` 属主 DAC），严格拒绝前导零/`+` 号等非规范数字路径名。
+- VFS 提供架构无关、`0 unsafe` 的 `InotifyHub` / `InotifyInstance` 与 `inotify_init1`/`inotify_add_watch`/`inotify_rm_watch`（支持 `IN_NONBLOCK`/`IN_CLOEXEC`、`IN_ALL_EVENTS`、`IN_ONLYDIR`/`IN_DONT_FOLLOW`/`IN_EXCL_UNLINK`/`IN_MASK_CREATE`/`IN_MASK_ADD`/`IN_ONESHOT`/`IN_ISDIR`/`IN_UNMOUNT`/`IN_Q_OVERFLOW`/`IN_IGNORED`、`FIONREAD`、`ppoll`/`epoll` 就绪通知与队尾去重合并）。
 
 ## 怎样验收
 
