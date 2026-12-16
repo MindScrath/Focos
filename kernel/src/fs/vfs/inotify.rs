@@ -56,8 +56,12 @@ pub const IN_ALL_EVENTS: u32 = IN_ACCESS
     | IN_DELETE_SELF
     | IN_MOVE_SELF;
 
-/// `inotify_add_watch` 允许传入的全部合法标志位掩码。
+/// `inotify_add_watch` 允许传入的全部合法标志位掩码（对齐 Linux `ALL_INOTIFY_BITS`）。
 pub const IN_ADD_WATCH_VALID: u32 = IN_ALL_EVENTS
+    | IN_UNMOUNT
+    | IN_Q_OVERFLOW
+    | IN_IGNORED
+    | IN_ISDIR
     | IN_ONLYDIR
     | IN_DONT_FOLLOW
     | IN_EXCL_UNLINK
@@ -196,7 +200,7 @@ impl InotifyInstance {
             let (_, ino) = entry.key;
             let _ = writeln!(
                 out,
-                "inotify wd:{:x} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0 fhandle-bytes:0 fhandle-type:0 f_handle:",
+                "inotify wd:{:x} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0",
                 wd, ino, entry.sdev, entry.mask
             );
         }
@@ -361,22 +365,22 @@ impl InotifyInstance {
         name: &str,
         is_dir: bool,
         unlinked_child: bool,
-    ) -> bool {
+    ) -> DeliverOutcome {
         let mut st = self.state.lock();
         let Some(&wd) = st.by_key.get(&key) else {
-            return false;
+            return DeliverOutcome::Stale;
         };
         let Some(&entry) = st.watches.get(&wd) else {
-            return false;
+            return DeliverOutcome::Stale;
         };
         if unlinked_child && (entry.mask & IN_EXCL_UNLINK != 0) {
-            return true;
+            return DeliverOutcome::Keep;
         }
         let forced = event_mask & (IN_UNMOUNT | IN_IGNORED) != 0;
         let is_delete_self = event_mask & IN_DELETE_SELF != 0;
         let matched = (event_mask & entry.mask & IN_ALL_EVENTS) != 0;
         if !forced && !matched && !is_delete_self {
-            return true;
+            return DeliverOutcome::Keep;
         }
         if forced || matched {
             let mut out_mask = event_mask;
@@ -409,10 +413,17 @@ impl InotifyInstance {
                     name: String::new(),
                 },
             );
-            return false;
+            return DeliverOutcome::AutoRemoved;
         }
-        true
+        DeliverOutcome::Keep
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeliverOutcome {
+    Keep,
+    Stale,
+    AutoRemoved,
 }
 
 impl Drop for InotifyInstance {
@@ -624,10 +635,16 @@ impl InotifyHub {
             }
             alive
         };
-        let mut drop_refs: Vec<(Weak<InotifyInstance>, u32)> = Vec::new();
+        let mut drop_refs: Vec<(Weak<InotifyInstance>, u32, bool)> = Vec::new();
         for inst in &targets {
-            if !inst.deliver(key, event_mask, cookie, name, is_dir, unlinked_child) {
-                drop_refs.push((Arc::downgrade(inst), inst.owner_uid));
+            match inst.deliver(key, event_mask, cookie, name, is_dir, unlinked_child) {
+                DeliverOutcome::Keep => {}
+                DeliverOutcome::Stale => {
+                    drop_refs.push((Arc::downgrade(inst), inst.owner_uid, false));
+                }
+                DeliverOutcome::AutoRemoved => {
+                    drop_refs.push((Arc::downgrade(inst), inst.owner_uid, true));
+                }
             }
         }
         if !drop_refs.is_empty() {
@@ -635,15 +652,17 @@ impl InotifyHub {
                 let mut map = self.watchers.lock();
                 if let Some(list) = map.get_mut(&key) {
                     list.retain(|w| {
-                        w.strong_count() > 0 && !drop_refs.iter().any(|(d, _)| w.ptr_eq(d))
+                        w.strong_count() > 0 && !drop_refs.iter().any(|(d, _, _)| w.ptr_eq(d))
                     });
                     if list.is_empty() {
                         map.remove(&key);
                     }
                 }
             }
-            for (_, uid) in drop_refs {
-                self.release_user_watches(uid, 1);
+            for (_, uid, removed) in drop_refs {
+                if removed {
+                    self.release_user_watches(uid, 1);
+                }
             }
         }
     }

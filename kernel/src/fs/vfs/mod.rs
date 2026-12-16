@@ -2029,6 +2029,7 @@ impl Vfs {
                 // Ext4 拒绝在尚有孤儿 inode 时卸载。此处仅剩绑定根本身持有引用。
                 mount.fs.reap_unlinked(mount.root_ino)?;
                 core.open_inodes.lock().remove(&key);
+                core.inotify.notify(key, IN_DELETE_SELF, 0, "", false);
                 reaped_root = true;
             }
             mount.fs.unmount()
@@ -3110,6 +3111,10 @@ impl Vfs {
                 .notify((fs_key, old_meta.ino), IN_MOVE_SELF, 0, "", is_dir);
         }
         if let Some((ino, requires_reap)) = replaced {
+            self.ns
+                .core
+                .inotify
+                .notify((fs_key, ino), IN_ATTRIB, 0, "", false);
             self.ns
                 .core
                 .handle_unlinked_inode(fs_key, ino, requires_reap, &old_parent.mount.fs)?;

@@ -13150,6 +13150,48 @@ fn check_inotify() {
     assert_eq!(&txt[..n as usize], b"16384\n");
     assert_eq!(call(NR_CLOSE, sys_fd as usize, 0, 0), 0);
 
+    // 实际读取 /proc/self/fdinfo/<ifd>，校验含 inotify wd/ignored_mask 且无空 f_handle 尾缀。
+    let mut fdinfo_path = [0u8; 32];
+    let prefix = b"/proc/self/fdinfo/";
+    fdinfo_path[..prefix.len()].copy_from_slice(prefix);
+    let mut p_len = prefix.len();
+    let mut v = ifd as usize;
+    let mut digits = [0u8; 10];
+    let mut d_len = 0;
+    if v == 0 {
+        digits[0] = b'0';
+        d_len = 1;
+    } else {
+        while v > 0 {
+            digits[d_len] = b'0' + (v % 10) as u8;
+            v /= 10;
+            d_len += 1;
+        }
+    }
+    for i in (0..d_len).rev() {
+        fdinfo_path[p_len] = digits[i];
+        p_len += 1;
+    }
+    fdinfo_path[p_len] = 0;
+    let info_fd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, fdinfo_path.as_ptr() as usize, 0, 0, 0, 0],
+    );
+    assert!(info_fd >= 0);
+    let mut info_buf = [0u8; 256];
+    let info_n = call(
+        NR_READ,
+        info_fd as usize,
+        info_buf.as_mut_ptr() as usize,
+        info_buf.len(),
+    );
+    assert!(info_n > 0);
+    let info_s = core::str::from_utf8(&info_buf[..info_n as usize]).unwrap();
+    assert!(info_s.contains("inotify wd:"));
+    assert!(info_s.contains("ignored_mask:0"));
+    assert!(!info_s.contains("f_handle:"));
+    assert_eq!(call(NR_CLOSE, info_fd as usize, 0, 0), 0);
+
     // 触发文件创建、写入、关闭、重命名、删除事件
     let f1 = c"/tmp/inotify_smoke/f1";
     let f2 = c"/tmp/inotify_smoke/f2";

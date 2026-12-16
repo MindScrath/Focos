@@ -76,6 +76,11 @@ impl Scheduler {
                     IN_ADD_WATCH_VALID, IN_DONT_FOLLOW, IN_MASK_ADD, IN_MASK_CREATE, IN_ONLYDIR,
                     MAY_READ, OpenFlags, encode_sdev,
                 };
+                let file = task.fds.get(a)?;
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let inst = file.inotify()?.clone();
                 let mask = c as u32;
                 // Linux 仅要求 mask 含任一已知 ALL_INOTIFY_BITS 位（含控制标志位），未知位忽略。
                 if (mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0)
@@ -84,11 +89,6 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 let clean_mask = mask & IN_ADD_WATCH_VALID;
-                let file = task.fds.get(a)?;
-                if file.is_path_only() {
-                    return Err(EBADF);
-                }
-                let inst = file.inotify()?.clone();
                 let raw = task.memory.borrow().string(b, 4096)?;
                 let path = task.path(-100isize as usize, &raw)?;
                 let mut open_flags = OpenFlags::PATH;
@@ -5190,11 +5190,11 @@ fn getdents(task: &Task, fd: usize, address: usize, count: usize) -> Result<usiz
         // linux_dirent64 头长 19，名字含 NUL，整个记录按 8 字节对齐。
         let len = (20 + entry.name.len()).next_multiple_of(8);
         if len > count - written {
-            return if written == 0 {
-                Err(EINVAL)
-            } else {
-                Ok(written)
-            };
+            if written == 0 {
+                return Err(EINVAL);
+            }
+            open.notify_access();
+            return Ok(written);
         }
         let mut bytes = io_buffer(len)?;
         bytes[..8].copy_from_slice(&entry.ino.to_le_bytes());
@@ -5220,6 +5220,9 @@ fn getdents(task: &Task, fd: usize, address: usize, count: usize) -> Result<usiz
         open.seek(SeekFrom::Start((index + 1) as u64))
             .map_err(FsError::to_errno)?;
         written += len;
+    }
+    if written > 0 {
+        open.notify_access();
     }
     Ok(written)
 }
