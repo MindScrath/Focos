@@ -2038,6 +2038,39 @@ fn inotify_tracks_create_modify_rename_delete_oneshot_and_unmount() {
     assert_ne!(cookies[0], 0);
     assert_eq!(cookies[0], cookies[1]);
 
+    // 对已存在普通文件带 O_TRUNC 打开时，应先投递 IN_OPEN 再投递 IN_MODIFY。
+    {
+        let _ = vfs
+            .open(
+                "/",
+                "/watch/trunc.txt",
+                OpenFlags::CREAT | OpenFlags::RDWR,
+                0o644,
+            )
+            .unwrap();
+    }
+    let _ = inst.read_events(&mut buf).unwrap();
+    {
+        let _ = vfs
+            .open(
+                "/",
+                "/watch/trunc.txt",
+                OpenFlags::WRONLY | OpenFlags::TRUNC,
+                0,
+            )
+            .unwrap();
+    }
+    let n_trunc = inst.read_events(&mut buf).unwrap();
+    let mut trunc_masks = alloc::vec::Vec::new();
+    let mut tpos = 0usize;
+    while tpos < n_trunc {
+        let mask = u32::from_le_bytes(buf[tpos + 4..tpos + 8].try_into().unwrap());
+        let name_len = u32::from_le_bytes(buf[tpos + 12..tpos + 16].try_into().unwrap()) as usize;
+        trunc_masks.push(mask);
+        tpos += InotifyEventHeader::SIZE + name_len;
+    }
+    assert_eq!(trunc_masks, alloc::vec![IN_OPEN, IN_MODIFY, IN_CLOSE_WRITE]);
+
     // IN_ONESHOT 触发一次后自动移除并追加 IN_IGNORED。
     vfs.mkdir("/", "/one", 0o755).unwrap();
     let one = vfs.open("/", "/one", OpenFlags::PATH, 0).unwrap();

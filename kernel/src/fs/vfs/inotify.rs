@@ -239,6 +239,30 @@ impl InotifyInstance {
         st.read_gen = st.read_gen.wrapping_add(1);
     }
 
+    /// 返回队首事件的编码字节数（队列为空时返回 `None`）。
+    pub fn next_event_len(&self) -> Option<usize> {
+        self.state
+            .lock()
+            .events
+            .front()
+            .map(QueuedEvent::encoded_len)
+    }
+
+    /// 弹出并编码单条队首 `inotify_event`；队列为空返回 `Ok(0)`，缓冲区不足返回 `InvalidInput` 且不丢弃事件。
+    pub fn pop_event(&self, dst: &mut [u8]) -> Result<usize, FsError> {
+        let mut st = self.state.lock();
+        let Some(front) = st.events.front() else {
+            return Ok(0);
+        };
+        let need = front.encoded_len();
+        if dst.len() < need {
+            return Err(FsError::InvalidInput);
+        }
+        let ev = st.events.pop_front().expect("checked front");
+        st.queued_bytes = st.queued_bytes.saturating_sub(need);
+        Ok(ev.write_into(&mut dst[..need]))
+    }
+
     /// 尝试从队列读取尽可能多的完整 `inotify_event`；
     /// - 队列为空返回 `Ok(0)`（调用方决定阻塞或 `EAGAIN`）；
     /// - 队首单条事件长度大于 `dst.len()` 时返回 `Err(FsError::InvalidInput)`（`-EINVAL`），不丢弃事件。

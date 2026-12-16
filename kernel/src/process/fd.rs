@@ -1161,15 +1161,15 @@ impl OpenFile {
         }
     }
 
-    pub fn proc_fdinfo(&self) -> alloc::string::String {
+    pub fn proc_fdinfo(&self, cloexec: bool) -> alloc::string::String {
         use core::fmt::Write;
         let pos = self.node().map_or(0, |n| n.offset());
         let ino = self.metadata().map_or(0, |m| m.ino);
+        let flags = self.flags() | if cloexec { CLOEXEC } else { 0 };
         let mut out = alloc::string::String::new();
         let _ = writeln!(
             out,
-            "pos:\t{pos}\nflags:\t0{:o}\nmnt_id:\t0\nino:\t{ino}",
-            self.flags()
+            "pos:\t{pos}\nflags:\t0{flags:o}\nmnt_id:\t0\nino:\t{ino}",
         );
         if let Kind::Inotify(inst) = &self.kind {
             out.push_str(&inst.fdinfo_lines());
@@ -1856,11 +1856,10 @@ impl Fds {
     }
 
     pub fn proc_fdinfo(&self, fd: usize) -> Option<alloc::string::String> {
-        self.table
-            .borrow()
-            .get_ref(fd)
-            .ok()
-            .map(|f| f.proc_fdinfo())
+        let table = self.table.borrow();
+        let file = table.get_ref(fd).ok()?;
+        let cloexec = table.is_cloexec(fd).unwrap_or(false);
+        Some(file.proc_fdinfo(cloexec))
     }
 
     /// 返回指定 fd 对应的 VFS `OpenFileDescription`（`Some(Ok(desc))`）或非 VFS 对象标记（`Some(Err(()))`）。

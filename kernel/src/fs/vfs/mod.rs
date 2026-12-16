@@ -2202,6 +2202,7 @@ impl Vfs {
         if !path_only {
             resolved.mount.fs.on_open(resolved.meta.ino, flags)?;
         }
+        let mut truncated_existing = false;
         if flags.contains(OpenFlags::TRUNC)
             && writable
             && resolved.meta.kind == NodeKind::RegularFile
@@ -2213,17 +2214,7 @@ impl Vfs {
                     resolved.meta.kind,
                     creds,
                 )?;
-                let parent = resolved
-                    .parent_ino
-                    .and_then(|p| leaf_name_from_path(&resolved.abs_path).map(|n| (p, n)));
-                self.ns.core.notify_inode_and_parent(
-                    resolved.mount.fs_key,
-                    resolved.meta.ino,
-                    parent,
-                    IN_MODIFY,
-                    0,
-                    false,
-                );
+                truncated_existing = true;
             }
         }
         if created
@@ -2239,7 +2230,11 @@ impl Vfs {
             );
         }
 
-        Ok(self.finish_open(resolved, flags))
+        let desc = self.finish_open(resolved, flags);
+        if truncated_existing {
+            desc.notify_modify();
+        }
+        Ok(desc)
     }
 
     /// 专供 `truncate(2)` 使用：按写权限打开目标但不触发 `IN_OPEN`/`IN_CLOSE_WRITE`，

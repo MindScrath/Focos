@@ -4574,19 +4574,41 @@ impl FdRead {
 
     fn advance_inotify(&mut self, task: &mut Task, nonblocking: bool) -> Result<Option<usize>> {
         let inst = self.file.inotify()?;
-        if !inst.has_events() {
-            return if nonblocking { Err(EAGAIN) } else { Ok(None) };
+        let mut done = 0usize;
+        while let Some(need) = inst.next_event_len() {
+            if need > self.total - done {
+                return if done > 0 {
+                    Ok(Some(done))
+                } else {
+                    Err(EINVAL)
+                };
+            }
+            if let Err(e) = check_iovecs_slice(&task.memory.borrow(), &self.vectors, done, need) {
+                return if done > 0 { Ok(Some(done)) } else { Err(e) };
+            }
+            let mut buf = io_buffer(need)?;
+            let n = match inst.pop_event(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => {
+                    return if done > 0 {
+                        Ok(Some(done))
+                    } else {
+                        Err(err.to_errno())
+                    };
+                }
+            };
+            write_iovecs_slice(&task.memory.borrow(), &self.vectors, done, &buf[..n])?;
+            done += n;
+            self.progress += n;
         }
-        let cap = self.total.min(inst.queued_bytes()).min(64 * 1024);
-        let mut buf = io_buffer(cap)?;
-        let n = match inst.read_events(&mut buf) {
-            Ok(0) => return if nonblocking { Err(EAGAIN) } else { Ok(None) },
-            Ok(n) => n,
-            Err(err) => return Err(err.to_errno()),
-        };
-        write_iovecs_slice(&task.memory.borrow(), &self.vectors, 0, &buf[..n])?;
-        self.progress += n;
-        Ok(Some(n))
+        if done > 0 {
+            Ok(Some(done))
+        } else if nonblocking {
+            Err(EAGAIN)
+        } else {
+            Ok(None)
+        }
     }
 }
 
