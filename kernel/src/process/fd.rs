@@ -1103,9 +1103,13 @@ impl OpenFile {
     }
 
     /// 返回 `/proc/<pid>/fd/<n>` 符号链接目标字符串（真实路径、`pipe:[ino]`、`socket:[ino]` 或 `anon_inode:[...]`）。
-    pub fn proc_fd_target(&self) -> alloc::string::String {
+    pub fn proc_fd_target(
+        &self,
+        ns: &crate::fs::MountNamespace,
+        root: Option<&OpenFileDescription>,
+    ) -> alloc::string::String {
         match &self.kind {
-            Kind::Node(f) | Kind::PathOnly(f) => alloc::string::String::from(f.path_hint()),
+            Kind::Node(f) | Kind::PathOnly(f) => f.path_relative_to(ns, root),
             Kind::ReadPipe(p)
             | Kind::WritePipe(p)
             | Kind::NonVfsPath(NonVfsObj::ReadPipe(p) | NonVfsObj::WritePipe(p)) => {
@@ -1781,12 +1785,17 @@ impl Fds {
         self.table.borrow().open_fds()
     }
 
-    pub fn proc_fd_target(&self, fd: usize) -> Option<alloc::string::String> {
+    pub fn proc_fd_target(
+        &self,
+        fd: usize,
+        ns: &crate::fs::MountNamespace,
+        root: Option<&OpenFileDescription>,
+    ) -> Option<alloc::string::String> {
         self.table
             .borrow()
             .get_ref(fd)
             .ok()
-            .map(|f| f.proc_fd_target())
+            .map(|f| f.proc_fd_target(ns, root))
     }
 
     /// 返回指定 fd 对应的 VFS `OpenFileDescription`（`Some(Ok(desc))`）或非 VFS 对象标记（`Some(Err(()))`）。
@@ -2143,11 +2152,11 @@ impl Fds {
             return Err(EOPNOTSUPP);
         }
         let path_only = flags & O_PATH != 0;
-        if for_magic_link {
+        if for_magic_link && !path_only {
             if flags & CREAT != 0 && flags & EXCL != 0 {
                 return Err(EEXIST);
             }
-            if !path_only && flags & NOFOLLOW != 0 {
+            if flags & NOFOLLOW != 0 {
                 return Err(ELOOP);
             }
         }
@@ -2161,23 +2170,32 @@ impl Fds {
                 _ => return Err(EINVAL),
             }
         };
-        for (bit, opt) in [
-            (TRUNC, OpenFlags::TRUNC),
-            (APPEND, OpenFlags::APPEND),
-            (DIRECTORY, OpenFlags::DIRECTORY),
-        ] {
-            if flags & bit != 0 {
-                options |= opt;
+        if path_only {
+            if flags & DIRECTORY != 0 {
+                options |= OpenFlags::DIRECTORY;
             }
-        }
-        if !for_magic_link {
+            if !for_magic_link && flags & NOFOLLOW != 0 {
+                options |= OpenFlags::NOFOLLOW;
+            }
+        } else {
             for (bit, opt) in [
-                (CREAT, OpenFlags::CREAT),
-                (EXCL, OpenFlags::EXCL),
-                (NOFOLLOW, OpenFlags::NOFOLLOW),
+                (TRUNC, OpenFlags::TRUNC),
+                (APPEND, OpenFlags::APPEND),
+                (DIRECTORY, OpenFlags::DIRECTORY),
             ] {
                 if flags & bit != 0 {
                     options |= opt;
+                }
+            }
+            if !for_magic_link {
+                for (bit, opt) in [
+                    (CREAT, OpenFlags::CREAT),
+                    (EXCL, OpenFlags::EXCL),
+                    (NOFOLLOW, OpenFlags::NOFOLLOW),
+                ] {
+                    if flags & bit != 0 {
+                        options |= opt;
+                    }
                 }
             }
         }

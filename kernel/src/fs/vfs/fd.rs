@@ -128,20 +128,28 @@ impl OpenFileDescription {
         self.directory_path_locked(ns, Some(root))
     }
 
-    /// 相对于可选 `chroot` 根目录重建文件或目录的可显示路径（供 `/proc/*/exe` 等使用）。
+    /// 相对于可选 `chroot` 根目录重建文件或目录的可显示路径（供 `/proc/*/{exe,fd/*}` 使用，不附加 `(unreachable)` 前缀）。
     pub fn path_relative_to(
         &self,
         ns: &MountNamespace,
         root: Option<&OpenFileDescription>,
     ) -> String {
+        if !self.belongs_to(ns) {
+            return self.path_hint().into();
+        }
+        // `ProcFs::read_symlink` 在 `Vfs::readlink_as` 持锁期间重入此路径，用 `try_lock` 避免自死锁。
+        let _origin = self.mount.namespace.upgrade();
+        let _root_origin = root.and_then(|r| r.mount.namespace.upgrade());
+        let _op = self.core.op_lock.try_lock();
         if self.kind == NodeKind::Directory
-            && let Ok(path) = self.directory_path_relative_to(ns, root)
+            && let Ok(path) = self.directory_path_locked(ns, root)
         {
-            return path;
+            return path.strip_prefix("(unreachable)").unwrap_or(&path).into();
         }
         let full = self.path_hint();
         if let Some(root) = root
-            && let Ok(root_path) = root.directory_path(ns)
+            && root.belongs_to(ns)
+            && let Ok(root_path) = root.directory_path_locked(ns, None)
             && root_path != "/"
             && !root_path.starts_with("(unreachable)")
         {
@@ -164,6 +172,9 @@ impl OpenFileDescription {
     ) -> Result<String, FsError> {
         if self.kind != NodeKind::Directory {
             return Err(FsError::NotADirectory);
+        }
+        if self.core.is_pending_reap(self.mount.fs_key, self.ino) {
+            return Err(FsError::NotFound);
         }
         let origin = self.mount.active_namespace();
         let ns = if self.belongs_to(ns) {

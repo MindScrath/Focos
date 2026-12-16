@@ -811,6 +811,13 @@ impl SharedVfsCore {
         }
     }
 
+    pub(super) fn is_pending_reap(&self, fs_key: FsKey, ino: u64) -> bool {
+        self.open_inodes
+            .lock()
+            .get(&(fs_key, ino))
+            .is_some_and(|state| state.pending_reap)
+    }
+
     fn acquire_open_inode(&self, fs_key: FsKey, ino: u64) {
         let mut map = self.open_inodes.lock();
         let state = map.entry((fs_key, ino)).or_default();

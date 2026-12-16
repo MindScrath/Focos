@@ -1046,7 +1046,10 @@ impl Scheduler {
             nr::OPENAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 let creds = task.fs_creds();
-                if let Some(target) = self.proc_exe_target(task, &path)? {
+                const O_NOFOLLOW: usize = 0x20000;
+                let open_symlink_itself =
+                    c & (super::fd::O_PATH | O_NOFOLLOW) == (super::fd::O_PATH | O_NOFOLLOW);
+                if !open_symlink_itself && let Some(target) = self.proc_exe_target(task, &path)? {
                     let exe_file = target.exe_file.clone();
                     task.fds
                         .open_description_as(&volume, &exe_file, c, &creds)?

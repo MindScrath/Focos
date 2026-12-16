@@ -2025,27 +2025,60 @@ fn chroot_bounds_absolute_paths_symlinks_dotdot_and_getcwd() {
         "/sub"
     );
 
-    // chroot 根目录之上叠挂子挂载时，从子挂载根解析 `..` 必须停留在 chroot 顶层挂载，不能逃逸到宿主机。
+    // chroot 根目录之上叠挂子挂载时，从顶层子挂载目录解析 `..` 经挂载回退抵达 `self.root` 后必须停止，不能逃逸到宿主机。
     let overlay = tmpfs(2);
     vfs.mount("/jail", overlay).unwrap();
-    let overlay_file = jailed
+    let overlay_file = vfs
         .open(
             "/",
-            "/on_overlay",
+            "/jail/on_overlay",
             OpenFlags::CREAT | OpenFlags::WRONLY,
             0o644,
         )
         .unwrap();
     overlay_file.write(b"ov").unwrap();
     drop(overlay_file);
-    assert!(jailed.stat("/", "/../on_overlay", false).is_ok());
-    assert!(jailed.stat("/", "/../../on_overlay", false).is_ok());
+    let overlay_dir = vfs
+        .open("/", "/jail", OpenFlags::PATH | OpenFlags::DIRECTORY, 0)
+        .unwrap();
+    // 从顶层 overlay 目录经 `..` 回退：应命中 `is_chroot_root` 并停留在顶层 `overlay` 挂载，而不逃逸到 `/outside/secret`。
+    assert!(
+        jailed
+            .stat(super::PathBase::Dir(&overlay_dir), "../on_overlay", false)
+            .is_ok()
+    );
+    assert!(
+        jailed
+            .stat(
+                super::PathBase::Dir(&overlay_dir),
+                "../../on_overlay",
+                false
+            )
+            .is_ok()
+    );
     assert_eq!(
-        jailed.stat("/", "/../outside/secret", false).err(),
+        jailed
+            .stat(
+                super::PathBase::Dir(&overlay_dir),
+                "../outside/secret",
+                false
+            )
+            .err(),
         Some(FsError::NotFound)
     );
     assert_eq!(
-        jailed.stat("/", "/../../outside/secret", false).err(),
+        jailed
+            .stat(
+                super::PathBase::Dir(&overlay_dir),
+                "../../outside/secret",
+                false
+            )
+            .err(),
+        Some(FsError::NotFound)
+    );
+    assert!(jailed.stat("/", "/../inside", false).is_ok());
+    assert_eq!(
+        jailed.stat("/", "/../outside/secret", false).err(),
         Some(FsError::NotFound)
     );
 }

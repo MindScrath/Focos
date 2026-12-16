@@ -539,6 +539,7 @@ const PROC_SHMMAX_INO: u64 = 20;
 const PROC_SHMALL_INO: u64 = 21;
 const PROC_SHMMNI_INO: u64 = 22;
 const PROC_SELF_PAGEMAP_INO: u64 = 23;
+const PROC_SELF_EXE_INO: u64 = 24;
 pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
 /// 若 `ino` 是 `ProcFs` 中的 `/proc/<pid>` 目录 inode，返回对应的 TGID。
@@ -557,6 +558,7 @@ const PROC_PID_MOUNTS_BASE: u64 = 0x40000;
 const PROC_PID_MAPS_BASE: u64 = 0x50000;
 const PROC_PID_FD_BASE: u64 = 0x60000;
 const PROC_PID_PAGEMAP_BASE: u64 = 0x70000;
+const PROC_PID_EXE_BASE: u64 = 0x80000;
 const PROC_FD_LINK_TAG: u64 = 1u64 << 48;
 const PROC_FD_LINK_MAX_FD: usize = 0x00ff_ffff;
 const PROC_PID_LIMIT: u64 = 32768;
@@ -658,6 +660,9 @@ pub trait ProcStateProvider: Send + Sync {
     }
     /// 返回 `/proc/{self,<pid>}/fd/<fd>` 符号链接目标（按 ptrace-read 规则校验权限）。
     fn pid_fd_target(&self, _pid: Option<u64>, _fd: usize) -> Result<String, FsError> {
+        Err(FsError::NotFound)
+    }
+    fn pid_exe_target(&self, _pid: Option<u64>) -> Result<String, FsError> {
         Err(FsError::NotFound)
     }
     /// 跟随 `/proc/{self,<pid>}/fd/<fd>` 魔法链接时返回底层 VFS 打开文件描述或非 VFS 对象标记。
@@ -935,6 +940,26 @@ impl Filesystem for ProcFs {
             }
             return Ok(meta);
         }
+        if ino == PROC_SELF_EXE_INO {
+            let mut meta = Self::proc_meta(ino, NodeKind::Symlink, 0o120777, 0);
+            if let Some((uid, gid)) = self.provider.pid_fd_owner(None) {
+                meta.uid = uid;
+                meta.gid = gid;
+            }
+            return Ok(meta);
+        }
+        if (PROC_PID_EXE_BASE + 1..=PROC_PID_EXE_BASE + PROC_PID_LIMIT).contains(&ino) {
+            let pid = ino - PROC_PID_EXE_BASE;
+            if !self.provider.pid_exists(pid) {
+                return Err(FsError::NotFound);
+            }
+            let mut meta = Self::proc_meta(ino, NodeKind::Symlink, 0o120777, 0);
+            if let Some((uid, gid)) = self.provider.pid_fd_owner(Some(pid)) {
+                meta.uid = uid;
+                meta.gid = gid;
+            }
+            return Ok(meta);
+        }
         if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&ino)
             && !self.provider.pid_exists(ino - PROC_PID_DIR_BASE)
         {
@@ -1033,6 +1058,11 @@ impl Filesystem for ProcFs {
                     Err(err) => Err(err),
                 };
             }
+            (PROC_SELF_INO, "exe") => self
+                .provider
+                .current_pid()
+                .filter(|&p| (1..=PROC_PID_LIMIT).contains(&p))
+                .map_or(PROC_SELF_EXE_INO, |p| PROC_PID_EXE_BASE + p),
             (PROC_SELF_INO, "fd") => self
                 .provider
                 .current_pid()
@@ -1106,6 +1136,11 @@ impl Filesystem for ProcFs {
                     Err(FsError::NotFound) => Ok(None),
                     Err(err) => Err(err),
                 };
+            }
+            (p, "exe")
+                if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                PROC_PID_EXE_BASE + (p - PROC_PID_DIR_BASE)
             }
             (p, "fd")
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
@@ -1318,6 +1353,12 @@ impl Filesystem for ProcFs {
             && let Some(pid) = self.provider.current_pid()
         {
             return Ok(format!("{pid}"));
+        }
+        if ino == PROC_SELF_EXE_INO {
+            return self.provider.pid_exe_target(None);
+        }
+        if (PROC_PID_EXE_BASE + 1..=PROC_PID_EXE_BASE + PROC_PID_LIMIT).contains(&ino) {
+            return self.provider.pid_exe_target(Some(ino - PROC_PID_EXE_BASE));
         }
         let Some((pid, fd)) = Self::decode_fd_link_ino(ino) else {
             return Err(FsError::InvalidInput);

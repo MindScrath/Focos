@@ -218,7 +218,28 @@ pub fn pid_fd_target(pid: Option<u64>, fd: usize) -> Result<String, FsError> {
         let target = scheduler
             .check_proc_ptrace_read(caller, target_tgid)
             .map_err(map_ptrace_err)?;
-        target.fds.proc_fd_target(fd).ok_or(FsError::NotFound)
+        let root = caller.fs_context.borrow().root.clone();
+        target
+            .fds
+            .proc_fd_target(fd, &caller.mount_ns, root.as_deref())
+            .ok_or(FsError::NotFound)
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
+pub fn pid_exe_target(pid: Option<u64>) -> Result<String, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = scheduler
+            .check_proc_ptrace_read(caller, target_tgid)
+            .map_err(map_ptrace_err)?;
+        let root = caller.fs_context.borrow().root.clone();
+        Ok(target
+            .exe_file
+            .path_relative_to(&caller.mount_ns, root.as_deref()))
     })
     .unwrap_or(Err(FsError::NotFound))
 }
