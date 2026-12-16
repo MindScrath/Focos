@@ -325,7 +325,8 @@ impl Scheduler {
                 let new_uts_ns = a & abi::CLONE_NEWUTS != 0;
                 let new_ipc_ns = a & abi::CLONE_NEWIPC != 0;
                 let new_net_ns = a & abi::CLONE_NEWNET != 0;
-                if (new_mount_ns || new_uts_ns || new_ipc_ns || new_net_ns) && task.creds.euid != 0
+                if (new_mount_ns || new_uts_ns || new_ipc_ns || new_net_ns)
+                    && task.creds.cap_effective & abi::CAP_SYS_ADMIN == 0
                 {
                     return Err(EPERM);
                 }
@@ -2014,7 +2015,7 @@ impl Scheduler {
                 0
             }
             nr::SETHOSTNAME | nr::SETDOMAINNAME => {
-                if task.creds.euid != 0 {
+                if task.creds.cap_effective & abi::CAP_SYS_ADMIN == 0 {
                     return Err(EPERM);
                 }
                 let len = b as isize;

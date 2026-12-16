@@ -1201,7 +1201,9 @@ impl Scheduler {
         {
             return Err(EINVAL);
         }
-        if (new_mount_ns || new_uts_ns || new_ipc_ns || new_net_ns) && task.creds.euid != 0 {
+        if (new_mount_ns || new_uts_ns || new_ipc_ns || new_net_ns)
+            && task.creds.cap_effective & abi::CAP_SYS_ADMIN == 0
+        {
             return Err(EPERM);
         }
         if task.creds.uid != 0 && task.creds.euid != 0 {
