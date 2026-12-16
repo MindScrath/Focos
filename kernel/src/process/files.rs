@@ -1,5 +1,5 @@
 //! 进程和 ELF 加载器共用同一 VFS。
-use super::{Creds, error::*, filemap::FileMappings, shm::ShmTable};
+use super::{Creds, error::*, filemap::FileMappings};
 use crate::fs::{
     FsCreds, FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, PathBase, Vfs,
 };
@@ -220,7 +220,6 @@ pub(super) struct BootVolume {
 #[derive(Clone, Default)]
 pub(super) struct ProcessFiles {
     pub(super) mappings: Rc<FileMappings>,
-    pub(super) shm: Rc<ShmTable>,
     pub(super) locks: Rc<FileLocks>,
     pub(super) flocks: Rc<FlockTable>,
 }
