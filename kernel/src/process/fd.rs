@@ -750,6 +750,7 @@ enum NonVfsObj {
     Epoll(Rc<RefCell<Epoll>>),
     SignalFd(Rc<RefCell<SignalFd>>),
     PidFd(Rc<PidFdState>),
+    Inotify(Arc<crate::fs::vfs::InotifyInstance>),
 }
 
 enum Kind {
@@ -771,6 +772,7 @@ enum Kind {
     Epoll(Rc<RefCell<Epoll>>),
     SignalFd(Rc<RefCell<SignalFd>>),
     PidFd(Rc<PidFdState>),
+    Inotify(Arc<crate::fs::vfs::InotifyInstance>),
 }
 
 pub struct OpenFile {
@@ -779,6 +781,7 @@ pub struct OpenFile {
     mode: u16,
     flags: Cell<usize>,
     flock: RefCell<Option<(Rc<super::files::FlockTable>, super::files::FlockKey)>>,
+    opener: RefCell<Option<super::OpenerCreds>>,
 }
 
 impl Drop for OpenFile {
@@ -834,7 +837,8 @@ impl OpenFile {
             | Kind::SocketPair { .. }
             | Kind::Socket { .. }
             | Kind::TimerFd(_)
-            | Kind::SignalFd(_) => true,
+            | Kind::SignalFd(_)
+            | Kind::Inotify(_) => true,
             Kind::EventFd(_) => matches!(self.flags() & 3, 0 | 2),
             Kind::WritePipe(_)
             | Kind::PathOnly(_)
@@ -854,7 +858,8 @@ impl OpenFile {
             | Kind::TimerFd(_)
             | Kind::SignalFd(_)
             | Kind::Epoll(_)
-            | Kind::PidFd(_) => false,
+            | Kind::PidFd(_)
+            | Kind::Inotify(_) => false,
         }
     }
     pub fn socket(&self) -> Result<&Rc<crate::net::Socket>> {
@@ -881,6 +886,7 @@ impl OpenFile {
             Kind::NonVfsPath(NonVfsObj::EventFd { read, write, .. }) => (*read, *write),
             Kind::TimerFd(_) | Kind::NonVfsPath(NonVfsObj::TimerFd(_)) => (true, false),
             Kind::SignalFd(_) | Kind::NonVfsPath(NonVfsObj::SignalFd(_)) => (true, false),
+            Kind::Inotify(_) | Kind::NonVfsPath(NonVfsObj::Inotify(_)) => (true, false),
             Kind::Epoll(_)
             | Kind::NonVfsPath(NonVfsObj::Epoll(_))
             | Kind::PidFd(_)
@@ -930,6 +936,7 @@ impl OpenFile {
             Kind::Epoll(e) => NonVfsObj::Epoll(e.clone()),
             Kind::SignalFd(s) => NonVfsObj::SignalFd(s.clone()),
             Kind::PidFd(p) => NonVfsObj::PidFd(p.clone()),
+            Kind::Inotify(i) => NonVfsObj::Inotify(i.clone()),
             Kind::NonVfsPath(o) => o.clone(),
             Kind::Node(_) | Kind::PathOnly(_) => return Err(ENOENT),
         };
@@ -976,7 +983,8 @@ impl OpenFile {
             | NonVfsObj::TimerFd(_)
             | NonVfsObj::Epoll(_)
             | NonVfsObj::SignalFd(_)
-            | NonVfsObj::PidFd(_) => Err(EACCES),
+            | NonVfsObj::PidFd(_)
+            | NonVfsObj::Inotify(_) => Err(EACCES),
         }
     }
     pub fn is_eventfd(&self) -> bool {
@@ -988,6 +996,9 @@ impl OpenFile {
     pub fn is_signalfd(&self) -> bool {
         matches!(self.kind, Kind::SignalFd(_))
     }
+    pub fn is_inotify(&self) -> bool {
+        matches!(self.kind, Kind::Inotify(_))
+    }
     pub fn is_anon_fd(&self) -> bool {
         matches!(
             self.kind,
@@ -996,6 +1007,7 @@ impl OpenFile {
                 | Kind::Epoll(_)
                 | Kind::SignalFd(_)
                 | Kind::PidFd(_)
+                | Kind::Inotify(_)
         )
     }
     pub fn is_epoll_supported(&self) -> bool {
@@ -1016,7 +1028,8 @@ impl OpenFile {
             | Kind::TimerFd(_)
             | Kind::Epoll(_)
             | Kind::SignalFd(_)
-            | Kind::PidFd(_) => true,
+            | Kind::PidFd(_)
+            | Kind::Inotify(_) => true,
         }
     }
     pub fn check_io_request(&self, write: bool, len: usize) -> Result<()> {
@@ -1039,6 +1052,11 @@ impl OpenFile {
                     return Err(EINVAL);
                 }
             }
+            Kind::Inotify(_) => {
+                if write {
+                    return Err(EINVAL);
+                }
+            }
             Kind::Epoll(_) | Kind::PidFd(_) => return Err(EINVAL),
             Kind::PathOnly(_) | Kind::NonVfsPath(_) => return Err(EBADF),
             Kind::ReadPipe(_) if write => return Err(EBADF),
@@ -1046,6 +1064,12 @@ impl OpenFile {
             _ => {}
         }
         Ok(())
+    }
+    pub fn inotify(&self) -> Result<&Arc<crate::fs::vfs::InotifyInstance>> {
+        match &self.kind {
+            Kind::Inotify(i) => Ok(i),
+            _ => Err(EINVAL),
+        }
     }
     pub fn timerfd(&self) -> Result<&Rc<RefCell<TimerFd>>> {
         match &self.kind {
@@ -1132,7 +1156,26 @@ impl OpenFile {
             Kind::PidFd(_) | Kind::NonVfsPath(NonVfsObj::PidFd(_)) => {
                 alloc::string::String::from("anon_inode:[pidfd]")
             }
+            Kind::Inotify(_) | Kind::NonVfsPath(NonVfsObj::Inotify(_)) => {
+                alloc::string::String::from("anon_inode:inotify")
+            }
         }
+    }
+
+    pub fn proc_fdinfo(&self, cloexec: bool) -> alloc::string::String {
+        use core::fmt::Write;
+        let pos = self.node().map_or(0, |n| n.offset());
+        let ino = self.metadata().map_or(0, |m| m.ino);
+        let flags = self.flags() | if cloexec { CLOEXEC } else { 0 };
+        let mut out = alloc::string::String::new();
+        let _ = writeln!(
+            out,
+            "pos:\t{pos}\nflags:\t0{flags:o}\nmnt_id:\t0\nino:\t{ino}",
+        );
+        if let Kind::Inotify(inst) = &self.kind {
+            out.push_str(&inst.fdinfo_lines());
+        }
+        out
     }
     pub fn pipe_space(&self) -> Option<Result<usize>> {
         let pipe = match &self.kind {
@@ -1186,6 +1229,7 @@ impl OpenFile {
             }
             Kind::SignalFd(sfd) => (sig.1.wrapping_add(sfd.borrow().mask_gen), 0),
             Kind::PidFd(pfd) => (pfd.read_gen.get(), 0),
+            Kind::Inotify(inst) => (inst.read_gen(), 0),
             Kind::Epoll(ep) => ep.borrow().aggregate_event_gens(depth, sig),
             _ => (0, 0),
         }
@@ -1270,6 +1314,13 @@ impl OpenFile {
                     0
                 }
             }
+            Kind::Inotify(inst) => {
+                if inst.has_events() {
+                    read
+                } else {
+                    0
+                }
+            }
             Kind::Epoll(ep) => {
                 if ep.borrow().has_ready(depth, sig) {
                     read
@@ -1288,7 +1339,14 @@ impl OpenFile {
             mode,
             flags: Cell::new(flags),
             flock: RefCell::new(None),
+            opener: RefCell::new(None),
         })
+    }
+    pub(super) fn set_opener(&self, opener: super::OpenerCreds) {
+        *self.opener.borrow_mut() = Some(opener);
+    }
+    pub(super) fn opener(&self) -> Option<super::OpenerCreds> {
+        self.opener.borrow().clone()
     }
     pub fn ofd_id(&self) -> u64 {
         self.ofd_id
@@ -1309,6 +1367,7 @@ impl OpenFile {
             Kind::Epoll(e) => Ok(FlockKey::NonVfs(6, e.borrow().ino)),
             Kind::SignalFd(s) => Ok(FlockKey::NonVfs(7, s.borrow().ino)),
             Kind::PidFd(p) => Ok(FlockKey::NonVfs(8, p.ino)),
+            Kind::Inotify(i) => Ok(FlockKey::NonVfs(9, i.ino())),
         }
     }
     pub(super) fn set_flock_owner(
@@ -1447,6 +1506,7 @@ impl OpenFile {
                 t.canceled || t.expirations > 0
             }
             Kind::PidFd(p) => p.exited.get(),
+            Kind::Inotify(inst) => inst.has_events(),
             _ => true,
         }
     }
@@ -1532,6 +1592,11 @@ impl OpenFile {
                 dst[..8].copy_from_slice(&count.to_le_bytes());
                 Ok(8)
             }
+            Kind::Inotify(inst) => match inst.read_events(dst) {
+                Ok(0) => Err(EAGAIN),
+                Ok(n) => Ok(n),
+                Err(err) => Err(err.to_errno()),
+            },
             Kind::Epoll(_) => Err(EINVAL),
             _ => Err(EBADF),
         }
@@ -1583,7 +1648,11 @@ impl OpenFile {
                 e.read_gen = e.read_gen.wrapping_add(1);
                 Ok(8)
             }
-            Kind::TimerFd(_) | Kind::Epoll(_) | Kind::SignalFd(_) | Kind::PidFd(_) => Err(EINVAL),
+            Kind::TimerFd(_)
+            | Kind::Epoll(_)
+            | Kind::SignalFd(_)
+            | Kind::PidFd(_)
+            | Kind::Inotify(_) => Err(EINVAL),
             _ => Err(EBADF),
         }
     }
@@ -1657,12 +1726,14 @@ impl OpenFile {
             | Kind::Epoll(_)
             | Kind::SignalFd(_)
             | Kind::PidFd(_)
+            | Kind::Inotify(_)
             | Kind::NonVfsPath(
                 NonVfsObj::EventFd { .. }
                 | NonVfsObj::TimerFd(_)
                 | NonVfsObj::Epoll(_)
                 | NonVfsObj::SignalFd(_)
-                | NonVfsObj::PidFd(_),
+                | NonVfsObj::PidFd(_)
+                | NonVfsObj::Inotify(_),
             ) => Ok(FsStats::pseudo(0x0904_1934, 9, false)),
         }
     }
@@ -1695,6 +1766,9 @@ impl OpenFile {
             }
             Kind::PidFd(p) | Kind::NonVfsPath(NonVfsObj::PidFd(p)) => {
                 (9, p.ino, NodeKind::CharDevice)
+            }
+            Kind::Inotify(i) | Kind::NonVfsPath(NonVfsObj::Inotify(i)) => {
+                (9, i.ino(), NodeKind::CharDevice)
             }
         };
         Ok(Metadata {
@@ -1787,6 +1861,13 @@ impl Fds {
             .get_ref(fd)
             .ok()
             .map(|f| f.proc_fd_target())
+    }
+
+    pub fn proc_fdinfo(&self, fd: usize) -> Option<alloc::string::String> {
+        let table = self.table.borrow();
+        let file = table.get_ref(fd).ok()?;
+        let cloexec = table.is_cloexec(fd).unwrap_or(false);
+        Some(file.proc_fdinfo(cloexec))
     }
 
     /// 返回指定 fd 对应的 VFS `OpenFileDescription`（`Some(Ok(desc))`）或非 VFS 对象标记（`Some(Err(()))`）。
@@ -2026,6 +2107,23 @@ impl Fds {
 
     pub fn install_cloexec(&mut self, file: Rc<OpenFile>) -> Result<usize> {
         self.add(file, 0, true)
+    }
+
+    pub fn inotify(
+        &mut self,
+        hub: &Arc<crate::fs::InotifyHub>,
+        owner_uid: u32,
+        flags: usize,
+    ) -> Result<usize> {
+        if flags & !(NONBLOCK | CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let inst = hub.create_instance(owner_uid).map_err(FsError::to_errno)?;
+        self.add(
+            OpenFile::new(Kind::Inotify(inst), 0o600, flags & NONBLOCK),
+            0,
+            flags & CLOEXEC != 0,
+        )
     }
 
     pub fn pipe(&mut self, flags: usize) -> Result<[i32; 2]> {

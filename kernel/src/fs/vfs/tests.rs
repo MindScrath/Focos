@@ -1954,6 +1954,174 @@ fn devfs_device_numbers_come_from_real_lookup() {
 }
 
 #[test]
+fn inotify_tracks_create_modify_rename_delete_oneshot_and_unmount() {
+    use super::{
+        Filesystem, IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF,
+        IN_IGNORED, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM,
+        IN_MOVED_TO, IN_ONESHOT, IN_OPEN, IN_UNMOUNT, InotifyEventHeader, encode_sdev,
+    };
+
+    let root_fs = tmpfs(1);
+    let vfs = Vfs::new(root_fs.clone());
+    vfs.mkdir("/", "/watch", 0o755).unwrap();
+    let dir = vfs.open("/", "/watch", OpenFlags::PATH, 0).unwrap();
+    let dir_sdev = encode_sdev(dir.stat().unwrap().dev);
+    let hub = vfs.inotify_hub();
+    let inst = hub.create_instance(0).unwrap();
+
+    let wd = hub
+        .add_watch(&inst, dir.identity(), dir_sdev, IN_ALL_EVENTS)
+        .unwrap();
+    assert!(wd > 0);
+    // IN_MASK_CREATE 对已监听 inode 返回 AlreadyExists。
+    assert_eq!(
+        hub.add_watch(&inst, dir.identity(), dir_sdev, IN_CREATE | IN_MASK_CREATE),
+        Err(FsError::AlreadyExists)
+    );
+    // IN_MASK_ADD 返回同一个 wd。
+    assert_eq!(
+        hub.add_watch(&inst, dir.identity(), dir_sdev, IN_CREATE | IN_MASK_ADD)
+            .unwrap(),
+        wd
+    );
+
+    // 创建、写入、关闭文件应产生 IN_CREATE / IN_OPEN / IN_MODIFY / IN_CLOSE_WRITE。
+    {
+        let f = vfs
+            .open(
+                "/",
+                "/watch/a.txt",
+                OpenFlags::CREAT | OpenFlags::RDWR,
+                0o644,
+            )
+            .unwrap();
+        assert_eq!(f.write(b"hello").unwrap(), 5);
+        // 连续两次相同 MODIFY 应被合并为一条。
+        assert_eq!(f.write(b"world").unwrap(), 5);
+    }
+
+    // 重命名产生同 cookie 的 IN_MOVED_FROM / IN_MOVED_TO；同 inode 无操作 rename 不发事件；删除产生 IN_DELETE。
+    vfs.rename("/", "/watch/a.txt", "/watch/b.txt").unwrap();
+    vfs.rename("/", "/watch/b.txt", "/watch/b.txt").unwrap();
+    vfs.unlink("/", "/watch/b.txt").unwrap();
+
+    // 过小缓冲区返回 InvalidInput 且不丢弃队首事件。
+    let mut tiny = [0u8; 8];
+    assert_eq!(inst.read_events(&mut tiny), Err(FsError::InvalidInput));
+    assert!(inst.queued_bytes() >= InotifyEventHeader::SIZE);
+
+    let mut buf = [0u8; 1024];
+    let n = inst.read_events(&mut buf).unwrap();
+    let mut masks = alloc::vec::Vec::new();
+    let mut cookies = alloc::vec::Vec::new();
+    let mut pos = 0usize;
+    while pos < n {
+        let ev_wd = i32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+        let mask = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
+        let cookie = u32::from_le_bytes(buf[pos + 8..pos + 12].try_into().unwrap());
+        let name_len = u32::from_le_bytes(buf[pos + 12..pos + 16].try_into().unwrap()) as usize;
+        assert_eq!(ev_wd, wd);
+        masks.push(mask);
+        if mask & (IN_MOVED_FROM | IN_MOVED_TO) != 0 {
+            cookies.push(cookie);
+        }
+        pos += InotifyEventHeader::SIZE + name_len;
+    }
+    assert!(masks.contains(&IN_CREATE));
+    assert!(masks.contains(&IN_OPEN));
+    assert!(masks.contains(&IN_MODIFY));
+    assert!(masks.contains(&IN_CLOSE_WRITE));
+    assert!(masks.contains(&IN_MOVED_FROM));
+    assert!(masks.contains(&IN_MOVED_TO));
+    assert!(masks.contains(&IN_DELETE));
+    assert_eq!(cookies.len(), 2);
+    assert_ne!(cookies[0], 0);
+    assert_eq!(cookies[0], cookies[1]);
+
+    // 对已存在普通文件带 O_TRUNC 打开时，应先投递 IN_OPEN 再投递 IN_MODIFY。
+    {
+        let _ = vfs
+            .open(
+                "/",
+                "/watch/trunc.txt",
+                OpenFlags::CREAT | OpenFlags::RDWR,
+                0o644,
+            )
+            .unwrap();
+    }
+    let _ = inst.read_events(&mut buf).unwrap();
+    {
+        let _ = vfs
+            .open(
+                "/",
+                "/watch/trunc.txt",
+                OpenFlags::WRONLY | OpenFlags::TRUNC,
+                0,
+            )
+            .unwrap();
+    }
+    let n_trunc = inst.read_events(&mut buf).unwrap();
+    let mut trunc_masks = alloc::vec::Vec::new();
+    let mut tpos = 0usize;
+    while tpos < n_trunc {
+        let mask = u32::from_le_bytes(buf[tpos + 4..tpos + 8].try_into().unwrap());
+        let name_len = u32::from_le_bytes(buf[tpos + 12..tpos + 16].try_into().unwrap()) as usize;
+        trunc_masks.push(mask);
+        tpos += InotifyEventHeader::SIZE + name_len;
+    }
+    assert_eq!(trunc_masks, alloc::vec![IN_OPEN, IN_MODIFY, IN_CLOSE_WRITE]);
+
+    // IN_ONESHOT 触发一次后自动移除并追加 IN_IGNORED。
+    vfs.mkdir("/", "/one", 0o755).unwrap();
+    let one = vfs.open("/", "/one", OpenFlags::PATH, 0).unwrap();
+    let wd_one = hub
+        .add_watch(&inst, one.identity(), dir_sdev, IN_CREATE | IN_ONESHOT)
+        .unwrap();
+    let _ = vfs
+        .open("/", "/one/x", OpenFlags::CREAT | OpenFlags::RDWR, 0o644)
+        .unwrap();
+    let n2 = inst.read_events(&mut buf).unwrap();
+    assert!(n2 >= InotifyEventHeader::SIZE * 2);
+    assert_eq!(hub.remove_watch(&inst, wd_one), Err(FsError::InvalidInput));
+
+    // 子挂载卸载应投递 IN_UNMOUNT + IN_IGNORED。
+    vfs.mkdir("/", "/sub", 0o755).unwrap();
+    let sub_fs = tmpfs(2);
+    vfs.mount("/sub", sub_fs).unwrap();
+    let sub_root = vfs.open("/", "/sub", OpenFlags::PATH, 0).unwrap();
+    let sub_sdev = encode_sdev(sub_root.stat().unwrap().dev);
+    let wd_sub = hub
+        .add_watch(
+            &inst,
+            sub_root.identity(),
+            sub_sdev,
+            IN_MOVE_SELF | IN_DELETE_SELF,
+        )
+        .unwrap();
+    drop(sub_root);
+    vfs.umount("/sub").unwrap();
+    let n3 = inst.read_events(&mut buf).unwrap();
+    let mut sub_masks = alloc::vec::Vec::new();
+    let mut p = 0;
+    while p < n3 {
+        let ev_wd = i32::from_le_bytes(buf[p..p + 4].try_into().unwrap());
+        let mask = u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap());
+        let name_len = u32::from_le_bytes(buf[p + 12..p + 16].try_into().unwrap()) as usize;
+        if ev_wd == wd_sub {
+            sub_masks.push(mask);
+        }
+        p += InotifyEventHeader::SIZE + name_len;
+    }
+    assert_eq!(sub_masks, alloc::vec![IN_UNMOUNT, IN_IGNORED]);
+
+    hub.remove_watch(&inst, wd).unwrap();
+    drop(inst);
+    drop(dir);
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}
+
+#[test]
 fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
     use crate::fs::{CGROUP2_SUPER_MAGIC, CgroupFs, CgroupHierarchy};
     use alloc::string::String;

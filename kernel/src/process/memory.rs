@@ -1191,6 +1191,7 @@ impl Memory {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         fs: &super::BootVolume,
         name: &str,
@@ -1199,6 +1200,7 @@ impl Memory {
         env: &[Vec<u8>],
         stack_limit: usize,
         (caller_creds, exec_creds): (&super::Creds, &super::Creds),
+        user_ns: &super::UserNamespace,
     ) -> Result<(Self, UserContext)> {
         if stack_limit == 0 || stack_limit > STACK_CAPACITY {
             return Err(E2BIG);
@@ -1298,13 +1300,13 @@ impl Memory {
             9,
             image.entry,
             11,
-            exec_creds.uid as usize,
+            user_ns.kuid_to_ns(exec_creds.uid) as usize,
             12,
-            exec_creds.euid as usize,
+            user_ns.kuid_to_ns(exec_creds.euid) as usize,
             13,
-            exec_creds.gid as usize,
+            user_ns.kgid_to_ns(exec_creds.gid) as usize,
             14,
-            exec_creds.egid as usize,
+            user_ns.kgid_to_ns(exec_creds.egid) as usize,
             16,
             crate::hal::USER_HWCAP,
             17,
