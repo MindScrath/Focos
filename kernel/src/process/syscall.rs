@@ -2488,6 +2488,7 @@ impl Scheduler {
             nr::BRK => {
                 let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
+                    let cg_owner = mem.cgroup_owner_tgid();
                     let old_brk = mem.brk(0, task.creds.euid == 0);
                     let old_end = old_brk.saturating_add(4095) & !4095;
                     let new_end = a.saturating_add(4095) & !4095;
@@ -2501,7 +2502,7 @@ impl Scheduler {
                     }
                     if charge > 0
                         && super::runtime::cgroup_hierarchy()
-                            .try_charge_memory(task.tgid, charge as i64)
+                            .try_charge_memory(cg_owner, charge as i64)
                             .is_err()
                     {
                         return Ok(Action::Return(old_brk));
@@ -2509,13 +2510,23 @@ impl Scheduler {
                     let res = mem.brk(a, task.creds.euid == 0);
                     if charge > 0 && res <= old_brk {
                         let _ = super::runtime::cgroup_hierarchy()
-                            .try_charge_memory(task.tgid, -(charge as i64));
+                            .try_charge_memory(cg_owner, -(charge as i64));
+                    } else if res > old_brk {
+                        let res_end = res.saturating_add(4095) & !4095;
+                        if res_end > old_end {
+                            mem.record_cgroup_charged(old_end..res_end);
+                        }
+                        if charge > 0 && new_end > res_end {
+                            let excess = new_end - res_end;
+                            let _ = super::runtime::cgroup_hierarchy()
+                                .try_charge_memory(cg_owner, -(excess as i64));
+                        }
                     } else if res < old_brk {
                         let res_end = res.saturating_add(4095) & !4095;
-                        let freed = old_end.saturating_sub(res_end);
+                        let freed = mem.take_cgroup_charged_in(res_end..old_end);
                         if freed > 0 {
                             let _ = super::runtime::cgroup_hierarchy()
-                                .try_charge_memory(task.tgid, -(freed as i64));
+                                .try_charge_memory(cg_owner, -(freed as i64));
                         }
                     }
                     let detached = mem.take_detached_shm();
@@ -2525,8 +2536,9 @@ impl Scheduler {
                 result
             }
             nr::MUNMAP => {
-                let (detached, uncharge) = {
+                let (detached, uncharge, cg_owner) = {
                     let mut mem = task.memory.borrow_mut();
+                    let cg_owner = mem.cgroup_owner_tgid();
                     mem.munmap(a, b)?;
                     let uncharge = if b > 0 {
                         let start = a & !4095;
@@ -2535,11 +2547,11 @@ impl Scheduler {
                     } else {
                         0
                     };
-                    (mem.take_detached_shm(), uncharge)
+                    (mem.take_detached_shm(), uncharge, cg_owner)
                 };
-                if uncharge > 0 {
+                if uncharge > 0 && cg_owner != 0 {
                     let _ = super::runtime::cgroup_hierarchy()
-                        .try_charge_memory(task.tgid, -(uncharge as i64));
+                        .try_charge_memory(cg_owner, -(uncharge as i64));
                 }
                 task.files.shm.release_ids(&detached, task.tgid);
                 let _ = task.files.mappings.reap();
@@ -2548,14 +2560,14 @@ impl Scheduler {
             nr::MREMAP => {
                 let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
-                    let tgid = task.tgid;
+                    let cg_owner = mem.cgroup_owner_tgid();
                     let res = mem.mremap(
                         &task.files.mappings,
                         [a, b, c, d, e],
                         task.creds.euid == 0,
                         |delta| {
                             super::runtime::cgroup_hierarchy()
-                                .try_charge_memory(tgid, delta)
+                                .try_charge_memory(cg_owner, delta)
                                 .map_err(|_| ENOMEM)
                         },
                     );
@@ -2792,6 +2804,7 @@ impl Scheduler {
                 program.memory.set_stack_limit(task.stack_limit.clone());
                 program.memory.set_rlimits(task.rlimits.clone());
                 program.memory.set_privileged(program.creds.euid == 0);
+                program.memory.set_cgroup_owner_tgid(task.tgid);
                 self.end_peers(task.tgid);
                 super::runtime::cgroup_hierarchy().reset_process_threads(task.tgid);
                 self.release_thread_words(task);
@@ -2803,9 +2816,17 @@ impl Scheduler {
                     task.files
                         .shm
                         .detach_all(&mut task.memory.borrow_mut(), task.tgid);
+                } else if task.memory.borrow().cgroup_owner_tgid() == task.tgid
+                    && let Some(other) = self
+                        .live()
+                        .find(|t| t.tgid != task.tgid && Rc::ptr_eq(&t.memory, &task.memory))
+                {
+                    let other_tgid = other.tgid;
+                    task.memory.borrow().set_cgroup_owner_tgid(other_tgid);
+                    super::runtime::cgroup_hierarchy()
+                        .transfer_process_memory(task.tgid, other_tgid);
                 }
                 task.memory = Rc::new(RefCell::new(program.memory));
-                super::runtime::cgroup_hierarchy().reset_process_memory(task.tgid);
                 let _ = task.files.mappings.reap();
                 task.context = program.context;
                 task.exe_path = program.exe_path;
@@ -2845,42 +2866,23 @@ impl Scheduler {
                 } else {
                     None
                 };
-                let cg_charge = if d & abi::MAP_ANONYMOUS != 0 && b > 0 && b <= (1usize << 40) {
-                    let aligned = b.saturating_add(4095) & !4095;
-                    super::runtime::cgroup_hierarchy()
-                        .try_charge_memory(task.tgid, aligned as i64)
-                        .map_err(FsError::to_errno)?;
-                    aligned
-                } else {
-                    0
-                };
-                let (result, detached, replaced_charge) = {
+                let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
+                    let cg_owner = mem.cgroup_owner_tgid();
                     let res = mem.mmap(
                         &task.files.mappings,
                         file.as_ref(),
                         args,
                         task.creds.euid == 0,
+                        |delta| {
+                            super::runtime::cgroup_hierarchy()
+                                .try_charge_memory(cg_owner, delta)
+                                .map_err(FsError::to_errno)
+                        },
                     );
-                    let mut replaced = 0usize;
-                    if let Ok(addr) = res {
-                        let aligned = b.saturating_add(4095) & !4095;
-                        let range = addr..addr.saturating_add(aligned);
-                        replaced = mem.take_cgroup_charged_in(range.clone());
-                        if cg_charge > 0 {
-                            mem.record_cgroup_charged(range);
-                        }
-                    }
                     let detached = mem.take_detached_shm();
-                    (res, detached, replaced)
+                    (res, detached)
                 };
-                if cg_charge > 0 && result.is_err() {
-                    let _ = super::runtime::cgroup_hierarchy()
-                        .try_charge_memory(task.tgid, -(cg_charge as i64));
-                } else if replaced_charge > 0 {
-                    let _ = super::runtime::cgroup_hierarchy()
-                        .try_charge_memory(task.tgid, -(replaced_charge as i64));
-                }
                 task.files.shm.release_ids(&detached, task.tgid);
                 // 即使其他 inode 的延迟写回失败，已经安装的映射仍需返回给调用者。
                 let _ = task.files.mappings.reap();

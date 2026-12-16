@@ -1185,6 +1185,9 @@ impl Scheduler {
             Rc::new(RefCell::new(memory))
         };
         let pid = self.next_pid;
+        if !vm {
+            memory.borrow().set_cgroup_owner_tgid(pid);
+        }
         let next = pid
             .checked_add(1)
             .filter(|p| *p <= i32::MAX as usize)
@@ -1728,6 +1731,16 @@ impl Scheduler {
             });
         if let Some((survivor, state)) = survivor {
             runtime::remove_thread(&task, survivor, state);
+        } else if Rc::strong_count(&task.memory) == 1 {
+            task.memory.borrow().clear_cgroup_charged();
+        } else if task.memory.borrow().cgroup_owner_tgid() == task.tgid
+            && let Some(other) = self
+                .live()
+                .find(|t| t.tgid != task.tgid && Rc::ptr_eq(&t.memory, &task.memory))
+        {
+            let other_tgid = other.tgid;
+            task.memory.borrow().set_cgroup_owner_tgid(other_tgid);
+            runtime::cgroup_hierarchy().transfer_process_memory(task.tgid, other_tgid);
         }
         drop(task.memory);
         drop(task.fds);
@@ -2294,6 +2307,7 @@ pub unsafe fn run(
     let init_rlimits = Rc::new(RefCell::new(limits));
     memory.set_rlimits(init_rlimits.clone());
     memory.set_privileged(creds.euid == 0);
+    memory.set_cgroup_owner_tgid(1);
     let files = volume.files.clone();
     let fds = Fds::stdio(&volume)?;
     let cwd = volume.open(cwd, OpenFlags::DIRECTORY, 0)?;

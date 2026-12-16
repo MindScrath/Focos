@@ -541,6 +541,15 @@ impl CgroupTaskBridge for RuntimeCgroupBridge {
     fn tgid_exists(&self, tgid: usize) -> bool {
         tgid_exists(tgid)
     }
+
+    fn current_fs_creds(&self) -> Option<(crate::fs::FsCreds, bool)> {
+        with_active_proc_view(|_, caller| {
+            (
+                caller.fs_creds(),
+                caller.creds.cap_effective & super::abi::CAP_SYS_ADMIN != 0,
+            )
+        })
+    }
 }
 
 static CGROUP_HIERARCHY: spin::Once<Arc<CgroupHierarchy>> = spin::Once::new();

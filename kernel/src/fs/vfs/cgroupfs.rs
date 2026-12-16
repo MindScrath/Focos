@@ -45,10 +45,14 @@ const TAG_CPU_STAT: u64 = 11;
 
 const MAX_CGROUP_NODES: usize = 512;
 
-/// 进程层回调接口，用于 `cgroup.procs` 解析 `0`（当前进程）及校验目标 TGID 存活。
+/// 进程层回调接口，用于 `cgroup.procs` 解析 `0`（当前进程）、校验目标 TGID 存活与 LCA 写权限。
 pub trait CgroupTaskBridge: Send + Sync {
     fn current_tgid(&self) -> Option<usize>;
     fn tgid_exists(&self, tgid: usize) -> bool;
+    /// 返回当前任务的 `(FsCreds, has_cap_sys_admin)`，供 `cgroup.procs` LCA 委派权限校验。
+    fn current_fs_creds(&self) -> Option<(super::FsCreds, bool)> {
+        None
+    }
 }
 
 struct NoopTaskBridge;
@@ -74,6 +78,8 @@ struct CgroupNode {
     cpu_max_quota_us: Option<u64>,
     cpu_max_period_us: u64,
     cpu_usage_usec: u64,
+    /// `mkdir` 创建节点时的初始属主，用作未单独 `chown` 的控制文件默认属主（不随目录 `chown` 变动）。
+    default_owner: (u32, u32),
     owner: BTreeMap<u64, (u32, u32)>,
     modes: BTreeMap<u64, u16>,
 }
@@ -93,6 +99,7 @@ impl CgroupNode {
             cpu_max_quota_us: None,
             cpu_max_period_us: 100_000,
             cpu_usage_usec: 0,
+            default_owner: (0, 0),
             owner: BTreeMap::new(),
             modes: BTreeMap::new(),
         }
@@ -294,21 +301,38 @@ impl CgroupHierarchy {
         }
     }
 
-    pub fn reset_process_memory(&self, tgid: usize) {
+    /// 将共享地址空间的匿名内存记账从退出属主转移给仍在存活的 `CLONE_VM` 共享者。
+    pub fn transfer_process_memory(&self, from_tgid: usize, to_tgid: usize) {
+        if from_tgid == to_tgid {
+            return;
+        }
         let mut inner = self.inner.lock();
-        let mem = inner.proc_memory.remove(&tgid).unwrap_or(0);
+        let mem = inner.proc_memory.remove(&from_tgid).unwrap_or(0);
         if mem == 0 {
             return;
         }
-        let node_ino = inner
+        let old_ino = inner
             .proc_to_node
-            .get(&tgid)
+            .get(&from_tgid)
             .copied()
             .filter(|ino| inner.nodes.contains_key(ino))
             .unwrap_or(ROOT_DIR_INO);
-        if let Some(node) = inner.nodes.get_mut(&node_ino) {
-            node.memory_current = node.memory_current.saturating_sub(mem);
+        let new_ino = inner
+            .proc_to_node
+            .get(&to_tgid)
+            .copied()
+            .filter(|ino| inner.nodes.contains_key(ino))
+            .unwrap_or(ROOT_DIR_INO);
+        if old_ino != new_ino {
+            if let Some(old) = inner.nodes.get_mut(&old_ino) {
+                old.memory_current = old.memory_current.saturating_sub(mem);
+            }
+            if let Some(dst) = inner.nodes.get_mut(&new_ino) {
+                dst.memory_current = dst.memory_current.saturating_add(mem);
+            }
         }
+        let entry = inner.proc_memory.entry(to_tgid).or_insert(0);
+        *entry = entry.saturating_add(mem);
     }
 
     pub fn move_process(&self, tgid: usize, target_dir_ino: u64) -> Result<(), FsError> {
@@ -325,6 +349,35 @@ impl CgroupHierarchy {
             .ok_or(FsError::NoSuchProcess)?;
         if old_ino == target_dir_ino {
             return Ok(());
+        }
+        // Linux cgroup v2 委派校验：非特权迁移进程必须同时对源与目标最低公共祖先（LCA）的 cgroup.procs 具备写权限。
+        if let Some((creds, has_sys_admin)) = self.bridge.current_fs_creds()
+            && !has_sys_admin
+        {
+            let old_anc = inner.ancestors(old_ino);
+            let dst_anc = inner.ancestors(target_dir_ino);
+            let lca = dst_anc
+                .into_iter()
+                .find(|ino| old_anc.contains(ino))
+                .unwrap_or(ROOT_DIR_INO);
+            if let Some(lca_node) = inner.nodes.get(&lca) {
+                let (uid, gid) = lca_node
+                    .owner
+                    .get(&TAG_PROCS)
+                    .copied()
+                    .unwrap_or(lca_node.default_owner);
+                let mode = lca_node.modes.get(&TAG_PROCS).copied().unwrap_or(0o100644);
+                let mut meta = CgroupFs::meta(
+                    CgroupFs::encode_file_ino(lca, TAG_PROCS),
+                    NodeKind::RegularFile,
+                    mode,
+                    1,
+                    0,
+                );
+                meta.uid = uid;
+                meta.gid = gid;
+                creds.check_access(&meta, super::MAY_WRITE)?;
+            }
         }
         // Linux cgroup v2 "无内部进程"约束：非根 cgroup 启用了 subtree_control 时禁止迁入进程。
         if target_dir_ino != ROOT_DIR_INO && dst_subtree_ctrl != 0 {
@@ -579,8 +632,7 @@ impl Filesystem for CgroupFs {
         let (dir_ino, tag) = Self::decode_ino(ino);
         let inner = self.hierarchy.inner.lock();
         let node = inner.nodes.get(&dir_ino).ok_or(FsError::NotFound)?;
-        let default_owner = node.owner.get(&0).copied().unwrap_or((0, 0));
-        let (uid, gid) = node.owner.get(&tag).copied().unwrap_or(default_owner);
+        let (uid, gid) = node.owner.get(&tag).copied().unwrap_or(node.default_owner);
         if tag == 0 {
             let nlink = 2u16.saturating_add(u16::try_from(node.children.len()).unwrap_or(u16::MAX));
             let mode = node.modes.get(&0).copied().unwrap_or(0o040755);
@@ -912,8 +964,24 @@ impl Filesystem for CgroupFs {
         Err(FsError::PermissionDenied)
     }
 
-    fn unlink(&self, _parent: u64, _name: &str) -> Result<(u64, bool), FsError> {
-        Err(FsError::PermissionDenied)
+    fn unlink(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+        let (parent_ino, tag) = Self::decode_ino(parent);
+        if tag != 0 {
+            return Err(FsError::NotADirectory);
+        }
+        let inner = self.hierarchy.inner.lock();
+        let parent_node = inner.nodes.get(&parent_ino).ok_or(FsError::NotFound)?;
+        if parent_node.children.contains_key(name) {
+            return Err(FsError::IsADirectory);
+        }
+        let is_root = parent_node.parent.is_none();
+        if Self::control_files(is_root, parent_node.controllers_available)
+            .iter()
+            .any(|&(fname, _)| fname == name)
+        {
+            return Err(FsError::NotPermitted);
+        }
+        Err(FsError::NotFound)
     }
 
     fn rmdir(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
@@ -922,14 +990,17 @@ impl Filesystem for CgroupFs {
             return Err(FsError::NotADirectory);
         }
         let mut inner = self.hierarchy.inner.lock();
-        let child_ino = inner
-            .nodes
-            .get(&parent_ino)
-            .ok_or(FsError::NotFound)?
-            .children
-            .get(name)
-            .copied()
-            .ok_or(FsError::NotFound)?;
+        let parent_node = inner.nodes.get(&parent_ino).ok_or(FsError::NotFound)?;
+        let Some(&child_ino) = parent_node.children.get(name) else {
+            let is_root = parent_node.parent.is_none();
+            if Self::control_files(is_root, parent_node.controllers_available)
+                .iter()
+                .any(|&(fname, _)| fname == name)
+            {
+                return Err(FsError::NotADirectory);
+            }
+            return Err(FsError::NotFound);
+        };
         let child = inner.nodes.get(&child_ino).ok_or(FsError::NotFound)?;
         if !child.children.is_empty() || !child.procs.is_empty() {
             return Err(FsError::Busy);
@@ -967,7 +1038,7 @@ impl Filesystem for CgroupFs {
         let (dir_ino, tag) = Self::decode_ino(ino);
         let mut inner = self.hierarchy.inner.lock();
         let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
-        let default_owner = node.owner.get(&0).copied().unwrap_or((0, 0));
+        let default_owner = node.default_owner;
         let (cur_uid, cur_gid) = node.owner.get(&tag).copied().unwrap_or(default_owner);
         if creds.uid != 0 {
             if cur_uid != creds.uid {
@@ -999,6 +1070,9 @@ impl Filesystem for CgroupFs {
         let (dir_ino, tag) = Self::decode_ino(ino);
         let mut inner = self.hierarchy.inner.lock();
         let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
+        if tag == 0 {
+            node.default_owner = (uid, gid);
+        }
         node.owner.insert(tag, (uid, gid));
         Ok(())
     }
