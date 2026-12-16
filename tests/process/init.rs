@@ -6103,6 +6103,10 @@ extern "C" fn start(stack: *const usize) -> ! {
             b"user: pidfd pagemap growsdown",
             check_pidfd_pagemap_growsdown,
         ),
+        probe(
+            b"user: uts ipc net namespaces",
+            check_namespaces_uts_ipc_net,
+        ),
         probe(b"user: chroot root isolation", check_chroot),
     ];
     assert!(checks.into_iter().all(|ok| ok));
@@ -12572,6 +12576,157 @@ fn check_ltp_signal_cap_edge() {
         exit(0);
     }
     assert_eq!(wait(cap_child), 0);
+}
+
+fn check_namespaces_uts_ipc_net() {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+    const _: () = assert!(core::mem::size_of::<SockAddrIn>() == 16);
+
+    const NR_CLOSE: usize = 57;
+    const NR_UNSHARE: usize = 97;
+    const NR_SETUID: usize = 146;
+    const NR_UNAME: usize = 160;
+    const NR_SETHOSTNAME: usize = 161;
+    const NR_SETDOMAINNAME: usize = 162;
+    const NR_MSGGET: usize = 186;
+    const NR_MSGCTL: usize = 187;
+    const NR_SHMGET: usize = 194;
+    const NR_SHMCTL: usize = 195;
+    const NR_SOCKET: usize = 198;
+    const NR_BIND: usize = 200;
+    const NR_LISTEN: usize = 201;
+    const NR_CONNECT: usize = 203;
+    const NR_CLONE: usize = 220;
+
+    const CLONE_SYSVSEM: usize = 0x0004_0000;
+    const CLONE_NEWUTS: usize = 0x0400_0000;
+    const CLONE_NEWIPC: usize = 0x0800_0000;
+    const CLONE_NEWNET: usize = 0x4000_0000;
+    const IPC_CREAT: usize = 0o1000;
+    const IPC_RMID: usize = 0;
+
+    // 1. CLONE_NEWIPC | CLONE_SYSVSEM 必须返 -EINVAL(-22)
+    assert_eq!(
+        syscall(NR_CLONE, [CLONE_NEWIPC | CLONE_SYSVSEM | 17, 0, 0, 0, 0, 0]),
+        -22
+    );
+
+    // 2. CLONE_NEWUTS 隔离主机名与域名
+    let mut parent_uts = [0u8; 65 * 6];
+    assert_eq!(call(NR_UNAME, parent_uts.as_mut_ptr() as usize, 0, 0), 0);
+    let uts_child = fork();
+    if uts_child == 0 {
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWUTS, 0, 0), 0);
+        assert_eq!(call(NR_SETHOSTNAME, b"iso-host".as_ptr() as usize, 8, 0), 0);
+        assert_eq!(
+            call(NR_SETDOMAINNAME, b"iso-dom".as_ptr() as usize, 7, 0),
+            0
+        );
+        let mut child_uts = [0u8; 65 * 6];
+        assert_eq!(call(NR_UNAME, child_uts.as_mut_ptr() as usize, 0, 0), 0);
+        assert_eq!(&child_uts[65..73], b"iso-host");
+        assert_eq!(&child_uts[325..332], b"iso-dom");
+        exit(0);
+    }
+    assert_eq!(wait(uts_child), 0);
+    let mut after_uts = [0u8; 65 * 6];
+    assert_eq!(call(NR_UNAME, after_uts.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(&after_uts[65..130], &parent_uts[65..130]);
+    assert_eq!(&after_uts[325..390], &parent_uts[325..390]);
+
+    // 3. CLONE_NEWIPC 隔离 System V 消息队列与共享内存 key
+    let key = 0x5152_5354usize;
+    let mq = call(NR_MSGGET, key, IPC_CREAT | 0o600, 0);
+    assert!(mq >= 0);
+    let shm = call(NR_SHMGET, key, 4096, IPC_CREAT | 0o600);
+    assert!(shm >= 0);
+    let ipc_child = fork();
+    if ipc_child == 0 {
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWIPC, 0, 0), 0);
+        // 新 IPC 命名空间中看不到父命名空间的 key（返回 -ENOENT=-2）
+        assert_eq!(call(NR_MSGGET, key, 0, 0), -2);
+        assert_eq!(call(NR_SHMGET, key, 4096, 0), -2);
+        // 但在新命名空间中可独立创建相同 key
+        let mq2 = call(NR_MSGGET, key, IPC_CREAT | 0o600, 0);
+        assert!(mq2 >= 0);
+        assert_eq!(call(NR_MSGCTL, mq2 as usize, IPC_RMID, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(ipc_child), 0);
+    assert_eq!(call(NR_MSGCTL, mq as usize, IPC_RMID, 0), 0);
+    assert_eq!(call(NR_SHMCTL, shm as usize, IPC_RMID, 0), 0);
+
+    // 4. CLONE_NEWNET 隔离回环端口绑定与连接
+    let sa = SockAddrIn {
+        sin_family: 2, // AF_INET
+        sin_port: 41234u16.to_be(),
+        sin_addr: [127, 0, 0, 1],
+        sin_zero: [0; 8],
+    };
+    let srv = call(NR_SOCKET, 2, 1, 0);
+    assert!(srv >= 0);
+    assert_eq!(
+        call(
+            NR_BIND,
+            srv as usize,
+            (&sa as *const SockAddrIn) as usize,
+            16
+        ),
+        0
+    );
+    assert_eq!(call(NR_LISTEN, srv as usize, 2, 0), 0);
+
+    let net_child = fork();
+    if net_child == 0 {
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWNET, 0, 0), 0);
+        // 新网络命名空间中连父命名空间端口必须 ECONNREFUSED(-111)
+        let cli = call(NR_SOCKET, 2, 1, 0);
+        assert!(cli >= 0);
+        assert_eq!(
+            call(
+                NR_CONNECT,
+                cli as usize,
+                (&sa as *const SockAddrIn) as usize,
+                16
+            ),
+            -111
+        );
+        assert_eq!(call(NR_CLOSE, cli as usize, 0, 0), 0);
+        // 并且可以独立绑定同一端口
+        let srv2 = call(NR_SOCKET, 2, 1, 0);
+        assert!(srv2 >= 0);
+        assert_eq!(
+            call(
+                NR_BIND,
+                srv2 as usize,
+                (&sa as *const SockAddrIn) as usize,
+                16
+            ),
+            0
+        );
+        assert_eq!(call(NR_CLOSE, srv2 as usize, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(net_child), 0);
+    assert_eq!(call(NR_CLOSE, srv as usize, 0, 0), 0);
+
+    // 5. 非 root 调用 unshare(CLONE_NEWUTS/NEWIPC/NEWNET) 均返 -EPERM(-1)
+    let unpriv = fork();
+    if unpriv == 0 {
+        assert_eq!(call(NR_SETUID, 1000, 0, 0), 0);
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWUTS, 0, 0), -1);
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWIPC, 0, 0), -1);
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWNET, 0, 0), -1);
+        exit(0);
+    }
+    assert_eq!(wait(unpriv), 0);
 }
 
 fn check_pidfd_pagemap_growsdown() {
