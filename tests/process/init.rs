@@ -5612,6 +5612,21 @@ extern "C" fn runtime_thread() -> ! {
             assert_eq!(call(138, my_tgid, 0, si.as_ptr() as usize), 0);
             exit(0);
         }
+        7 => {
+            while THREAD_STATE.load(Ordering::SeqCst) == 0 {
+                let ts = [0i64, 1_000_000i64];
+                let _ = syscall(115, [1, 0, ts.as_ptr() as usize, 0, 0, 0]);
+            }
+            let ts = [0i64, 20_000_000i64];
+            let _ = syscall(115, [1, 0, ts.as_ptr() as usize, 0, 0, 0]);
+            let tgid = call(172, 0, 0, 0) as usize;
+            let tid = call(178, 0, 0, 0) as usize;
+            assert_ne!(tid, tgid);
+            let pfd = call(434, tgid, 0, 0);
+            assert!(pfd >= 0);
+            assert_eq!(call(57, pfd as usize, 0, 0), 0);
+            exit(0);
+        }
         _ => {}
     }
     let tp: usize;
@@ -6083,6 +6098,10 @@ extern "C" fn start(stack: *const usize) -> ! {
         probe(
             b"user: ltp signal cap msync rdhup edge",
             check_ltp_signal_cap_edge,
+        ),
+        probe(
+            b"user: pidfd pagemap growsdown",
+            check_pidfd_pagemap_growsdown,
         ),
         probe(b"user: cgroup v2 hierarchy", check_cgroupfs),
     ];
@@ -12553,6 +12572,469 @@ fn check_ltp_signal_cap_edge() {
         exit(0);
     }
     assert_eq!(wait(cap_child), 0);
+}
+
+fn check_pidfd_pagemap_growsdown() {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CloneArgs {
+        flags: u64,
+        pidfd: u64,
+        child_tid: u64,
+        parent_tid: u64,
+        exit_signal: u64,
+        stack: u64,
+        stack_size: u64,
+        tls: u64,
+        set_tid: u64,
+        set_tid_size: u64,
+        cgroup: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    const NR_OPENAT: usize = 56;
+    const NR_CLOSE: usize = 57;
+    const NR_PIPE2: usize = 59;
+    const NR_LSEEK: usize = 62;
+    const NR_READ: usize = 63;
+    const NR_WRITE: usize = 64;
+    const NR_PPOLL: usize = 73;
+    const NR_CAPGET: usize = 90;
+    const NR_CAPSET: usize = 91;
+    const NR_WAITID: usize = 95;
+    const NR_MUNMAP: usize = 215;
+    const NR_MREMAP: usize = 216;
+    const NR_MMAP: usize = 222;
+    const NR_MPROTECT: usize = 226;
+    const NR_PIDFD_SEND_SIGNAL: usize = 424;
+    const NR_PIDFD_OPEN: usize = 434;
+    const NR_CLONE3: usize = 435;
+    const NR_PIDFD_GETFD: usize = 438;
+    const AT_FDCWD: usize = (-100isize) as usize;
+    const PIDFD_NONBLOCK: usize = 0o4000;
+    const P_PIDFD: usize = 3;
+    const WEXITED: usize = 4;
+
+    // 1. pidfd_open + waitid(P_PIDFD, PIDFD_NONBLOCK => -EAGAIN) + pidfd_getfd + pidfd_send_signal + poll。
+    let mut ready_pipe = [-1i32; 2];
+    let mut data_pipe = [-1i32; 2];
+    assert_eq!(call(NR_PIPE2, ready_pipe.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(NR_PIPE2, data_pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(NR_CLOSE, ready_pipe[0] as usize, 0, 0), 0);
+        assert_eq!(call(NR_CLOSE, data_pipe[0] as usize, 0, 0), 0);
+        let msg = b"ok";
+        assert_eq!(
+            call(NR_WRITE, data_pipe[1] as usize, msg.as_ptr() as usize, 2),
+            2
+        );
+        let b = [1u8];
+        assert_eq!(
+            call(NR_WRITE, ready_pipe[1] as usize, b.as_ptr() as usize, 1),
+            1
+        );
+        // 休眠等待父进程发 SIGKILL 终止。
+        loop {
+            let ts = [0i64, 5_000_000i64];
+            let _ = syscall(115, [1, 0, ts.as_ptr() as usize, 0, 0, 0]);
+        }
+    }
+    assert_eq!(call(NR_CLOSE, ready_pipe[1] as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, data_pipe[1] as usize, 0, 0), 0);
+    let mut b = [0u8; 1];
+    assert_eq!(
+        call(NR_READ, ready_pipe[0] as usize, b.as_mut_ptr() as usize, 1),
+        1
+    );
+    assert_eq!(call(NR_CLOSE, ready_pipe[0] as usize, 0, 0), 0);
+
+    // 无效参数检查：flags != 0 优先返 -EINVAL(-22)。
+    assert_eq!(call(NR_PIDFD_OPEN, 0, 0, 0), -22);
+    assert_eq!(call(NR_PIDFD_OPEN, child as usize, 1, 0), -22);
+    assert_eq!(
+        syscall(NR_PIDFD_SEND_SIGNAL, [(-1isize) as usize, 0, 0, 1, 0, 0]),
+        -22
+    );
+    assert_eq!(
+        call(NR_PIDFD_GETFD, (-1isize) as usize, (-1isize) as usize, 1),
+        -22
+    );
+    let mut bad_si_wait = [0u8; 128];
+    assert_eq!(
+        syscall(
+            NR_WAITID,
+            [
+                P_PIDFD,
+                (-1isize) as usize,
+                bad_si_wait.as_mut_ptr() as usize,
+                WEXITED,
+                0,
+                0
+            ]
+        ),
+        -22
+    );
+    assert_eq!(
+        syscall(
+            NR_WAITID,
+            [
+                P_PIDFD,
+                data_pipe[0] as usize,
+                bad_si_wait.as_mut_ptr() as usize,
+                WEXITED,
+                0,
+                0
+            ]
+        ),
+        -9
+    );
+    let pfd = call(NR_PIDFD_OPEN, child as usize, PIDFD_NONBLOCK, 0);
+    assert!(pfd >= 0);
+    // O_NONBLOCK pidfd 上 waitid 无 WNOHANG 时返 -EAGAIN(-11)。
+    let mut siginfo = [0u8; 128];
+    assert_eq!(
+        syscall(
+            NR_WAITID,
+            [
+                P_PIDFD,
+                pfd as usize,
+                siginfo.as_mut_ptr() as usize,
+                WEXITED,
+                0,
+                0
+            ]
+        ),
+        -11
+    );
+    // 存活时 pidfd 不可读；lseek 返回 -ESPIPE(-29)。
+    let mut pf = PollFd {
+        fd: pfd as i32,
+        events: 1,
+        revents: 0,
+    };
+    let zero_ts = [0i64, 0i64];
+    assert_eq!(
+        syscall(
+            NR_PPOLL,
+            [
+                (&mut pf as *mut PollFd) as usize,
+                1,
+                zero_ts.as_ptr() as usize,
+                0,
+                8,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(call(NR_LSEEK, pfd as usize, 0, 0), -29);
+    // pidfd_getfd 复制子进程 data_pipe[1] 写入端并写入验证。
+    let dup_w = call(NR_PIDFD_GETFD, pfd as usize, data_pipe[1] as usize, 0);
+    assert!(dup_w >= 0);
+    let extra = b"!";
+    assert_eq!(
+        call(NR_WRITE, dup_w as usize, extra.as_ptr() as usize, 1),
+        1
+    );
+    assert_eq!(call(NR_CLOSE, dup_w as usize, 0, 0), 0);
+    let mut got = [0u8; 3];
+    assert_eq!(
+        call(NR_READ, data_pipe[0] as usize, got.as_mut_ptr() as usize, 3),
+        3
+    );
+    assert_eq!(&got, b"ok!");
+    assert_eq!(call(NR_CLOSE, data_pipe[0] as usize, 0, 0), 0);
+
+    // pidfd_send_signal 校验 si_signo != sig 返回 -EINVAL(-22)。
+    let mut bad_si = [0u8; 128];
+    bad_si[0..4].copy_from_slice(&10i32.to_le_bytes()); // SIGUSR1
+    bad_si[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+    assert_eq!(
+        syscall(
+            NR_PIDFD_SEND_SIGNAL,
+            [pfd as usize, 12, bad_si.as_ptr() as usize, 0, 0, 0] // SIGUSR2 != SIGUSR1
+        ),
+        -22
+    );
+    // 发送 SIGKILL 终止子进程。
+    assert_eq!(
+        syscall(NR_PIDFD_SEND_SIGNAL, [pfd as usize, 9, 0, 0, 0, 0]),
+        0
+    );
+    // 退出后 ppoll 立即可读（POLLIN），未回收僵尸 pidfd_send_signal 返 0，waitid(P_PIDFD) 回收后才返 -ESRCH(-3)。
+    assert_eq!(
+        syscall(NR_PPOLL, [(&mut pf as *mut PollFd) as usize, 1, 0, 0, 8, 0]),
+        1
+    );
+    assert_ne!(pf.revents & 1, 0);
+    assert_eq!(
+        syscall(NR_PIDFD_SEND_SIGNAL, [pfd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_WAITID,
+            [
+                P_PIDFD,
+                pfd as usize,
+                siginfo.as_mut_ptr() as usize,
+                WEXITED,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(NR_PIDFD_SEND_SIGNAL, [pfd as usize, 0, 0, 0, 0, 0]),
+        -3
+    );
+    assert_eq!(call(NR_CLOSE, pfd as usize, 0, 0), 0);
+
+    // 2. clone3(CLONE_PIDFD | CLONE_PARENT_SETTID) 写回 pidfd 与 parent_tid 并正常回收。
+    let mut c3_pidfd = -1i32;
+    let mut c3_ptid = 0i32;
+    let c3_args = CloneArgs {
+        flags: 0x0010_1000, // CLONE_PIDFD | CLONE_PARENT_SETTID
+        pidfd: (&mut c3_pidfd as *mut i32) as u64,
+        parent_tid: (&mut c3_ptid as *mut i32) as u64,
+        exit_signal: 17,
+        ..CloneArgs::default()
+    };
+    let c3_ret = call(
+        NR_CLONE3,
+        (&c3_args as *const CloneArgs) as usize,
+        core::mem::size_of::<CloneArgs>(),
+        0,
+    );
+    if c3_ret == 0 {
+        exit(0);
+    }
+    assert!(c3_ret > 0);
+    assert!(c3_pidfd >= 0);
+    assert_eq!(c3_ptid as isize, c3_ret);
+    assert_eq!(
+        syscall(
+            NR_WAITID,
+            [
+                P_PIDFD,
+                c3_pidfd as usize,
+                siginfo.as_mut_ptr() as usize,
+                WEXITED,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(call(NR_CLOSE, c3_pidfd as usize, 0, 0), 0);
+
+    let solo_child = fork();
+    if solo_child == 0 {
+        let stk = syscall(NR_MMAP, [0, 32768, 3, 0x22, (-1isize) as usize, 0]);
+        assert!(stk > 0);
+        THREAD_MODE.store(7, Ordering::SeqCst);
+        THREAD_STATE.store(0, Ordering::SeqCst);
+        let wt = unsafe { clone_worker(0x10f00, stk as usize + 32768, 0, 0, 0) };
+        assert!(wt > 0);
+        THREAD_STATE.store(1, Ordering::SeqCst);
+        exit(0);
+    }
+    assert_eq!(wait(solo_child), 0);
+
+    // 3. /proc/self/pagemap：root 可读 PM_PRESENT 与非零 PFN，丢弃 CAP_SYS_ADMIN 后 PFN 清零。
+    let mapped = syscall(NR_MMAP, [0, 4096, 3, 0x22, (-1isize) as usize, 0]);
+    assert!(mapped > 0);
+    let maddr = mapped as usize;
+    unsafe { core::ptr::write_volatile(maddr as *mut u8, 0x5a) };
+    let pm_path = b"/proc/self/pagemap\0";
+    let pm_fd = call(NR_OPENAT, AT_FDCWD, pm_path.as_ptr() as usize, 0);
+    assert!(pm_fd >= 0);
+    let pm_off = (maddr / 4096) * 8;
+    assert_eq!(call(NR_LSEEK, pm_fd as usize, pm_off, 0), pm_off as isize);
+    let mut entry_raw = [0u8; 8];
+    assert_eq!(
+        call(NR_READ, pm_fd as usize, entry_raw.as_mut_ptr() as usize, 8),
+        8
+    );
+    let entry = u64::from_le_bytes(entry_raw);
+    assert_ne!(entry & (1u64 << 63), 0);
+    assert_ne!(entry & ((1u64 << 55) - 1), 0);
+    // 非 8 字节对齐读返 -EINVAL(-22)。
+    assert_eq!(
+        call(NR_LSEEK, pm_fd as usize, pm_off + 1, 0),
+        (pm_off + 1) as isize
+    );
+    assert_eq!(
+        call(NR_READ, pm_fd as usize, entry_raw.as_mut_ptr() as usize, 8),
+        -22
+    );
+    // MAP_SHARED | MAP_ANONYMOUS 共享匿名页在 pagemap 中置位 bit 61 (PM_FILE)。
+    let sh = syscall(NR_MMAP, [0, 4096, 3, 0x21, (-1isize) as usize, 0]);
+    assert!(sh > 0);
+    let sh_addr = sh as usize;
+    unsafe { core::ptr::write_volatile(sh_addr as *mut u8, 0x33) };
+    let sh_off = (sh_addr / 4096) * 8;
+    assert_eq!(call(NR_LSEEK, pm_fd as usize, sh_off, 0), sh_off as isize);
+    assert_eq!(
+        call(NR_READ, pm_fd as usize, entry_raw.as_mut_ptr() as usize, 8),
+        8
+    );
+    let sh_entry = u64::from_le_bytes(entry_raw);
+    assert_ne!(sh_entry & (1u64 << 63), 0);
+    assert_ne!(sh_entry & (1u64 << 61), 0);
+    assert_eq!(call(NR_MUNMAP, sh_addr, 4096, 0), 0);
+    assert_eq!(call(NR_CLOSE, pm_fd as usize, 0, 0), 0);
+
+    let pm_child = fork();
+    if pm_child == 0 {
+        let mut hdr = CapHeader {
+            version: 0x2008_0522,
+            pid: 0,
+        };
+        let mut data = [CapData::default(); 2];
+        assert_eq!(
+            call(
+                NR_CAPGET,
+                (&mut hdr as *mut CapHeader) as usize,
+                data.as_mut_ptr() as usize,
+                0
+            ),
+            0
+        );
+        data[0].effective &= !(1u32 << 21); // drop CAP_SYS_ADMIN
+        assert_eq!(
+            call(
+                NR_CAPSET,
+                (&mut hdr as *mut CapHeader) as usize,
+                data.as_ptr() as usize,
+                0
+            ),
+            0
+        );
+        let fd = call(NR_OPENAT, AT_FDCWD, pm_path.as_ptr() as usize, 0);
+        assert!(fd >= 0);
+        assert_eq!(call(NR_LSEEK, fd as usize, pm_off, 0), pm_off as isize);
+        let mut raw = [0u8; 8];
+        assert_eq!(call(NR_READ, fd as usize, raw.as_mut_ptr() as usize, 8), 8);
+        let val = u64::from_le_bytes(raw);
+        assert_ne!(val & (1u64 << 63), 0);
+        assert_eq!(val & ((1u64 << 55) - 1), 0);
+        assert_eq!(call(NR_CLOSE, fd as usize, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(pm_child), 0);
+    assert_eq!(call(NR_MUNMAP, maddr, 4096, 0), 0);
+
+    // 4. MAP_GROWSDOWN 拒绝共享匿名与文件映射；私有匿名遵循 256 页 stack_guard_gap（相邻 growsdown 豁免）。
+    assert_eq!(
+        syscall(NR_MMAP, [0, 4096, 3, 0x121, (-1isize) as usize, 0]),
+        -22
+    );
+    let file_fd = call(NR_OPENAT, AT_FDCWD, b"/init\0".as_ptr() as usize, 0);
+    assert!(file_fd >= 0);
+    assert_eq!(
+        syscall(NR_MMAP, [0, 4096, 1, 0x102, file_fd as usize, 0]),
+        -22
+    );
+    assert_eq!(call(NR_CLOSE, file_fd as usize, 0, 0), 0);
+
+    let arena = syscall(NR_MMAP, [0, 264 * 4096, 3, 0x22, (-1isize) as usize, 0]);
+    assert!(arena > 0);
+    let arena_base = arena as usize;
+    assert_eq!(call(NR_MUNMAP, arena_base, 264 * 4096, 0), 0);
+    let top_page = arena_base + 263 * 4096;
+    let gd = syscall(
+        NR_MMAP,
+        [top_page, 4096, 3, 0x132, (-1isize) as usize, 0], // MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED|MAP_GROWSDOWN
+    );
+    assert_eq!(gd as usize, top_page);
+    unsafe {
+        core::ptr::write_volatile(top_page as *mut u8, 1);
+        core::ptr::write_volatile((top_page - 4096) as *mut u8, 2);
+        core::ptr::write_volatile((top_page - 2 * 4096) as *mut u8, 3);
+        assert_eq!(
+            core::ptr::read_volatile((top_page - 2 * 4096) as *const u8),
+            3
+        );
+    }
+    let guard_block = top_page - 259 * 4096;
+    let gb = syscall(NR_MMAP, [guard_block, 4096, 3, 0x32, (-1isize) as usize, 0]);
+    assert_eq!(gb as usize, guard_block);
+    let gd_child = fork();
+    if gd_child == 0 {
+        unsafe { core::ptr::write_volatile((top_page - 3 * 4096) as *mut u8, 4) };
+        exit(0);
+    }
+    assert_eq!(wait(gd_child) & 0x7f, 11);
+    assert_eq!(call(NR_MUNMAP, guard_block, 4096, 0), 0);
+    let adj_gd = top_page - 4 * 4096;
+    assert_eq!(
+        syscall(NR_MMAP, [adj_gd, 4096, 3, 0x132, (-1isize) as usize, 0]) as usize,
+        adj_gd
+    );
+    unsafe {
+        core::ptr::write_volatile((top_page - 3 * 4096) as *mut u8, 4);
+        assert_eq!(
+            core::ptr::read_volatile((top_page - 3 * 4096) as *const u8),
+            4
+        );
+    }
+    assert_eq!(call(NR_MUNMAP, adj_gd, 5 * 4096, 0), 0);
+
+    // mprotect 改为 PROT_READ 后，下方写缺页不得扩页且触发 SIGSEGV(11)。
+    let ro_arena = syscall(NR_MMAP, [0, 4 * 4096, 3, 0x22, (-1isize) as usize, 0]);
+    assert!(ro_arena > 0);
+    let ro_base = ro_arena as usize;
+    assert_eq!(call(NR_MUNMAP, ro_base, 4 * 4096, 0), 0);
+    let ro_top = ro_base + 3 * 4096;
+    assert_eq!(
+        syscall(NR_MMAP, [ro_top, 4096, 3, 0x132, (-1isize) as usize, 0]) as usize,
+        ro_top
+    );
+    assert_eq!(call(NR_MPROTECT, ro_top, 4096, 1), 0);
+    let ro_child = fork();
+    if ro_child == 0 {
+        unsafe { core::ptr::write_volatile((ro_top - 4096) as *mut u8, 9) };
+        exit(0);
+    }
+    assert_eq!(wait(ro_child) & 0x7f, 11);
+    // 改回读写并经 mremap(MREMAP_MAYMOVE|MREMAP_FIXED) 搬迁后，新基址下方仍可自动扩页。
+    assert_eq!(call(NR_MPROTECT, ro_top, 4096, 3), 0);
+    let mv_arena = syscall(NR_MMAP, [0, 4 * 4096, 3, 0x22, (-1isize) as usize, 0]);
+    assert!(mv_arena > 0);
+    let mv_base = mv_arena as usize;
+    assert_eq!(call(NR_MUNMAP, mv_base, 4 * 4096, 0), 0);
+    let mv_top = mv_base + 3 * 4096;
+    assert_eq!(
+        syscall(NR_MREMAP, [ro_top, 4096, 4096, 3, mv_top, 0]) as usize,
+        mv_top
+    );
+    unsafe {
+        core::ptr::write_volatile((mv_top - 4096) as *mut u8, 0x77);
+        assert_eq!(core::ptr::read_volatile((mv_top - 4096) as *const u8), 0x77);
+    }
+    assert_eq!(call(NR_MUNMAP, mv_top - 4096, 2 * 4096, 0), 0);
 }
 
 fn check_cgroupfs() {

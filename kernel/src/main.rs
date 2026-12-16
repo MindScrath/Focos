@@ -113,6 +113,15 @@ impl ProcStateProvider for KernelProcProvider {
         process::runtime::pid_maps(pid)
     }
 
+    fn pid_pagemap_read(
+        &self,
+        pid: Option<u64>,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, focos_kernel::fs::FsError> {
+        process::runtime::pid_pagemap_read(pid, offset, buf)
+    }
+
     fn pid_fds(
         &self,
         pid: Option<u64>,
