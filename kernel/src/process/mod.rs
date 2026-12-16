@@ -1950,6 +1950,7 @@ impl Scheduler {
         self.zombies.retain(|z| {
             if ns.is_same_or_ancestor_of(&z.pid_ns) && !parent_outside_ns(z.parent) {
                 z.pid_ns.unregister_global(z.pid);
+                z.pidfd_state.mark_reaped();
                 runtime::unregister_tgid(z.pid);
                 false
             } else {
@@ -2604,6 +2605,7 @@ pub unsafe fn run(
         uts_nodename,
         uts_domainname: [0u8; 65],
     };
+    let root_pid_ns = PidNamespace::root();
     let init = Task {
         pid: 1,
         tgid: 1,
@@ -2617,8 +2619,8 @@ pub unsafe fn run(
         exit_signal: SIGCHLD,
         files: files.clone(),
         mount_ns,
-        pid_ns: PidNamespace::root(),
-        pid_ns_for_children: PidNamespace::root(),
+        pid_ns: root_pid_ns.clone(),
+        pid_ns_for_children: root_pid_ns,
         context,
         memory: Rc::new(RefCell::new(memory)),
         fds,

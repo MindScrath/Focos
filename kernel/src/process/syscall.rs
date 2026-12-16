@@ -2588,7 +2588,7 @@ impl Scheduler {
                 if pid <= 0 || flags & !abi::PIDFD_NONBLOCK != 0 {
                     return Err(EINVAL);
                 }
-                let pid_u = pid as usize;
+                let pid_u = task.pid_ns.global_of(pid as usize).ok_or(ESRCH)?;
                 let state = if task.pid == pid_u {
                     if task.tgid != pid_u {
                         return Err(EINVAL);
@@ -2660,6 +2660,10 @@ impl Scheduler {
                 if reaped {
                     return Err(ESRCH);
                 }
+                let local_target = task.pid_ns.vpid_of(target_tgid);
+                if local_target == 0 {
+                    return Err(EINVAL);
+                }
                 if exited {
                     // 未回收僵尸：校验权限后返回 0（对齐 Linux pidfd_send_signal / kill 僵尸语义）。
                     let z = self
@@ -2690,7 +2694,7 @@ impl Scheduler {
                 return self.send_signal_with_info(
                     task,
                     nr::KILL,
-                    target_tgid,
+                    local_target,
                     sig as usize,
                     0,
                     queued,
@@ -5498,7 +5502,7 @@ impl Scheduler {
                     if !task.has_ctty || owner_sid == 0 || owner_sid != task.session {
                         return Err(ENOTTY);
                     }
-                    let pgrp = tty.fg_pgrp() as i32;
+                    let pgrp = task.pid_ns.vpid_of(tty.fg_pgrp()) as i32;
                     task.memory.borrow().write(arg, &pgrp.to_le_bytes())?;
                     return Ok(0);
                 }
@@ -5513,7 +5517,7 @@ impl Scheduler {
                     if !task.has_ctty || owner_sid == 0 || owner_sid != task.session {
                         return Err(ENOTTY);
                     }
-                    let target = pgid as usize;
+                    let target = task.pid_ns.global_of(pgid as usize).ok_or(ESRCH)?;
                     let exists = task.group == target
                         || self.live().any(|t| t.group == target)
                         || self.zombies.iter().any(|z| z.group == target);
@@ -5539,7 +5543,7 @@ impl Scheduler {
                     if owner_sid == 0 || !task.has_ctty || owner_sid != task.session {
                         return Err(ENOTTY);
                     }
-                    let sid = owner_sid as i32;
+                    let sid = task.pid_ns.vpid_of(owner_sid) as i32;
                     task.memory.borrow().write(arg, &sid.to_le_bytes())?;
                     return Ok(0);
                 }
