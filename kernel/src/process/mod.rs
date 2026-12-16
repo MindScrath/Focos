@@ -2688,7 +2688,7 @@ pub unsafe fn run(
     frequency: u64,
     trace: bool,
 ) -> Result<i32> {
-    let before = mm::available_frames();
+    let before = mm::available_frames() + mm::tmpfs_allocated_frames();
     let env = vec![
         format!("PATH={cwd}:/bin:/usr/bin").into_bytes(),
         format!("PWD={cwd}").into_bytes(),
@@ -2822,7 +2822,7 @@ pub unsafe fn run(
             "FocOS cleanup: file mapping reap failed errno={errno}\n"
         ));
     }
-    let after = mm::available_frames();
+    let after = mm::available_frames() + mm::tmpfs_allocated_frames();
     if before != after {
         hal::console_write_fmt(format_args!(
             "FocOS cleanup: frame leak before={before} after={after}\n"

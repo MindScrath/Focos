@@ -6103,6 +6103,7 @@ extern "C" fn start(stack: *const usize) -> ! {
             b"user: pidfd pagemap growsdown",
             check_pidfd_pagemap_growsdown,
         ),
+        probe(b"user: tmpfs physical page store", check_tmpfs_page_store),
         probe(b"user: pidns", check_pidns),
         probe(
             b"user: uts ipc net namespaces",
@@ -11506,8 +11507,25 @@ fn check_oom_cap_mm_fixes() {
     assert_eq!(call(NR_MUNMAP, nb_map as usize, 16384, 0), 0);
 
     // 存活文件在 ENOSPC 下 munmap 须释放 VMA 且保留脏页，释放空间后 fsync 重试必须完整落盘
-    let retry_path = c"/tmp/munmap_retry_test".as_ptr() as usize;
-    let filler_path = c"/tmp/munmap_filler_test".as_ptr() as usize;
+    // 使用 size=1M 独立 tmpfs 挂载触发受控 ENOSPC，避免受物理页帧容量上限影响。
+    let enospc_dir = c"/tmp/enospc_mnt".as_ptr() as usize;
+    assert_eq!(call(34, AT_FDCWD, enospc_dir, 0o755), 0); // mkdirat
+    assert_eq!(
+        syscall(
+            40, // mount
+            [
+                c"none".as_ptr() as usize,
+                enospc_dir,
+                c"tmpfs".as_ptr() as usize,
+                0,
+                c"size=1M".as_ptr() as usize,
+                0,
+            ]
+        ),
+        0
+    );
+    let retry_path = c"/tmp/enospc_mnt/munmap_retry_test".as_ptr() as usize;
+    let filler_path = c"/tmp/enospc_mnt/munmap_filler_test".as_ptr() as usize;
     let rfd = syscall(
         NR_OPENAT,
         [AT_FDCWD, retry_path, O_CREAT_RDWR_TRUNC, 0o600, 0, 0],
@@ -11521,7 +11539,7 @@ fn check_oom_cap_mm_fixes() {
     assert!(ffd >= 0);
     let block = [0x42u8; 4096];
     let mut filled_enospc = false;
-    for _ in 0..2200 {
+    for _ in 0..300 {
         let n = write(ffd as usize, &block);
         if n == -28 {
             filled_enospc = true;
@@ -11563,10 +11581,10 @@ fn check_oom_cap_mm_fixes() {
     assert_eq!(call(NR_CLOSE, rfd as usize, 0, 0), 0);
     assert_eq!(call(NR_UNLINKAT, AT_FDCWD, retry_path, 0), 0);
 
-    // CLONE_NEWNS 子命名空间对父命名空间仍挂载的共享 /tmp 文件写脏页遇 ENOSPC 后退出，
+    // CLONE_NEWNS 子命名空间对父命名空间仍挂载的共享 tmpfs 文件写脏页遇 ENOSPC 后退出，
     // 不可误判为已卸载 TmpFs 而丢弃脏页；父命名空间释放空间后 fsync 必须完整落盘。
-    let ns_retry_path = c"/tmp/munmap_ns_retry".as_ptr() as usize;
-    let ns_filler_path = c"/tmp/munmap_ns_filler".as_ptr() as usize;
+    let ns_retry_path = c"/tmp/enospc_mnt/munmap_ns_retry".as_ptr() as usize;
+    let ns_filler_path = c"/tmp/enospc_mnt/munmap_ns_filler".as_ptr() as usize;
     let ns_child = fork();
     if ns_child == 0 {
         assert_eq!(call(NR_UNSHARE, 0x20000, 0, 0), 0); // CLONE_NEWNS
@@ -11582,7 +11600,7 @@ fn check_oom_cap_mm_fixes() {
         );
         assert!(ffd2 >= 0);
         let mut hit = false;
-        for _ in 0..2200 {
+        for _ in 0..300 {
             let n = write(ffd2 as usize, &block);
             if n == -28 {
                 hit = true;
@@ -11617,6 +11635,8 @@ fn check_oom_cap_mm_fixes() {
     assert_eq!(ns_b[0], 0x66);
     assert_eq!(call(NR_CLOSE, p_nfd as usize, 0, 0), 0);
     assert_eq!(call(NR_UNLINKAT, AT_FDCWD, ns_retry_path, 0), 0);
+    assert_eq!(call(39, enospc_dir, 0, 0), 0); // umount2
+    assert_eq!(call(NR_UNLINKAT, AT_FDCWD, enospc_dir, 0x200), 0);
 
     let big_path = c"/tmp/munmap_enospc_test".as_ptr() as usize;
     let bfd = syscall(
@@ -12576,6 +12596,187 @@ fn check_ltp_signal_cap_edge() {
         exit(0);
     }
     assert_eq!(wait(cap_child), 0);
+}
+
+fn check_tmpfs_page_store() {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct StatFs {
+        f_type: i64,
+        f_bsize: i64,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_fsid: [i32; 2],
+        f_namelen: i64,
+        f_frsize: i64,
+        f_flags: i64,
+        f_spare: [i64; 4],
+    }
+    const _: () = assert!(core::mem::size_of::<StatFs>() == 120);
+    const _: () = assert!(core::mem::offset_of!(StatFs, f_blocks) == 16);
+
+    const NR_UNLINKAT: usize = 35;
+    const NR_STATFS: usize = 43;
+    const NR_FTRUNCATE: usize = 46;
+    const NR_FALLOCATE: usize = 47;
+    const NR_OPENAT: usize = 56;
+    const NR_CLOSE: usize = 57;
+    const NR_PREAD64: usize = 67;
+    const NR_PWRITE64: usize = 68;
+    const AT_FDCWD: usize = (-100isize) as usize;
+
+    let mut st = StatFs::default();
+    assert_eq!(
+        call(
+            NR_STATFS,
+            c"/tmp".as_ptr() as usize,
+            (&mut st as *mut StatFs) as usize,
+            0
+        ),
+        0
+    );
+    // 物理页帧后端在 128M/1G QEMU 下容量均远大于旧 8 MiB（2048 页）堆上限。
+    assert!(st.f_blocks > 2048);
+
+    // 预分配 10 MiB 文件（突破旧 8 MiB 上限），校验高偏移读写、打洞与卸载归还页帧。
+    let path = c"/tmp/big_frame_backed.bin";
+    let fd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, path.as_ptr() as usize, 0x42, 0o644, 0, 0],
+    );
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    let ten_mib = 10 * 1024 * 1024usize;
+    assert_eq!(syscall(NR_FALLOCATE, [fd, 0, 0, ten_mib, 0, 0]), 0);
+    let off = 9 * 1024 * 1024usize;
+    let payload = b"FOCOS-TMPFS-FRAME";
+    assert_eq!(
+        syscall(
+            NR_PWRITE64,
+            [fd, payload.as_ptr() as usize, payload.len(), off, 0, 0]
+        ),
+        payload.len() as isize
+    );
+    let mut back = [0u8; 17];
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [fd, back.as_mut_ptr() as usize, back.len(), off, 0, 0]
+        ),
+        payload.len() as isize
+    );
+    assert_eq!(&back, payload);
+
+    // 打洞 + 截断 + 删除确保全部物理页帧归还。
+    assert_eq!(syscall(NR_FALLOCATE, [fd, 3, off, 4096, 0, 0]), 0);
+    assert_eq!(call(NR_FTRUNCATE, fd, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, fd, 0, 0), 0);
+    assert_eq!(call(NR_UNLINKAT, AT_FDCWD, path.as_ptr() as usize, 0), 0);
+
+    // 校验 size=/nr_blocks= 解析、非法参数 EINVAL、size=0 不限与 MS_REMOUNT 调整配额。
+    const NR_MKDIRAT: usize = 34;
+    const NR_UMOUNT2: usize = 39;
+    const NR_MOUNT: usize = 40;
+    const AT_REMOVEDIR: usize = 0x200;
+    const MS_REMOUNT: usize = 0x20;
+    let mp = c"/tmp/tmpfs_opt_mnt";
+    let _ = call(NR_UNLINKAT, AT_FDCWD, mp.as_ptr() as usize, AT_REMOVEDIR);
+    assert_eq!(call(NR_MKDIRAT, AT_FDCWD, mp.as_ptr() as usize, 0o755), 0);
+    for bad in [c"size=", c"size=abc"] {
+        assert_eq!(
+            syscall(
+                NR_MOUNT,
+                [
+                    c"tmpfs".as_ptr() as usize,
+                    mp.as_ptr() as usize,
+                    c"tmpfs".as_ptr() as usize,
+                    0,
+                    bad.as_ptr() as usize,
+                    0,
+                ]
+            ),
+            -22
+        );
+    }
+    // size=0 表示无实例上限（可正常写入，statfs f_blocks=0）；随后 remount 为 nr_blocks=8
+    assert_eq!(
+        syscall(
+            NR_MOUNT,
+            [
+                c"tmpfs".as_ptr() as usize,
+                mp.as_ptr() as usize,
+                c"tmpfs".as_ptr() as usize,
+                0,
+                c"size=0".as_ptr() as usize,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut st0 = StatFs::default();
+    assert_eq!(
+        call(
+            NR_STATFS,
+            mp.as_ptr() as usize,
+            (&mut st0 as *mut StatFs) as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(st0.f_blocks, 0);
+    let f0 = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/tmpfs_opt_mnt/a".as_ptr() as usize,
+            0x42,
+            0o644,
+            0,
+            0,
+        ],
+    );
+    assert!(f0 >= 0);
+    assert_eq!(
+        syscall(
+            NR_PWRITE64,
+            [f0 as usize, b"ok".as_ptr() as usize, 2, 0, 0, 0]
+        ),
+        2
+    );
+    assert_eq!(call(NR_CLOSE, f0 as usize, 0, 0), 0);
+    assert_eq!(
+        syscall(
+            NR_MOUNT,
+            [
+                0,
+                mp.as_ptr() as usize,
+                0,
+                MS_REMOUNT,
+                c"nr_blocks=8".as_ptr() as usize,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut st1 = StatFs::default();
+    assert_eq!(
+        call(
+            NR_STATFS,
+            mp.as_ptr() as usize,
+            (&mut st1 as *mut StatFs) as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(st1.f_blocks, 8);
+    assert_eq!(call(NR_UMOUNT2, mp.as_ptr() as usize, 0, 0), 0);
+    assert_eq!(
+        call(NR_UNLINKAT, AT_FDCWD, mp.as_ptr() as usize, AT_REMOVEDIR),
+        0
+    );
 }
 
 fn check_namespaces_uts_ipc_net() {
