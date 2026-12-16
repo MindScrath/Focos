@@ -550,6 +550,21 @@ impl CgroupTaskBridge for RuntimeCgroupBridge {
             )
         })
     }
+
+    fn can_move_target(&self, tgid: usize) -> Result<(), FsError> {
+        with_active_proc_view(|scheduler, caller| {
+            if caller.creds.cap_effective & super::abi::CAP_SYS_ADMIN != 0 {
+                return Ok(());
+            }
+            let target = find_live_target(scheduler, caller, tgid).ok_or(FsError::NoSuchProcess)?;
+            if caller.creds.euid == target.creds.uid || caller.creds.euid == target.creds.suid {
+                Ok(())
+            } else {
+                Err(FsError::PermissionDenied)
+            }
+        })
+        .unwrap_or(Ok(()))
+    }
 }
 
 static CGROUP_HIERARCHY: spin::Once<Arc<CgroupHierarchy>> = spin::Once::new();

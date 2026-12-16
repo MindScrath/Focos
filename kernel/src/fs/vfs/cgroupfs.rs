@@ -53,6 +53,10 @@ pub trait CgroupTaskBridge: Send + Sync {
     fn current_fs_creds(&self) -> Option<(super::FsCreds, bool)> {
         None
     }
+    /// 校验当前任务是否有权迁移目标进程 `tgid`（对齐 Linux `cgroup_procs_write_permission`）。
+    fn can_move_target(&self, _tgid: usize) -> Result<(), FsError> {
+        Ok(())
+    }
 }
 
 struct NoopTaskBridge;
@@ -347,6 +351,8 @@ impl CgroupHierarchy {
             .get(&tgid)
             .copied()
             .ok_or(FsError::NoSuchProcess)?;
+        // Linux `cgroup_procs_write_permission`：非特权调用者只能迁移与自身 euid 匹配的进程（uid/suid）。
+        self.bridge.can_move_target(tgid)?;
         if old_ino == target_dir_ino {
             return Ok(());
         }
