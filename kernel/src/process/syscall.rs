@@ -2554,8 +2554,158 @@ impl Scheduler {
                 mem.write(b, &head.to_le_bytes())?;
                 0
             }
-            nr::CLONE => return self.fork(task, args),
+            nr::CLONE => return self.fork(task, args, None),
             nr::CLONE3 => return self.clone3(task, a, b),
+            nr::PIDFD_OPEN => {
+                let pid = a as i32;
+                let flags = b as u32;
+                if pid <= 0 || flags & !abi::PIDFD_NONBLOCK != 0 {
+                    return Err(EINVAL);
+                }
+                let pid_u = pid as usize;
+                let state = if task.pid == pid_u {
+                    if task.tgid != pid_u {
+                        return Err(EINVAL);
+                    }
+                    task.pidfd_state.clone()
+                } else if task.tgid == pid_u {
+                    task.pidfd_state.clone()
+                } else if let Some(t) = self.live().find(|t| t.pid == pid_u) {
+                    if t.tgid != pid_u {
+                        return Err(EINVAL);
+                    }
+                    t.pidfd_state.clone()
+                } else if let Some(t) = self.live().find(|t| t.tgid == pid_u) {
+                    t.pidfd_state.clone()
+                } else if let Some(z) = self.zombies.iter().find(|z| z.pid == pid_u) {
+                    z.pidfd_state.clone()
+                } else {
+                    return Err(ESRCH);
+                };
+                task.fds.pidfd(state, flags & abi::PIDFD_NONBLOCK != 0)?
+            }
+            nr::PIDFD_SEND_SIGNAL => {
+                let flags = d as u32;
+                if flags != 0 {
+                    return Err(EINVAL);
+                }
+                let fd = i32::try_from(a as isize)
+                    .ok()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or(EBADF)?;
+                let sig = b as i32;
+                let info_ptr = c;
+                let file = task.fds.get(fd)?;
+                let (target_tgid, exited, reaped) = if let Ok(state) = file.pidfd() {
+                    (state.tgid, state.exited.get(), state.reaped.get())
+                } else if let Ok(node) = file.node()
+                    && node.kind() == NodeKind::Directory
+                    && node
+                        .stats()
+                        .ok()
+                        .is_some_and(|st| st.magic == crate::fs::vfs::pseudo::PROC_SUPER_MAGIC)
+                    && let Some(tgid) = crate::fs::vfs::pseudo::proc_pid_dir_tgid(node.identity().1)
+                {
+                    let alive = task.tgid == tgid || self.live().any(|t| t.tgid == tgid);
+                    let zombie = !alive && self.zombies.iter().any(|z| z.pid == tgid);
+                    (tgid, !alive, !alive && !zombie)
+                } else {
+                    return Err(EBADF);
+                };
+                if !(0..=64).contains(&sig) {
+                    return Err(EINVAL);
+                }
+                let queued = if info_ptr != 0 {
+                    let mut info = [0u8; 128];
+                    task.memory.borrow().read(info_ptr, &mut info)?;
+                    let si_signo = i32::from_le_bytes(info[0..4].try_into().unwrap());
+                    if si_signo != sig {
+                        return Err(EINVAL);
+                    }
+                    let code = i32::from_le_bytes(info[8..12].try_into().unwrap());
+                    let value = usize::from_le_bytes(info[24..32].try_into().unwrap());
+                    if (code >= 0 || code == -6) && target_tgid != task.pid {
+                        return Err(EPERM);
+                    }
+                    Some((code, value))
+                } else {
+                    None
+                };
+                if reaped {
+                    return Err(ESRCH);
+                }
+                if exited {
+                    // 未回收僵尸：校验权限后返回 0（对齐 Linux pidfd_send_signal / kill 僵尸语义）。
+                    let z = self
+                        .zombies
+                        .iter()
+                        .find(|z| z.pid == target_tgid)
+                        .ok_or(ESRCH)?;
+                    if target_tgid != task.tgid && task.creds.cap_effective & abi::CAP_KILL == 0 {
+                        let same_session_cont = sig == 18 && z.session == task.session;
+                        let uid_ok = task.creds.euid == z.uid || task.creds.uid == z.uid;
+                        if !same_session_cont && !uid_ok {
+                            return Err(EPERM);
+                        }
+                    }
+                    return Ok(Action::Return(0));
+                }
+                if target_tgid != task.tgid && task.creds.cap_effective & abi::CAP_KILL == 0 {
+                    let target = self.live_task_by_tgid(target_tgid).ok_or(ESRCH)?;
+                    let same_session_cont = sig == 18 && target.session == task.session;
+                    let uid_ok = task.creds.euid == target.creds.uid
+                        || task.creds.euid == target.creds.suid
+                        || task.creds.uid == target.creds.uid
+                        || task.creds.uid == target.creds.suid;
+                    if !same_session_cont && !uid_ok {
+                        return Err(EPERM);
+                    }
+                }
+                return self.send_signal_with_info(
+                    task,
+                    nr::KILL,
+                    target_tgid,
+                    sig as usize,
+                    0,
+                    queued,
+                );
+            }
+            nr::PIDFD_GETFD => {
+                let flags = c as u32;
+                if flags != 0 {
+                    return Err(EINVAL);
+                }
+                let fd = i32::try_from(a as isize)
+                    .ok()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or(EBADF)?;
+                let target_fd = i32::try_from(b as isize)
+                    .ok()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or(EBADF)?;
+                let file = task.fds.get(fd)?;
+                let state = file.pidfd().map_err(|_| EBADF)?.clone();
+                if state.exited.get() {
+                    return Err(ESRCH);
+                }
+                let orig = if state.tgid == task.tgid {
+                    task.fds.get(target_fd)?
+                } else {
+                    let target = self.live_task_by_tgid(state.tgid).ok_or(ESRCH)?;
+                    let allowed = task.creds.cap_effective & abi::CAP_SYS_PTRACE != 0
+                        || (target.dumpable == 1
+                            && [target.creds.uid, target.creds.euid, target.creds.suid]
+                                == [task.creds.uid; 3]
+                            && [target.creds.gid, target.creds.egid, target.creds.sgid]
+                                == [task.creds.gid; 3]
+                            && target.creds.cap_permitted & !task.creds.cap_permitted == 0);
+                    if !allowed {
+                        return Err(EPERM);
+                    }
+                    target.fds.get(target_fd)?
+                };
+                task.fds.install_cloexec(orig)?
+            }
             nr::KCMP => self.kcmp(task, args)?,
             nr::MEMBARRIER => self.membarrier(task, a as i32, b as u32)?,
             nr::EXECVE => {
@@ -3483,11 +3633,13 @@ impl Scheduler {
         if (ca.stack != 0) != (ca.stack_size != 0) {
             return Err(EINVAL);
         }
-        if (ca.flags as usize) & abi::CLONE_PIDFD != 0 {
-            let pidfd_ptr = usize::try_from(ca.pidfd).map_err(|_| EFAULT)?;
-            task.memory.borrow().check(pidfd_ptr, 4, true)?;
-            return Err(EINVAL);
-        }
+        let pidfd_ptr = if (ca.flags as usize) & abi::CLONE_PIDFD != 0 {
+            let ptr = usize::try_from(ca.pidfd).map_err(|_| EFAULT)?;
+            task.memory.borrow().check(ptr, 4, true)?;
+            Some(ptr)
+        } else {
+            None
+        };
         let sp = if ca.stack != 0 {
             usize::try_from(ca.stack)
                 .ok()
@@ -3504,7 +3656,11 @@ impl Scheduler {
         let parent_tid = usize::try_from(ca.parent_tid).map_err(|_| EINVAL)?;
         let child_tid = usize::try_from(ca.child_tid).map_err(|_| EINVAL)?;
         let tls = usize::try_from(ca.tls).map_err(|_| EINVAL)?;
-        self.fork(task, [combined, sp, parent_tid, tls, child_tid, 0])
+        self.fork(
+            task,
+            [combined, sp, parent_tid, tls, child_tid, 0],
+            pidfd_ptr,
+        )
     }
 
     fn ioprio_set(&mut self, current: &mut Task, which: i32, who: i32, raw: i32) -> Result<()> {
