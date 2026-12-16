@@ -15,9 +15,10 @@ pub use sysfs::SysFs;
 pub use vfs::{
     CGROUP2_SUPER_MAGIC, CTRL_ALL, CTRL_CPU, CTRL_MEMORY, CTRL_PIDS, CgroupFs, CgroupHierarchy,
     CgroupTaskBridge, ConsoleIo, DevFs, DirEntry, Ext4Filesystem, Fat32Filesystem, FdTable,
-    FileTime, Filesystem, FsCreds, FsStats, LoopConfig, LoopControl, LoopDevice, LoopInfo,
-    LoopInfo64, MAY_EXEC, MAY_READ, MAY_WRITE, MagicLinkTarget, Metadata, Mount, MountId,
+    FileTime, Filesystem, FsCreds, FsStats, HeapPageStore, LoopConfig, LoopControl, LoopDevice,
+    LoopInfo, LoopInfo64, MAY_EXEC, MAY_READ, MAY_WRITE, MagicLinkTarget, Metadata, Mount, MountId,
     MountNamespace, NodeKind, NullConsole, OpenFileDescription, OpenFlags, PathBase, ProcFs,
     ProcStateProvider, ProcTaskStatus, SeekFrom, SerialBackend, SharedVfsCore, Termios, Termios2,
-    TmpFs, TtyConsole, TtyReadWait, Vfs, Winsize, dev_major, dev_minor, stat_bytes, statx_bytes,
+    TmpFs, TmpPageStore, TtyConsole, TtyReadWait, Vfs, Winsize, dev_major, dev_minor, stat_bytes,
+    statx_bytes,
 };
