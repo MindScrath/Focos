@@ -318,6 +318,11 @@ pub trait Filesystem: Send + Sync {
     fn is_read_only(&self) -> bool {
         false
     }
+
+    /// 伪文件系统可为少数控制文件（如 `/proc/<pid>/{uid_map,gid_map,setgroups}`）开放写入。
+    fn allows_inode_write(&self, _ino: u64) -> bool {
+        false
+    }
     fn stats(&self) -> Result<FsStats, FsError> {
         Err(FsError::Unsupported)
     }
@@ -580,6 +585,14 @@ impl Mount {
             Err(FsError::ReadOnly)
         } else {
             Ok(())
+        }
+    }
+
+    pub(super) fn check_inode_writable(&self, ino: u64) -> Result<(), FsError> {
+        if !self.read_only.load(Ordering::Relaxed) && self.fs.allows_inode_write(ino) {
+            Ok(())
+        } else {
+            self.check_writable()
         }
     }
 
@@ -2199,7 +2212,7 @@ impl Vfs {
         if (writable || flags.contains(OpenFlags::TRUNC))
             && resolved.meta.kind.writes_filesystem_data()
         {
-            resolved.mount.check_writable()?;
+            resolved.mount.check_inode_writable(resolved.meta.ino)?;
         }
         if writable
             && resolved.meta.kind == NodeKind::BlockDevice

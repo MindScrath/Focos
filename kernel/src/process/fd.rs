@@ -781,6 +781,7 @@ pub struct OpenFile {
     mode: u16,
     flags: Cell<usize>,
     flock: RefCell<Option<(Rc<super::files::FlockTable>, super::files::FlockKey)>>,
+    opener: RefCell<Option<super::OpenerCreds>>,
 }
 
 impl Drop for OpenFile {
@@ -1338,7 +1339,14 @@ impl OpenFile {
             mode,
             flags: Cell::new(flags),
             flock: RefCell::new(None),
+            opener: RefCell::new(None),
         })
+    }
+    pub(super) fn set_opener(&self, opener: super::OpenerCreds) {
+        *self.opener.borrow_mut() = Some(opener);
+    }
+    pub(super) fn opener(&self) -> Option<super::OpenerCreds> {
+        self.opener.borrow().clone()
     }
     pub fn ofd_id(&self) -> u64 {
         self.ofd_id

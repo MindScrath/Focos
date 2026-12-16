@@ -288,7 +288,7 @@ impl OpenFileDescription {
             return Err(FsError::BadFd);
         }
         if self.kind.writes_filesystem_data() {
-            self.mount.check_writable()?;
+            self.mount.check_inode_writable(self.ino)?;
         }
         self.mount.fs.write_at(self.ino, offset, data)
     }
@@ -362,7 +362,7 @@ impl OpenFileDescription {
             return Err(FsError::IsADirectory);
         }
         if self.kind.writes_filesystem_data() {
-            self.mount.check_writable()?;
+            self.mount.check_inode_writable(self.ino)?;
         }
         let mut off = self.offset.lock();
         let n = if append && self.kind == NodeKind::RegularFile {
@@ -487,7 +487,7 @@ impl OpenFileDescription {
     }
 
     pub fn truncate(&self, size: u64) -> Result<(), FsError> {
-        self.mount.check_writable()?;
+        self.mount.check_inode_writable(self.ino)?;
         if self.kind != NodeKind::RegularFile || !self.writable() {
             return Err(FsError::InvalidInput);
         }

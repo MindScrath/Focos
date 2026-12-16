@@ -145,6 +145,39 @@ impl ProcStateProvider for KernelProcProvider {
         process::runtime::pid_fdinfo(pid, fd)
     }
 
+    fn pid_id_map_read(
+        &self,
+        pid: Option<u64>,
+        is_gid: bool,
+    ) -> Result<String, focos_kernel::fs::FsError> {
+        process::runtime::pid_id_map_read(pid, is_gid)
+    }
+
+    fn pid_id_map_write(
+        &self,
+        pid: Option<u64>,
+        is_gid: bool,
+        data: &[u8],
+    ) -> Result<(), focos_kernel::fs::FsError> {
+        process::runtime::pid_id_map_write(pid, is_gid, data)
+    }
+
+    fn pid_setgroups_read(&self, pid: Option<u64>) -> Result<String, focos_kernel::fs::FsError> {
+        process::runtime::pid_setgroups_read(pid)
+    }
+
+    fn pid_setgroups_write(
+        &self,
+        pid: Option<u64>,
+        data: &[u8],
+    ) -> Result<(), focos_kernel::fs::FsError> {
+        process::runtime::pid_setgroups_write(pid, data)
+    }
+
+    fn pid_user_ns_id(&self, pid: Option<u64>) -> Result<u64, focos_kernel::fs::FsError> {
+        process::runtime::pid_user_ns_id(pid)
+    }
+
     fn pid_fd_magic_target(
         &self,
         pid: Option<u64>,
