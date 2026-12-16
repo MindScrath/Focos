@@ -67,6 +67,31 @@ class P0Checks(unittest.TestCase):
         text = p0_text().replace("AFTER=0\n", "AFTER=1\n")
         self.assertTrue(any("AFTER=0" in m for m in probe.check_p0(text)))
 
+    def test_missing_console_device_line_is_rejected(self):
+        """tty 换成别的设备路径、退出码仍 0 时必须失败。"""
+        text = p0_text().replace("/dev/console\n", "/dev/ttyS0\n")
+        problems = probe.check_p0(text)
+        self.assertTrue(any("/dev/console" in m for m in problems), problems)
+
+    def test_console_line_must_precede_tty_status(self):
+        text = p0_text().replace("/dev/console\n", "").replace(
+            "TTY=0\n", "TTY=0\n/dev/console\n")
+        self.assertTrue(any("顺序" in m for m in probe.check_p0(text)))
+
+
+class LineMatch(unittest.TestCase):
+    def test_matches_first_line_after_crlf_and_lf(self):
+        pat = probe._line_re(b"RUN9=9")
+        self.assertTrue(pat.search(b"RUN9=9\r\nnext"))
+        self.assertTrue(pat.search(b"x\nRUN9=9\nnext"))
+        self.assertTrue(pat.search(b"x\r\nRUN9=9\r\nnext"))
+        self.assertTrue(pat.search(b"x\nRUN9=9"))          # 行尾是缓冲结尾
+
+    def test_does_not_match_partial_line(self):
+        pat = probe._line_re(b"RUN9=9")
+        self.assertIsNone(pat.search(b"RUN9=90\r\n"))
+        self.assertIsNone(pat.search(b"xRUN9=9\r\n"))
+
     def test_wrong_hex_fails(self):
         text = p0_text().replace(" 46 4f 43 4f 53 2d 56 49 4d 0a", " 46 4f 43 4f 53 2d 56 49 4d 0a 0a")
         self.assertTrue(any("十六进制" in m for m in probe.check_p0(text)))

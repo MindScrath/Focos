@@ -257,15 +257,15 @@ python -B -m unittest scripts.test_vim_tcp_probe  # 断言自身的反向回归�
 | 工具盘 `alpine-tools-rv64.img` | `d547220caf7b3ce4c1d67560bbed66f4ee491d10718d1ea3e55741019aef5eb4` |
 | 脚本生成的 `proj.tar` | `9ac524f02686e6e396e8247fc381a46a3498eb4e86dafe540b0f0a41d473e0d9` |
 
-**断言口径**：按整行匹配，不做子串匹配——`RUN11=110` 不会满足 `RUN11=11`；状态行还要按先后顺序出现（交换 `RUN9=9` 与 `AFTER=0` 会被拒）。全量、增量、清理、重建四段分别要求命令**恰好**是 `cc -c a.c`/`cc -c b.c`/`cc -o app a.o b.o`、`cc -c b.c`/`cc -o app a.o b.o`（`a.c` 不得重编）、`rm -f app a.o b.o`、清理后到重建前的 `ls` 只剩 `Makefile a.c b.c`、以及清理后的三行重建；少一条链接、多编一次 `a.c`、`ls` 多留产物都会失败（`scripts/test_vim_tcp_probe.py` 14 条反向用例覆盖，含整行匹配、顺序、clean 残留与 `ls` 下标）。
+**断言口径**：按整行匹配，不做子串匹配——`RUN11=110` 不会满足 `RUN11=11`；状态行还要按先后顺序出现（交换 `RUN9=9` 与 `AFTER=0` 会被拒）。全量、增量、清理、重建四段分别要求命令**恰好**是 `cc -c a.c`/`cc -c b.c`/`cc -o app a.o b.o`、`cc -c b.c`/`cc -o app a.o b.o`（`a.c` 不得重编）、`rm -f app a.o b.o`、清理后到重建前的 `ls` 只剩 `Makefile a.c b.c`、以及清理后的三行重建；少一条链接、多编一次 `a.c`、`ls` 多留产物都会失败（`scripts/test_vim_tcp_probe.py` 18 项回归测试覆盖，含正例和反例：整行匹配、顺序、`/dev/console` 实际输出、clean 残留、`ls` 下标、整行正则边界）。
 
-**就绪与断连**：就绪标记按整行定位（`VIM_START` / `RUN9=9`），`p1` 还要求整行 `RUN9=9` 之后再出现 Vim 的 `b.c` 画面与 `~`。读线程在串口 EOF / 断连时置 `eof`，就绪等待与 `DONE` 等待看到 `eof` 即做最后一次缓冲匹配并收尾，不白等超时；已收日志照常落盘，缺输入时约 1 秒内退出 1 并保留 `qemu.err`。
+**就绪与断连**：就绪标记按整行正则定位（兼容 `\r\n`、仅 `\n` 与缓冲首行，`VIM_START` / `RUN9=9`），`p1` 还要求整行 `RUN9=9` 之后再出现 Vim 的 `b.c` 画面与 `~`；读线程与主线程共享缓冲区时加锁。读线程在串口 EOF / 断连时置 `eof`，就绪等待与 `DONE` 等待看到 `eof` 即做最后一次缓冲匹配并收尾，不白等超时；`sendall` 遇断连会捕获并记入失败项，运行与清理包在 `try/finally` 里，已收日志照常落盘、进程与连接照常回收，缺输入时约 1 秒内退出 1 并保留 `qemu.err`。
 
 `p0` 参数保持 `TERM=vt100`、`vim -Nu NONE -i NONE -n edit.txt`，不代答 DSR、不补发 Esc 或 CR：
 
 | 检查 | 结果 |
 |---|---|
-| `tty` | `/dev/console`，`TTY=0` |
+| `tty` | 整行 `/dev/console` 在 `TTY=0` 之前 |
 | `stty -a` 首行 | `speed 115200 baud; rows 24; columns 80`；`BEFORE=0` 表示快照写入成功 |
 | 成批输入后保存 | `VIM=0` |
 | 第二个 Vim 另存副本 | `REOPEN=0` |

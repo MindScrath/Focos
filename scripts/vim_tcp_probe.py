@@ -95,10 +95,18 @@ INC_CMDS = ["cc -c b.c", "cc -o app a.o b.o"]
 REBUILD_CMDS = ["cc -c a.c", "cc -c b.c", "cc -o app a.o b.o"]
 
 # 状态必须按这个先后出现（整行）
-P0_ORDER = ["TTY=0", "BEFORE=0", "VIM=0", "REOPEN=0", "ORIGINAL=0", "COPY=0",
-            "AFTER=0", "DONE"]
+P0_ORDER = ["/dev/console", "TTY=0", "BEFORE=0", "VIM=0", "REOPEN=0", "ORIGINAL=0",
+            "COPY=0", "AFTER=0", "DONE"]
 P1_ORDER = ["BEFORE=0", "FULL=0", "RUN9=9", "VIMB=0", "INC=0", "RUN11=11",
             "CLEAN=0", "REBUILD=0", "RUN11B=11", "AFTER=0", "DONE"]
+
+
+def _line_re(marker: bytes) -> "re.Pattern[bytes]":
+    """整行匹配：行首（或缓冲开头）+ marker + 行尾（\r\n / \n / 缓冲结尾）。
+
+    不能写死 `\n<marker>\r\n`：marker 可能在串口缓冲的第一行，或输出只带 \n。
+    """
+    return re.compile(rb"(?:^|\n)" + re.escape(marker) + rb"(?:\r\n|\n|$)")
 
 
 def build_project(path: pathlib.Path) -> str:
@@ -234,116 +242,141 @@ def run(mode: str, out: pathlib.Path) -> tuple[bytes, int, list[str]]:
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_file,
     )
 
-    # 等 QEMU 连回来；QEMU 自己先退出（路径错、参数错）要立刻报，不能死等 accept
-    deadline = time.time() + 30
+    buf = bytearray()
+    lock = threading.Lock()
+    done = threading.Event()
+    eof = threading.Event()
     console = None
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            problems.append(f"QEMU 提前退出，返回码 {proc.returncode}，见 {err_path}")
-            break
+    reader = None
+
+    def has_done(data: bytes) -> bool:
+        return _line_re(b"DONE").search(data) is not None
+
+    try:
+        # 等 QEMU 连回来；QEMU 自己先退出（路径错、参数错）要立刻报，不能死等 accept
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                problems.append(f"QEMU 提前退出，返回码 {proc.returncode}，见 {err_path}")
+                break
+            try:
+                console, _ = server.accept()
+                break
+            except socket.timeout:
+                continue
+        if console is None:
+            if not problems:
+                problems.append(f"30 秒内 QEMU 未连回串口，见 {err_path}")
+            return b"", proc.returncode or -1, problems
+
+        console.settimeout(0.2)
+
+        def pump() -> None:
+            """串口字节收进缓冲；DONE 只置位，继续收 init exit 与 BOOT_OK。
+
+            EOF / 断连时置 eof，等在外面的循环据此提前收尾，不再白等超时。
+            缓冲区跨线程读写，统一用 lock 保护。
+            """
+            try:
+                while True:
+                    try:
+                        data = console.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except (ConnectionResetError, OSError):
+                        return
+                    if not data:
+                        return
+                    with lock:
+                        buf.extend(data)
+                        if has_done(bytes(buf)):
+                            done.set()
+            finally:
+                eof.set()
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
+
+        def snapshot() -> bytes:
+            with lock:
+                return bytes(buf)
+
+        def wait_after(marker: bytes, patterns: tuple[bytes, ...], timeout: float) -> bool:
+            """只在整行 marker 之后找 patterns，避免被启动日志/构建输出提前满足。"""
+            pat = _line_re(marker)
+            end = time.time() + timeout
+            pos = None
+            while True:
+                snap = snapshot()
+                if pos is None:
+                    match = pat.search(snap)
+                    if match:
+                        pos = match.end()
+                if pos is not None:
+                    tail = snap[pos:]
+                    if all(p in tail for p in patterns):
+                        return True
+                if eof.is_set():
+                    return False
+                if time.time() >= end:
+                    return False
+                time.sleep(0.05)
+
+        if mode == "p0":
+            ready = wait_after(b"VIM_START", (b"~",), 60)
+            batches = [(b"iFOCOS-VIM", 2.0), (b"\x1b", 1.5), (b":wq\r", 2.0)]
+        else:
+            # 全量后先等整行 RUN9=9，再等 Vim 画出 b.c 与成屏 ~
+            ready = wait_after(b"RUN9=9", (b"b.c", b"~"), 90)
+            batches = [(b":s/9/11/\r:wq\r", 2.0)]
+
+        if ready:
+            time.sleep(1.0)
+            for payload, pause in batches:
+                try:
+                    console.sendall(payload)
+                except (ConnectionResetError, BrokenPipeError, OSError) as exc:
+                    # QEMU 中途 panic/退出时发送会断；记下来走统一清理，日志照样落盘
+                    problems.append(f"发送 {payload!r} 时串口断开：{type(exc).__name__}")
+                    break
+                print(f"send {payload!r}", flush=True)
+                time.sleep(pause)
+        else:
+            problems.append("界面未在超时内就绪")
+
+        # 等 DONE 或串口 EOF；断连时保留已收日志并等读线程结束
+        end = time.time() + 180
+        while time.time() < end and not done.is_set() and not eof.is_set():
+            time.sleep(0.1)
+        if not done.is_set():
+            if has_done(snapshot()):
+                done.set()
+            else:
+                problems.append("未看到 DONE（连接中断）" if eof.is_set()
+                                else "180 秒内未看到 DONE")
+    finally:
+        # 正常结束、断连、异常都走这里：先等读线程收尾，再落盘已收日志并回收资源
+        if reader is not None:
+            reader.join(timeout=2.0)
+        if console is not None:
+            try:
+                console.close()
+            except OSError:
+                pass
         try:
-            console, _ = server.accept()
-            break
-        except socket.timeout:
-            continue
-    if console is None:
-        if not problems:
-            problems.append(f"30 秒内 QEMU 未连回串口，见 {err_path}")
-        if proc.poll() is None:
+            server.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
         err_file.close()
-        server.close()
-        (out / "console.log").write_bytes(b"")
-        return b"", proc.returncode or -1, problems
+        raw = bytes(buf)
+        (out / "console.log").write_bytes(raw)
 
-    console.settimeout(0.2)
-    buf = bytearray()
-    done = threading.Event()
-    eof = threading.Event()
-
-    def pump() -> None:
-        """串口字节收进缓冲；DONE 只置位，继续收 init exit 与 BOOT_OK。
-
-        EOF / 断连时置 eof，等在外面的循环据此提前收尾，不再白等超时。
-        """
-        try:
-            while True:
-                try:
-                    data = console.recv(4096)
-                except socket.timeout:
-                    continue
-                except (ConnectionResetError, OSError):
-                    return
-                if not data:
-                    return
-                buf.extend(data)
-                if _has_done(buf):
-                    done.set()
-        finally:
-            eof.set()
-
-    def _has_done(data: bytearray) -> bool:
-        return b"\r\nDONE\r\n" in data or b"\nDONE\r\n" in data
-
-    reader = threading.Thread(target=pump, daemon=True)
-    reader.start()
-
-    def wait_after(marker: bytes, patterns: tuple[bytes, ...], timeout: float) -> bool:
-        """只在整行 marker 之后找 patterns，避免被启动日志/构建输出提前满足。"""
-        line_mark = b"\n" + marker + b"\r\n"
-        end = time.time() + timeout
-        base = -1
-        while True:
-            if base == -1:
-                base = buf.find(line_mark)
-            if base >= 0:
-                tail = buf[base + len(line_mark):]
-                if all(p in tail for p in patterns):
-                    return True
-            if eof.is_set() or proc.poll() is not None and not buf:
-                return False
-            if time.time() >= end:
-                return False
-            time.sleep(0.05)
-
-    if mode == "p0":
-        ready = wait_after(b"VIM_START", (b"~",), 60)
-        batches = [(b"iFOCOS-VIM", 2.0), (b"\x1b", 1.5), (b":wq\r", 2.0)]
-    else:
-        # 全量后先等整行 RUN9=9，再等 Vim 画出 b.c 与成屏 ~
-        ready = wait_after(b"RUN9=9", (b"b.c", b"~"), 90)
-        batches = [(b":s/9/11/\r:wq\r", 2.0)]
-
-    if ready:
-        time.sleep(1.0)
-        for payload, pause in batches:
-            console.sendall(payload)
-            print(f"send {payload!r}", flush=True)
-            time.sleep(pause)
-    else:
-        problems.append("界面未在超时内就绪")
-
-    # 等 DONE 或串口 EOF；断连时保留已收日志并等读线程结束
-    end = time.time() + 180
-    while time.time() < end and not done.is_set() and not eof.is_set():
-        time.sleep(0.1)
-    if not done.is_set():
-        if _has_done(buf):
-            done.set()
-        else:
-            problems.append("未看到 DONE（连接中断）" if eof.is_set() else "180 秒内未看到 DONE")
-    reader.join(timeout=2.0)
-    try:
-        proc.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-    console.close()
-    server.close()
-    err_file.close()
-    (out / "console.log").write_bytes(bytes(buf))
-    return bytes(buf), proc.returncode, problems
+    return raw, proc.returncode, problems
 
 
 def main() -> int:
