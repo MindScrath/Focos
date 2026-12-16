@@ -9,8 +9,11 @@ pub use address::{
     HUGE_PAGE_1G, HUGE_PAGE_2M, KERNEL_MMIO_OFFSET, PAGE_SIZE, PhysAddr, PhysPageNum, VirtAddr,
     VirtPageNum,
 };
+#[cfg(target_arch = "riscv64")]
+pub use frame::PhysicalTmpPageStore;
 pub use frame::{
-    FrameTracker, alloc_frame, alloc_frames, available_frames, init_frame_allocator, total_frames,
+    FrameTracker, alloc_frame, alloc_frames, available_frames, init_frame_allocator,
+    tmpfs_allocated_frames, total_frames,
 };
 pub use heap::{available_heap_bytes, init_heap};
 pub use page_table::{PTEFlags, PageTable, PageTableEntry, UserCopyError};
