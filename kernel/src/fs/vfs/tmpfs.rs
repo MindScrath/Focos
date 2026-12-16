@@ -3,25 +3,130 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::fs::error::FsError;
 use crate::fs::ext4::FsClock;
 use crate::fs::vfs::{DirEntry, FileTime, Filesystem, FsCreds, FsStats, Metadata, NodeKind};
 
-const PAGE_BYTES: usize = 4096;
+pub const PAGE_BYTES: usize = 4096;
 const ROOT_INO: u64 = 1;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
-/// 每个 TmpFs 实例受控的页数上限（8 MiB），避免大临时文件耗尽 32 MiB 内核全局堆。
-const MAX_PAGES: usize = 2048;
+/// 默认堆页后端每个 TmpFs 实例受控的页数上限（8 MiB），避免宿主测试或未注入页帧后端时耗尽内核堆。
+const DEFAULT_HEAP_MAX_PAGES: usize = 2048;
 /// 每个 TmpFs 实例受控的 inode 数量上限，与 `stats()` 一致。
 const MAX_INODES: usize = 4096;
+
+/// 架构无关、`0 unsafe` 的 `TmpFs` 页存储后端接口。
+///
+/// 每次调用均在 `TmpFs` 内部互斥锁保护下执行；页句柄仅由本 `TmpPageStore` 实例解释。
+pub trait TmpPageStore: Send + Sync {
+    /// 批量分配 `count` 页前的堆/预算预检（默认无额外限制）。
+    fn check_batch_budget(&self, _count: usize) -> Result<(), FsError> {
+        Ok(())
+    }
+    /// 分配一个 4 KiB 已清零页，返回不透明页句柄。
+    fn alloc_zero_page(&self) -> Result<u64, FsError>;
+    /// 释放一个已分配的页句柄。
+    fn free_page(&self, handle: u64);
+    /// 读取页内 `[offset..offset + dst.len()]`。
+    fn read_page(&self, handle: u64, offset: usize, dst: &mut [u8]);
+    /// 写入页内 `[offset..offset + src.len()]`。
+    fn write_page(&self, handle: u64, offset: usize, src: &[u8]);
+    /// 将页内 `[offset..offset + len]` 填充为 0。
+    fn zero_range(&self, handle: u64, offset: usize, len: usize);
+    /// 本后端允许的最大页数（`None` 表示无实例上限，对应 `size=0`）。
+    fn max_pages(&self) -> Option<usize>;
+    /// 动态调整本后端的最大页数（用于 `MS_REMOUNT` 的 `size=`/`nr_blocks=`）。
+    fn set_max_pages(&self, _max_pages: Option<usize>) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+    /// 估算当前可用页数（默认按 `max_pages - used_pages`）。
+    fn free_pages(&self, used_pages: usize) -> usize {
+        self.max_pages()
+            .map_or(0, |limit| limit.saturating_sub(used_pages))
+    }
+}
+
+/// 默认基于内核堆 `Box<[u8; 4096]>` 的 `TmpPageStore` 实现（用于宿主单测与小容量 initramfs）。
+pub struct HeapPageStore {
+    max_pages: Mutex<Option<usize>>,
+    next_id: AtomicU64,
+    pages: Mutex<BTreeMap<u64, Box<[u8; PAGE_BYTES]>>>,
+}
+
+impl HeapPageStore {
+    pub fn new(max_pages: usize) -> Self {
+        Self {
+            max_pages: Mutex::new(Some(max_pages)),
+            next_id: AtomicU64::new(1),
+            pages: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl Default for HeapPageStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_HEAP_MAX_PAGES)
+    }
+}
+
+impl TmpPageStore for HeapPageStore {
+    fn alloc_zero_page(&self) -> Result<u64, FsError> {
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(PAGE_BYTES)
+            .map_err(|_| FsError::NoSpace)?;
+        raw.resize(PAGE_BYTES, 0);
+        let boxed: Box<[u8; PAGE_BYTES]> = raw
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| FsError::NoSpace)?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.pages.lock().insert(id, boxed);
+        Ok(id)
+    }
+
+    fn free_page(&self, handle: u64) {
+        self.pages.lock().remove(&handle);
+    }
+
+    fn read_page(&self, handle: u64, offset: usize, dst: &mut [u8]) {
+        if let Some(page) = self.pages.lock().get(&handle) {
+            dst.copy_from_slice(&page[offset..offset + dst.len()]);
+        } else {
+            dst.fill(0);
+        }
+    }
+
+    fn write_page(&self, handle: u64, offset: usize, src: &[u8]) {
+        if let Some(page) = self.pages.lock().get_mut(&handle) {
+            page[offset..offset + src.len()].copy_from_slice(src);
+        }
+    }
+
+    fn zero_range(&self, handle: u64, offset: usize, len: usize) {
+        if let Some(page) = self.pages.lock().get_mut(&handle) {
+            page[offset..offset + len].fill(0);
+        }
+    }
+
+    fn max_pages(&self) -> Option<usize> {
+        *self.max_pages.lock()
+    }
+
+    fn set_max_pages(&self, max_pages: Option<usize>) -> Result<(), FsError> {
+        *self.max_pages.lock() = max_pages;
+        Ok(())
+    }
+}
 
 enum TmpData {
     File {
         size: u64,
-        pages: BTreeMap<u64, Box<[u8; PAGE_BYTES]>>,
+        pages: BTreeMap<u64, u64>,
     },
     Dir {
         parent: u64,
@@ -90,9 +195,23 @@ impl TmpNode {
 struct TmpInner {
     dev: u64,
     clock: FsClock,
+    store: Arc<dyn TmpPageStore>,
     next_ino: u64,
     used_pages: usize,
     nodes: BTreeMap<u64, TmpNode>,
+}
+
+impl Drop for TmpInner {
+    fn drop(&mut self) {
+        for node in self.nodes.values_mut() {
+            if let TmpData::File { pages, .. } = &mut node.data {
+                for (_, handle) in core::mem::take(pages) {
+                    self.store.free_page(handle);
+                }
+            }
+        }
+        self.used_pages = 0;
+    }
 }
 
 impl TmpInner {
@@ -147,36 +266,42 @@ impl TmpInner {
                 scan += take;
             }
         }
-        if self
-            .used_pages
-            .checked_add(missing.len())
-            .is_none_or(|n| n > MAX_PAGES)
+        if let Some(max_pages) = self.store.max_pages()
+            && self
+                .used_pages
+                .checked_add(missing.len())
+                .is_none_or(|n| n > max_pages)
         {
             return Err(FsError::NoSpace);
         }
-        let mut staged: Vec<(u64, Box<[u8; PAGE_BYTES]>)> = Vec::new();
+        self.store.check_batch_budget(missing.len())?;
+        let mut staged: Vec<(u64, u64)> = Vec::new();
         staged
             .try_reserve_exact(missing.len())
             .map_err(|_| FsError::NoSpace)?;
         for page_idx in missing {
-            let mut raw = Vec::new();
-            raw.try_reserve_exact(PAGE_BYTES)
-                .map_err(|_| FsError::NoSpace)?;
-            raw.resize(PAGE_BYTES, 0);
-            let boxed: Box<[u8; PAGE_BYTES]> = raw
-                .into_boxed_slice()
-                .try_into()
-                .map_err(|_| FsError::NoSpace)?;
-            staged.push((page_idx, boxed));
+            match self.store.alloc_zero_page() {
+                Ok(handle) => staged.push((page_idx, handle)),
+                Err(err) => {
+                    for (_, h) in staged {
+                        self.store.free_page(h);
+                    }
+                    return Err(err);
+                }
+            }
         }
         // 第二阶段：提交新页与数据，此阶段不再可能因空间不足失败。
         let added = staged.len();
+        let store = self.store.clone();
         let node = self.node_mut(ino)?;
         let TmpData::File { size, pages } = &mut node.data else {
+            for (_, h) in staged {
+                store.free_page(h);
+            }
             return Err(FsError::InvalidInput);
         };
-        for (page_idx, boxed) in staged {
-            pages.insert(page_idx, boxed);
+        for (page_idx, handle) in staged {
+            pages.insert(page_idx, handle);
         }
         let mut done = 0usize;
         while done < data.len() {
@@ -184,8 +309,8 @@ impl TmpInner {
             let page_idx = pos / PAGE_BYTES as u64;
             let page_off = (pos % PAGE_BYTES as u64) as usize;
             let take = (PAGE_BYTES - page_off).min(data.len() - done);
-            if let Some(page) = pages.get_mut(&page_idx) {
-                page[page_off..page_off + take].copy_from_slice(&data[done..done + take]);
+            if let Some(&handle) = pages.get(&page_idx) {
+                store.write_page(handle, page_off, &data[done..done + take]);
             }
             done += take;
         }
@@ -207,10 +332,23 @@ pub struct TmpFs {
 
 impl TmpFs {
     pub fn with_clock(dev: u64, clock: FsClock) -> Self {
-        Self::with_clock_ro(dev, clock, false)
+        Self::with_clock_ro_store(dev, clock, false, Arc::new(HeapPageStore::default()))
     }
 
     pub fn with_clock_ro(dev: u64, clock: FsClock, read_only: bool) -> Self {
+        Self::with_clock_ro_store(dev, clock, read_only, Arc::new(HeapPageStore::default()))
+    }
+
+    pub fn with_clock_store(dev: u64, clock: FsClock, store: Arc<dyn TmpPageStore>) -> Self {
+        Self::with_clock_ro_store(dev, clock, false, store)
+    }
+
+    pub fn with_clock_ro_store(
+        dev: u64,
+        clock: FsClock,
+        read_only: bool,
+        store: Arc<dyn TmpPageStore>,
+    ) -> Self {
         let now = clock.now_sec_ns().0;
         let mut nodes = BTreeMap::new();
         nodes.insert(
@@ -235,6 +373,7 @@ impl TmpFs {
             inner: Mutex::new(TmpInner {
                 dev,
                 clock,
+                store,
                 next_ino: ROOT_INO + 1,
                 used_pages: 0,
                 nodes,
@@ -264,8 +403,13 @@ impl Filesystem for TmpFs {
 
     fn stats(&self) -> Result<FsStats, FsError> {
         let inner = self.inner.lock();
-        let total_blocks = MAX_PAGES as u64;
-        let free = total_blocks.saturating_sub(inner.used_pages as u64);
+        let (total_blocks, free) = match inner.store.max_pages() {
+            None => (0u64, 0u64),
+            Some(max_pages) => (
+                max_pages as u64,
+                inner.store.free_pages(inner.used_pages) as u64,
+            ),
+        };
         Ok(FsStats {
             magic: TMPFS_MAGIC,
             block_size: PAGE_BYTES as u64,
@@ -278,6 +422,16 @@ impl Filesystem for TmpFs {
             read_only: self.read_only,
             nosuid: false,
         })
+    }
+
+    fn reconfigure_max_pages(&self, max_pages: Option<usize>) -> Result<(), FsError> {
+        let inner = self.inner.lock();
+        if let Some(limit) = max_pages
+            && limit < inner.used_pages
+        {
+            return Err(FsError::InvalidInput);
+        }
+        inner.store.set_max_pages(max_pages)
     }
 
     fn set_times(&self, ino: u64, times: [FileTime; 2]) -> Result<(), FsError> {
@@ -434,8 +588,10 @@ impl Filesystem for TmpFs {
             let page_idx = pos / PAGE_BYTES as u64;
             let page_off = (pos % PAGE_BYTES as u64) as usize;
             let take = (PAGE_BYTES - page_off).min(to_read - done);
-            if let Some(page) = pages.get(&page_idx) {
-                buf[done..done + take].copy_from_slice(&page[page_off..page_off + take]);
+            if let Some(&handle) = pages.get(&page_idx) {
+                inner
+                    .store
+                    .read_page(handle, page_off, &mut buf[done..done + take]);
             } else {
                 buf[done..done + take].fill(0);
             }
@@ -470,6 +626,7 @@ impl Filesystem for TmpFs {
         }
         let mut inner = self.inner.lock();
         let now = inner.now_sec();
+        let store = inner.store.clone();
         let node = inner.node_mut(ino)?;
         let TmpData::File { size, pages } = &mut node.data else {
             return Err(match node.kind() {
@@ -481,13 +638,20 @@ impl Filesystem for TmpFs {
         if new_size < *size {
             let keep_pages = new_size.div_ceil(PAGE_BYTES as u64);
             let before = pages.len();
-            pages.retain(|&idx, _| idx < keep_pages);
+            pages.retain(|&idx, &mut handle| {
+                if idx < keep_pages {
+                    true
+                } else {
+                    store.free_page(handle);
+                    false
+                }
+            });
             freed = before - pages.len();
             let rem = (new_size % PAGE_BYTES as u64) as usize;
             if rem != 0
-                && let Some(tail) = pages.get_mut(&(new_size / PAGE_BYTES as u64))
+                && let Some(&tail) = pages.get(&(new_size / PAGE_BYTES as u64))
             {
-                tail[rem..].fill(0);
+                store.zero_range(tail, rem, PAGE_BYTES - rem);
             }
         }
         *size = new_size;
@@ -530,33 +694,35 @@ impl Filesystem for TmpFs {
                         }
                     }
                 }
-                if inner
-                    .used_pages
-                    .checked_add(missing.len())
-                    .is_none_or(|n| n > MAX_PAGES)
+                if let Some(max_pages) = inner.store.max_pages()
+                    && inner
+                        .used_pages
+                        .checked_add(missing.len())
+                        .is_none_or(|n| n > max_pages)
                 {
                     return Err(FsError::NoSpace);
                 }
-                let mut staged: Vec<(u64, Box<[u8; PAGE_BYTES]>)> = Vec::new();
+                inner.store.check_batch_budget(missing.len())?;
+                let mut staged: Vec<(u64, u64)> = Vec::new();
                 staged
                     .try_reserve_exact(missing.len())
                     .map_err(|_| FsError::NoSpace)?;
                 for page_idx in missing {
-                    let mut raw = Vec::new();
-                    raw.try_reserve_exact(PAGE_BYTES)
-                        .map_err(|_| FsError::NoSpace)?;
-                    raw.resize(PAGE_BYTES, 0);
-                    let boxed: Box<[u8; PAGE_BYTES]> = raw
-                        .into_boxed_slice()
-                        .try_into()
-                        .map_err(|_| FsError::NoSpace)?;
-                    staged.push((page_idx, boxed));
+                    match inner.store.alloc_zero_page() {
+                        Ok(handle) => staged.push((page_idx, handle)),
+                        Err(err) => {
+                            for (_, h) in staged {
+                                inner.store.free_page(h);
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
                 let added = staged.len();
                 let node = inner.node_mut(ino)?;
                 if let TmpData::File { size, pages } = &mut node.data {
-                    for (page_idx, buf) in staged {
-                        pages.insert(page_idx, buf);
+                    for (page_idx, handle) in staged {
+                        pages.insert(page_idx, handle);
                     }
                     if end > *size {
                         *size = end;
@@ -569,6 +735,7 @@ impl Filesystem for TmpFs {
             }
             m if m == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) => {
                 let mut freed = 0usize;
+                let store = inner.store.clone();
                 let node = inner.node_mut(ino)?;
                 let TmpData::File { size, pages } = &mut node.data else {
                     return Err(match node.kind() {
@@ -584,29 +751,39 @@ impl Filesystem for TmpFs {
                     let end_in = ((hole_end - 1) % PAGE_BYTES as u64) as usize + 1;
                     if first_page == last_page {
                         if start_in == 0 && end_in == PAGE_BYTES {
-                            if pages.remove(&first_page).is_some() {
+                            if let Some(h) = pages.remove(&first_page) {
+                                store.free_page(h);
                                 freed += 1;
                             }
-                        } else if let Some(page) = pages.get_mut(&first_page) {
-                            page[start_in..end_in].fill(0);
+                        } else if let Some(&h) = pages.get(&first_page) {
+                            store.zero_range(h, start_in, end_in - start_in);
                         }
                     } else {
                         if start_in == 0 {
-                            if pages.remove(&first_page).is_some() {
+                            if let Some(h) = pages.remove(&first_page) {
+                                store.free_page(h);
                                 freed += 1;
                             }
-                        } else if let Some(page) = pages.get_mut(&first_page) {
-                            page[start_in..].fill(0);
+                        } else if let Some(&h) = pages.get(&first_page) {
+                            store.zero_range(h, start_in, PAGE_BYTES - start_in);
                         }
                         if end_in == PAGE_BYTES {
-                            if pages.remove(&last_page).is_some() {
+                            if let Some(h) = pages.remove(&last_page) {
+                                store.free_page(h);
                                 freed += 1;
                             }
-                        } else if let Some(page) = pages.get_mut(&last_page) {
-                            page[..end_in].fill(0);
+                        } else if let Some(&h) = pages.get(&last_page) {
+                            store.zero_range(h, 0, end_in);
                         }
                         let before = pages.len();
-                        pages.retain(|&idx, _| idx <= first_page || idx >= last_page);
+                        pages.retain(|&idx, &mut h| {
+                            if idx <= first_page || idx >= last_page {
+                                true
+                            } else {
+                                store.free_page(h);
+                                false
+                            }
+                        });
                         freed += before - pages.len();
                     }
                     node.mtime = now;
@@ -920,7 +1097,11 @@ impl Filesystem for TmpFs {
             && let Some(removed) = inner.nodes.remove(&ino)
             && let TmpData::File { pages, .. } = removed.data
         {
-            inner.used_pages = inner.used_pages.saturating_sub(pages.len());
+            let count = pages.len();
+            for (_, handle) in pages {
+                inner.store.free_page(handle);
+            }
+            inner.used_pages = inner.used_pages.saturating_sub(count);
         }
         Ok(())
     }
@@ -1078,5 +1259,89 @@ mod tests {
         fs.init_owner(f2.ino, 600, 601).unwrap();
         let st2 = fs.stat(f2.ino).unwrap();
         assert_eq!((st2.mode & 0o7777, st2.uid, st2.gid), (0o6755, 600, 601));
+    }
+
+    #[test]
+    fn tmpfs_custom_page_store_frees_all_pages_on_rollback_punch_truncate_reap_and_drop() {
+        use core::sync::atomic::AtomicUsize;
+
+        struct CountingStore {
+            inner: HeapPageStore,
+            live: AtomicUsize,
+            fail_after: AtomicUsize,
+        }
+
+        impl TmpPageStore for CountingStore {
+            fn alloc_zero_page(&self) -> Result<u64, FsError> {
+                let live = self.live.load(Ordering::SeqCst);
+                if live >= self.fail_after.load(Ordering::SeqCst) {
+                    return Err(FsError::NoSpace);
+                }
+                let h = self.inner.alloc_zero_page()?;
+                self.live.fetch_add(1, Ordering::SeqCst);
+                Ok(h)
+            }
+            fn free_page(&self, handle: u64) {
+                self.inner.free_page(handle);
+                self.live.fetch_sub(1, Ordering::SeqCst);
+            }
+            fn read_page(&self, handle: u64, offset: usize, dst: &mut [u8]) {
+                self.inner.read_page(handle, offset, dst);
+            }
+            fn write_page(&self, handle: u64, offset: usize, src: &[u8]) {
+                self.inner.write_page(handle, offset, src);
+            }
+            fn zero_range(&self, handle: u64, offset: usize, len: usize) {
+                self.inner.zero_range(handle, offset, len);
+            }
+            fn max_pages(&self) -> Option<usize> {
+                self.inner.max_pages()
+            }
+        }
+
+        let store = Arc::new(CountingStore {
+            inner: HeapPageStore::new(16),
+            live: AtomicUsize::new(0),
+            fail_after: AtomicUsize::new(4),
+        });
+        {
+            let fs = TmpFs::with_clock_store(51, FsClock::default(), store.clone());
+            assert_eq!(fs.stats().unwrap().blocks, 16);
+            let root = fs.root_inode();
+            let f = fs.create_file(root, "big", 0o644).unwrap();
+
+            // 预分配 6 页中途在第 4 页失败时，已分配的 4 页必须完整回滚释放。
+            assert_eq!(
+                fs.fallocate(f.ino, 0, 0, (6 * PAGE_BYTES) as u64),
+                Err(FsError::NoSpace)
+            );
+            assert_eq!(store.live.load(Ordering::SeqCst), 0);
+
+            store.fail_after.store(16, Ordering::SeqCst);
+            fs.fallocate(f.ino, 0, 0, (4 * PAGE_BYTES) as u64).unwrap();
+            assert_eq!(store.live.load(Ordering::SeqCst), 4);
+            fs.write_at(f.ino, PAGE_BYTES as u64, b"tmpfs-ok").unwrap();
+            let mut buf = [0u8; 8];
+            assert_eq!(fs.read_at(f.ino, PAGE_BYTES as u64, &mut buf).unwrap(), 8);
+            assert_eq!(&buf, b"tmpfs-ok");
+
+            // 打洞释放第 1 页，truncate 释放第 2..3 页。
+            fs.fallocate(f.ino, 3, PAGE_BYTES as u64, PAGE_BYTES as u64)
+                .unwrap();
+            assert_eq!(store.live.load(Ordering::SeqCst), 3);
+            fs.truncate(f.ino, PAGE_BYTES as u64).unwrap();
+            assert_eq!(store.live.load(Ordering::SeqCst), 1);
+
+            // 另一个未删除文件在 TmpFs Drop 时也应自动释放全部页。
+            let f2 = fs.create_file(root, "keep", 0o644).unwrap();
+            fs.write_at(f2.ino, 0, b"xy").unwrap();
+            assert_eq!(store.live.load(Ordering::SeqCst), 2);
+
+            let (ino, reap) = fs.unlink(root, "big").unwrap();
+            assert!(reap);
+            fs.reap_unlinked(ino).unwrap();
+            assert_eq!(store.live.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(store.live.load(Ordering::SeqCst), 0);
     }
 }

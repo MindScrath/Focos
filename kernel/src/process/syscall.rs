@@ -5376,6 +5376,71 @@ fn signal_action(
     Ok(())
 }
 
+fn parse_tmpfs_max_pages(data: &str, total_pages: usize) -> Result<Option<Option<usize>>> {
+    let mut result: Option<Option<usize>> = None;
+    for opt in data.split(',').filter(|s| !s.is_empty()) {
+        if let Some(val) = opt.strip_prefix("size=") {
+            if val.is_empty() {
+                return Err(EINVAL);
+            }
+            if let Some(pct_str) = val.strip_suffix('%') {
+                if pct_str.is_empty() || !pct_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(EINVAL);
+                }
+                let pct: u64 = pct_str.parse().map_err(|_| EINVAL)?;
+                // Linux shmem 不限制百分比上限（size=101% 合法），u128 运算与 try_from 防溢出。
+                let pages = if pct == 0 {
+                    None
+                } else {
+                    Some(
+                        usize::try_from((total_pages as u128 * pct as u128) / 100)
+                            .map_err(|_| EINVAL)?,
+                    )
+                };
+                result = Some(pages);
+            } else {
+                let (num_str, mult): (&str, u64) = match val.as_bytes().last() {
+                    Some(b'k' | b'K') => (&val[..val.len() - 1], 1024),
+                    Some(b'm' | b'M') => (&val[..val.len() - 1], 1024 * 1024),
+                    Some(b'g' | b'G') => (&val[..val.len() - 1], 1024 * 1024 * 1024),
+                    Some(b't' | b'T') => (&val[..val.len() - 1], 1024 * 1024 * 1024 * 1024),
+                    _ => (val, 1),
+                };
+                if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(EINVAL);
+                }
+                let bytes = num_str
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(mult))
+                    .ok_or(EINVAL)?;
+                let pages = if bytes == 0 {
+                    None
+                } else {
+                    Some(usize::try_from(bytes.div_ceil(4096)).map_err(|_| EINVAL)?)
+                };
+                result = Some(pages);
+            }
+        } else if let Some(val) = opt.strip_prefix("nr_blocks=") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(EINVAL);
+            }
+            let blocks: u64 = val.parse().map_err(|_| EINVAL)?;
+            // 对齐 Linux shmem_parse_one：超过最大可寻址页数返 EINVAL，不再与 size=0 哨兵冲突。
+            if blocks > (usize::MAX / 4096) as u64 {
+                return Err(EINVAL);
+            }
+            let pages = if blocks == 0 {
+                None
+            } else {
+                Some(usize::try_from(blocks).map_err(|_| EINVAL)?)
+            };
+            result = Some(pages);
+        }
+    }
+    Ok(result)
+}
+
 fn mount_fs(
     task: &Task,
     source_ptr: usize,
@@ -5457,7 +5522,31 @@ fn mount_fs(
                 )
             }
             MS_REMOUNT => {
-                vfs.remount_mount_as(target.base(), &target.name, want_ro, nosuid, &creds)
+                let data = if data_ptr == 0 {
+                    alloc::string::String::new()
+                } else {
+                    task.memory
+                        .borrow()
+                        .string(data_ptr, 4096)
+                        .map_err(|err| if err == ENAMETOOLONG { EINVAL } else { err })?
+                };
+                let max_pages = if !data.is_empty()
+                    && vfs
+                        .stats_as(target.base(), &target.name, &creds)
+                        .is_ok_and(|st| st.magic == 0x0102_1994)
+                {
+                    parse_tmpfs_max_pages(&data, crate::mm::total_frames())?
+                } else {
+                    None
+                };
+                vfs.remount_mount_with_max_pages_as(
+                    target.base(),
+                    &target.name,
+                    want_ro,
+                    nosuid,
+                    max_pages,
+                    &creds,
+                )
             }
             _ => vfs.remount_mount_flags_with_nosuid_as(
                 target.base(),
@@ -5503,13 +5592,24 @@ fn mount_fs(
         static NEXT_TMPFS_DEV: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(20);
         let dev = NEXT_TMPFS_DEV.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let size_pages = parse_tmpfs_max_pages(&data, crate::mm::total_frames())?;
+        let store = match size_pages {
+            Some(pages) => crate::mm::PhysicalTmpPageStore::with_max_pages(pages),
+            None => crate::mm::PhysicalTmpPageStore::new(),
+        };
         return vfs.mount_existing_with_flags_as(
             target.base(),
             &target.name,
             None,
             want_ro,
             nosuid,
-            || Ok(Arc::new(TmpFs::with_clock(dev, clock))),
+            || {
+                Ok(Arc::new(TmpFs::with_clock_store(
+                    dev,
+                    clock,
+                    Arc::new(store),
+                )))
+            },
             &creds,
         );
     }

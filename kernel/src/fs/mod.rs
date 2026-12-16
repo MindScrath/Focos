@@ -14,9 +14,9 @@ pub use fat32::{Fat32DirEntry, Fat32Fs, Fat32Stat};
 pub use sysfs::SysFs;
 pub use vfs::{
     ConsoleIo, DevFs, DirEntry, Ext4Filesystem, Fat32Filesystem, FdTable, FileTime, Filesystem,
-    FsCreds, FsStats, LoopConfig, LoopControl, LoopDevice, LoopInfo, LoopInfo64, MAY_EXEC,
-    MAY_READ, MAY_WRITE, MagicLinkTarget, Metadata, Mount, MountId, MountNamespace, NodeKind,
-    NullConsole, OpenFileDescription, OpenFlags, PathBase, ProcFs, ProcStateProvider,
-    ProcTaskStatus, SeekFrom, SerialBackend, SharedVfsCore, Termios, Termios2, TmpFs, TtyConsole,
-    TtyReadWait, Vfs, Winsize, dev_major, dev_minor, stat_bytes, statx_bytes,
+    FsCreds, FsStats, HeapPageStore, LoopConfig, LoopControl, LoopDevice, LoopInfo, LoopInfo64,
+    MAY_EXEC, MAY_READ, MAY_WRITE, MagicLinkTarget, Metadata, Mount, MountId, MountNamespace,
+    NodeKind, NullConsole, OpenFileDescription, OpenFlags, PathBase, ProcFs, ProcStateProvider,
+    ProcTaskStatus, SeekFrom, SerialBackend, SharedVfsCore, Termios, Termios2, TmpFs, TmpPageStore,
+    TtyConsole, TtyReadWait, Vfs, Winsize, dev_major, dev_minor, stat_bytes, statx_bytes,
 };
