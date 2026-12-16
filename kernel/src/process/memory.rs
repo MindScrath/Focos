@@ -206,11 +206,20 @@ struct AnonArea {
     is_stack: bool,
 }
 
+#[derive(Clone)]
+struct GrowsDownArea {
+    range: Range<usize>,
+    flags: Flags,
+    locked: bool,
+}
+
 pub struct Memory {
     table: RefCell<PageTable>,
     pages: RefCell<BTreeMap<VirtPageNum, Page>>,
     /// 尚未分配物理页帧的私有匿名映射区间（与 `pages` 严格互斥，按 `range.start` 升序无重叠）。
     lazy_anon: RefCell<Vec<AnonArea>>,
+    /// `MAP_GROWSDOWN` 匿名映射区间（用于缺页时按 guard gap 规则向下自动扩展）。
+    growsdown: RefCell<Vec<GrowsDownArea>>,
     file_revision: u64,
     heap_base: usize,
     brk: usize,
@@ -243,6 +252,7 @@ impl Memory {
             table: RefCell::new(PageTable::new_user(mm::kernel_root_ppn()).ok_or(ENOMEM)?),
             pages: RefCell::new(BTreeMap::new()),
             lazy_anon: RefCell::new(Vec::new()),
+            growsdown: RefCell::new(Vec::new()),
             file_revision: 0,
             heap_base: 0,
             brk: 0,
@@ -446,6 +456,51 @@ impl Memory {
             );
         }
         out
+    }
+
+    /// 读取 `/proc/<pid>/pagemap` 二进制页表项（每 8 字节对应 1 个虚拟页）。
+    pub fn read_pagemap(&self, offset: u64, buf: &mut [u8], show_pfn: bool) -> usize {
+        const PM_PRESENT: u64 = 1u64 << 63;
+        const PM_FILE: u64 = 1u64 << 61;
+        const PM_PFN_MASK: u64 = (1u64 << 55) - 1;
+        let max_vpn = (USER_END / PAGE_SIZE) as u64;
+        let pages = self.pages.borrow();
+        let mut written = 0usize;
+        while written < buf.len() {
+            let Some(pos) = offset.checked_add(written as u64) else {
+                break;
+            };
+            let vpn = pos / 8;
+            if vpn >= max_vpn {
+                break;
+            }
+            let entry = if let Ok(vpn_usize) = usize::try_from(vpn)
+                && let Some(p) = pages.get(&VirtPageNum(vpn_usize))
+                && p.frame.present()
+            {
+                let mut val = PM_PRESENT;
+                let is_file = match &p.frame {
+                    PageFrame::Shared { .. } | PageFrame::SharedAnon(_, _) => true,
+                    PageFrame::FilePrivate { copy, .. } => copy.borrow().is_none(),
+                    PageFrame::Private(_) => false,
+                };
+                if is_file {
+                    val |= PM_FILE;
+                }
+                if show_pfn {
+                    val |= (p.frame.ppn().0 as u64) & PM_PFN_MASK;
+                }
+                val
+            } else {
+                0u64
+            };
+            let bytes = entry.to_le_bytes();
+            let sub = (pos % 8) as usize;
+            let take = (8 - sub).min(buf.len() - written);
+            buf[written..written + take].copy_from_slice(&bytes[sub..sub + take]);
+            written += take;
+        }
+        written
     }
 
     fn locked_bytes_usize(&self) -> usize {
@@ -857,6 +912,18 @@ impl Memory {
         new.membarrier_state.set(self.membarrier_state.get());
         new.stack_limit = Rc::new(Cell::new(self.stack_limit.get()));
         new.shm_attachments = self.shm_attachments.clone();
+        let gd = self.growsdown.borrow();
+        new.growsdown
+            .get_mut()
+            .try_reserve_exact(gd.len())
+            .map_err(|_| ENOMEM)?;
+        new.growsdown
+            .get_mut()
+            .extend(gd.iter().cloned().map(|mut area| {
+                area.locked = false;
+                area
+            }));
+        drop(gd);
         let anon = self.lazy_anon.borrow();
         new.lazy_anon
             .get_mut()
@@ -1225,14 +1292,182 @@ impl Memory {
         Ok((space, UserContext::new(entry, sp)))
     }
 
-    fn is_growable_stack_page(&self, vpn: VirtPageNum, limit: usize) -> bool {
+    fn insert_growsdown_area_reserved(&self, area: GrowsDownArea) {
+        self.remove_growsdown_range_reserved(area.range.clone());
+        let mut list = self.growsdown.borrow_mut();
+        let pos = list.partition_point(|a| a.range.start < area.range.start);
+        list.insert(pos, area);
+    }
+
+    fn remove_growsdown_range_reserved(&self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let mut list = self.growsdown.borrow_mut();
+        let mut i = 0;
+        while i < list.len() {
+            let cur = list[i].range.clone();
+            if cur.end <= range.start || cur.start >= range.end {
+                i += 1;
+                continue;
+            }
+            if range.start <= cur.start && range.end >= cur.end {
+                list.remove(i);
+            } else if range.start <= cur.start {
+                list[i].range.start = range.end;
+                i += 1;
+            } else if range.end >= cur.end {
+                list[i].range.end = range.start;
+                i += 1;
+            } else {
+                let flags = list[i].flags;
+                let locked = list[i].locked;
+                list[i].range.end = range.start;
+                list.insert(
+                    i + 1,
+                    GrowsDownArea {
+                        range: range.end..cur.end,
+                        flags,
+                        locked,
+                    },
+                );
+                i += 2;
+            }
+        }
+    }
+
+    fn update_growsdown_range_reserved(
+        &self,
+        range: Range<usize>,
+        flags: Option<Flags>,
+        locked: Option<bool>,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let mut list = self.growsdown.borrow_mut();
+        let mut i = 0;
+        while i < list.len() {
+            let cur = list[i].range.clone();
+            if cur.end <= range.start || cur.start >= range.end {
+                i += 1;
+                continue;
+            }
+            let old_flags = list[i].flags;
+            let old_locked = list[i].locked;
+            let new_flags = flags.unwrap_or(old_flags);
+            let new_locked = locked.unwrap_or(old_locked);
+            let lo = cur.start.max(range.start);
+            let hi = cur.end.min(range.end);
+            if lo == cur.start && hi == cur.end {
+                list[i].flags = new_flags;
+                list[i].locked = new_locked;
+                i += 1;
+            } else if lo == cur.start {
+                list[i].range = hi..cur.end;
+                list.insert(
+                    i,
+                    GrowsDownArea {
+                        range: lo..hi,
+                        flags: new_flags,
+                        locked: new_locked,
+                    },
+                );
+                i += 2;
+            } else if hi == cur.end {
+                list[i].range = cur.start..lo;
+                list.insert(
+                    i + 1,
+                    GrowsDownArea {
+                        range: lo..hi,
+                        flags: new_flags,
+                        locked: new_locked,
+                    },
+                );
+                i += 2;
+            } else {
+                list[i].range = cur.start..lo;
+                list.insert(
+                    i + 1,
+                    GrowsDownArea {
+                        range: lo..hi,
+                        flags: new_flags,
+                        locked: new_locked,
+                    },
+                );
+                list.insert(
+                    i + 2,
+                    GrowsDownArea {
+                        range: hi..cur.end,
+                        flags: old_flags,
+                        locked: old_locked,
+                    },
+                );
+                i += 3;
+            }
+        }
+    }
+
+    fn find_growsdown_candidate(
+        &self,
+        address: usize,
+        limit: usize,
+    ) -> Option<(usize, usize, Flags, bool)> {
+        const STACK_GUARD_GAP: usize = 256 * PAGE_SIZE;
+        if address < PAGE_SIZE {
+            return None;
+        }
+        let list = self.growsdown.borrow();
+        let idx = list.partition_point(|a| a.range.start <= address);
+        let area = list.get(idx)?;
+        let old_start = area.range.start;
+        if address >= old_start {
+            return None;
+        }
+        if limit != usize::MAX && area.range.end.saturating_sub(address) > limit {
+            return None;
+        }
+        let pages = self.pages.borrow();
+        let lo = VirtPageNum(address / PAGE_SIZE);
+        let hi = VirtPageNum(old_start / PAGE_SIZE);
+        if pages.range(lo..hi).next().is_some() || self.range_overlaps_anon(address, old_start) {
+            return None;
+        }
+        let prev_page_end = pages
+            .range(..lo)
+            .next_back()
+            .map_or(0, |(vpn, _)| (vpn.0 + 1) * PAGE_SIZE);
+        let areas = self.lazy_anon.borrow();
+        let ai = areas.partition_point(|a| a.range.start < address);
+        let prev_anon_end = if ai > 0 { areas[ai - 1].range.end } else { 0 };
+        let prev_end = prev_page_end.max(prev_anon_end);
+        if prev_end > 0 && address.saturating_sub(prev_end) < STACK_GUARD_GAP {
+            let prev_is_growsdown = idx > 0 && list[idx - 1].range.end == prev_end;
+            if !prev_is_growsdown {
+                return None;
+            }
+        }
+        Some((idx, old_start, area.flags, area.locked))
+    }
+
+    fn growable_stack_flags(&self, vpn: VirtPageNum, limit: usize) -> Option<Flags> {
         let address = vpn.start_addr().0;
         let max_bytes = limit.min(STACK_CAPACITY).next_multiple_of(PAGE_SIZE);
         let floor = STACK_TOP.saturating_sub(max_bytes);
-        address >= floor
+        if address >= floor
             && address < STACK_TOP
             && !self.has_page(vpn)
             && self.anon_flags(vpn).is_none()
+        {
+            return Some(Flags::R | Flags::W);
+        }
+        if !self.has_page(vpn)
+            && self.anon_flags(vpn).is_none()
+            && let Some((_, _, flags, _)) = self.find_growsdown_candidate(address, limit)
+        {
+            return Some(flags);
+        }
+        None
     }
 
     fn ensure_stack_page_with_limit(
@@ -1240,9 +1475,86 @@ impl Memory {
         vpn: VirtPageNum,
         limit: usize,
         privileged: bool,
+        write_fault: bool,
     ) -> bool {
-        if !self.is_growable_stack_page(vpn, limit)
-            || self.user_virtual_bytes() + PAGE_SIZE > self.rlimit_cur(RLIMIT_AS)
+        let address = vpn.start_addr().0;
+        let max_bytes = limit.min(STACK_CAPACITY).next_multiple_of(PAGE_SIZE);
+        let floor = STACK_TOP.saturating_sub(max_bytes);
+        let is_main_stack = address >= floor
+            && address < STACK_TOP
+            && !self.has_page(vpn)
+            && self.anon_flags(vpn).is_none();
+        if !is_main_stack {
+            let Some((idx, old_start, flags, area_locked)) =
+                self.find_growsdown_candidate(address, limit)
+            else {
+                return false;
+            };
+            if flags.is_empty() || (write_fault && !flags.contains(Flags::W)) {
+                return false;
+            }
+            let effective_locked = area_locked;
+            let grow_bytes = old_start - address;
+            let data_delta = if Self::is_anon_data(flags) {
+                grow_bytes
+            } else {
+                0
+            };
+            let lock_delta = if effective_locked { grow_bytes } else { 0 };
+            if self.user_virtual_bytes().saturating_add(grow_bytes) > self.rlimit_cur(RLIMIT_AS)
+                || self.user_data_bytes().saturating_add(data_delta) > self.rlimit_cur(RLIMIT_DATA)
+                || (effective_locked
+                    && !privileged
+                    && self.locked_bytes_usize().saturating_add(lock_delta)
+                        > self.rlimit_cur(RLIMIT_MEMLOCK))
+            {
+                return false;
+            }
+            let tail_start = address + PAGE_SIZE;
+            if tail_start < old_start && self.lazy_anon.borrow_mut().try_reserve(1).is_err() {
+                return false;
+            }
+            let Ok(frame) = PageFrame::zeroed() else {
+                return false;
+            };
+            if !self
+                .table
+                .borrow_mut()
+                .map(vpn, frame.ppn(), frame.pte_flags(flags) | Flags::U)
+            {
+                self.table.borrow_mut().prune_user_path(vpn);
+                return false;
+            }
+            self.pages.borrow_mut().insert(
+                vpn,
+                Page {
+                    frame,
+                    flags,
+                    text_reloc: false,
+                    relocation_pending: false,
+                    locked: effective_locked,
+                    is_stack: false,
+                },
+            );
+            if tail_start < old_start {
+                let mut areas = self.lazy_anon.borrow_mut();
+                let pos = areas.partition_point(|a| a.range.start < tail_start);
+                areas.insert(
+                    pos,
+                    AnonArea {
+                        range: tail_start..old_start,
+                        flags,
+                        locked: effective_locked,
+                        is_stack: false,
+                    },
+                );
+                Self::coalesce_anon_areas(&mut areas);
+            }
+            self.growsdown.borrow_mut()[idx].range.start = address;
+            self.apply_accounting_delta((0, 0, 0), (grow_bytes, data_delta, lock_delta));
+            return true;
+        }
+        if self.user_virtual_bytes() + PAGE_SIZE > self.rlimit_cur(RLIMIT_AS)
             || (self.def_locked
                 && !privileged
                 && self.locked_bytes_usize() + PAGE_SIZE > self.rlimit_cur(RLIMIT_MEMLOCK))
@@ -1312,26 +1624,38 @@ impl Memory {
                     }
                     need_anon = true;
                 }
-                None if self.is_growable_stack_page(vpn, limit) => {
+                None if self
+                    .growable_stack_flags(vpn, limit)
+                    .is_some_and(|gf| gf.contains(flags)) =>
+                {
                     need_stack_growth = true;
                 }
                 None => return Err(EFAULT),
+            }
+        }
+        if need_stack_growth {
+            for n in pages.clone() {
+                let vpn = VirtPageNum(n);
+                if !self.has_page(vpn) {
+                    if self.anon_flags(vpn).is_some() {
+                        if !self.materialize_anon_page(vpn, flags)? {
+                            return Err(EFAULT);
+                        }
+                    } else if !self.ensure_stack_page_with_limit(
+                        vpn,
+                        limit,
+                        self.privileged.get(),
+                        writable,
+                    ) {
+                        return Err(EFAULT);
+                    }
+                }
             }
         }
         if need_anon {
             for n in pages.clone() {
                 let vpn = VirtPageNum(n);
                 if self.anon_flags(vpn).is_some() && !self.materialize_anon_page(vpn, flags)? {
-                    return Err(EFAULT);
-                }
-            }
-        }
-        if need_stack_growth {
-            for n in pages.clone() {
-                let vpn = VirtPageNum(n);
-                if !self.has_page(vpn)
-                    && !self.ensure_stack_page_with_limit(vpn, limit, self.privileged.get())
-                {
                     return Err(EFAULT);
                 }
             }
@@ -1514,8 +1838,14 @@ impl Memory {
             .unwrap_or(false)
     }
 
-    pub fn grow_stack(&mut self, address: usize, limit: usize, privileged: bool) -> bool {
-        self.ensure_stack_page_with_limit(VirtAddr(address).floor(), limit, privileged)
+    pub fn grow_stack(
+        &mut self,
+        address: usize,
+        limit: usize,
+        privileged: bool,
+        write_fault: bool,
+    ) -> bool {
+        self.ensure_stack_page_with_limit(VirtAddr(address).floor(), limit, privileged, write_fault)
     }
 
     pub fn map_shared_frames(
@@ -1734,6 +2064,7 @@ impl Memory {
         let before = self.range_accounting(aligned_start..aligned_end);
         self.apply_accounting_delta(before, (0, 0, 0));
         self.remove_anon_range_reserved(aligned_start..aligned_end);
+        self.remove_growsdown_range_reserved(aligned_start..aligned_end);
         let lo = VirtPageNum(range.start / PAGE_SIZE);
         let hi = VirtPageNum(range.end.div_ceil(PAGE_SIZE));
         while let Some(&vpn) = self.pages.get_mut().range(lo..hi).next().map(|(k, _)| k) {
@@ -1768,7 +2099,9 @@ impl Memory {
                     self.set_range_locked(old..new, true);
                 }
             } else if new < old {
-                if self.lazy_anon.get_mut().try_reserve(1).is_err() {
+                if self.lazy_anon.get_mut().try_reserve(1).is_err()
+                    || self.growsdown.get_mut().try_reserve(1).is_err()
+                {
                     return self.brk;
                 }
                 self.release(new..old);
@@ -1921,6 +2254,9 @@ impl Memory {
             }
             _ => return Err(EINVAL),
         };
+        if options & MAP_GROWSDOWN != 0 && (shared || file.is_some()) {
+            return Err(EINVAL);
+        }
         let (range, flags) = self.mapping_range(hint, len, prot, options)?;
         let (size, may_write) = if let Some(f) = file {
             if !offset.is_multiple_of(PAGE_SIZE)
@@ -1975,6 +2311,10 @@ impl Memory {
                 .get_mut()
                 .try_reserve(2)
                 .map_err(|_| ENOMEM)?;
+            self.growsdown
+                .get_mut()
+                .try_reserve(2)
+                .map_err(|_| ENOMEM)?;
             self.sync_range(start, range.len(), true, false)?;
             self.release(range.clone());
             self.prune_range(range.clone());
@@ -1984,6 +2324,13 @@ impl Memory {
                 locked,
                 is_stack: false,
             });
+            if options & MAP_GROWSDOWN != 0 {
+                self.insert_growsdown_area_reserved(GrowsDownArea {
+                    range: range.clone(),
+                    flags,
+                    locked,
+                });
+            }
             self.apply_accounting_delta((0, 0, 0), self.range_accounting(range));
             return Ok(start);
         }
@@ -1997,6 +2344,10 @@ impl Memory {
         self.lazy_anon
             .get_mut()
             .try_reserve(1)
+            .map_err(|_| ENOMEM)?;
+        self.growsdown
+            .get_mut()
+            .try_reserve(2)
             .map_err(|_| ENOMEM)?;
         let shared_anon_id = if file.is_none() && shared {
             next_shared_anon_id()
@@ -2050,6 +2401,13 @@ impl Memory {
                 ));
             }
             self.pages.get_mut().insert(vpn, p);
+        }
+        if file.is_none() && !shared && options & MAP_GROWSDOWN != 0 {
+            self.insert_growsdown_area_reserved(GrowsDownArea {
+                range: range.clone(),
+                flags,
+                locked,
+            });
         }
         self.apply_accounting_delta((0, 0, 0), self.range_accounting(range));
         if flags.contains(Flags::X) {
@@ -2157,6 +2515,7 @@ impl Memory {
             page.locked = locked;
         }
         self.update_anon_range_reserved(range.clone(), None, Some(locked));
+        self.update_growsdown_range_reserved(range.clone(), None, Some(locked));
         self.apply_accounting_delta(before, self.range_accounting(range));
     }
 
@@ -2224,6 +2583,10 @@ impl Memory {
             .get_mut()
             .try_reserve(2)
             .map_err(|_| ENOMEM)?;
+        self.growsdown
+            .get_mut()
+            .try_reserve(2)
+            .map_err(|_| ENOMEM)?;
         self.set_range_locked(range.clone(), true);
         if flags & MLOCK_ONFAULT == 0 {
             self.populate_locked_range(range, false)?;
@@ -2240,6 +2603,10 @@ impl Memory {
             return Err(ENOMEM);
         }
         self.lazy_anon
+            .get_mut()
+            .try_reserve(2)
+            .map_err(|_| ENOMEM)?;
+        self.growsdown
             .get_mut()
             .try_reserve(2)
             .map_err(|_| ENOMEM)?;
@@ -2260,6 +2627,9 @@ impl Memory {
             area.locked = locked;
         }
         Self::coalesce_anon_areas(areas);
+        for area in self.growsdown.get_mut().iter_mut() {
+            area.locked = locked;
+        }
         self.locked_bytes.store(
             if locked {
                 self.virtual_bytes.get() as u64
@@ -2345,6 +2715,10 @@ impl Memory {
             return Err(EINVAL);
         }
         self.lazy_anon
+            .get_mut()
+            .try_reserve(1)
+            .map_err(|_| ENOMEM)?;
+        self.growsdown
             .get_mut()
             .try_reserve(1)
             .map_err(|_| ENOMEM)?;
@@ -2658,6 +3032,14 @@ impl Memory {
                 if self.insert_remap_tail(tail, frames) {
                     crate::hal::sync_instruction_cache();
                 }
+                if let Some(area) = self
+                    .growsdown
+                    .get_mut()
+                    .iter_mut()
+                    .find(|a| a.range.end == old_end)
+                {
+                    area.range.end = old_addr + new_len;
+                }
                 self.apply_accounting_delta((0, 0, 0), self.range_accounting(range));
                 return Ok(old_addr);
             }
@@ -2732,6 +3114,26 @@ impl Memory {
                 ai += 1;
             }
         }
+        let mut moved_gd = Vec::new();
+        {
+            let gds = self.growsdown.borrow();
+            let mut gi = gds.partition_point(|a| a.range.end <= old_addr);
+            while gi < gds.len() && gds[gi].range.start < keep_end {
+                let lo = gds[gi].range.start.max(old_addr);
+                let hi = gds[gi].range.end.min(keep_end);
+                let mut new_hi = dst_start + (hi - old_addr);
+                if gds[gi].range.end == old_end && new_len > old_len {
+                    new_hi = dst_range.end;
+                }
+                moved_gd.try_reserve(1).map_err(|_| ENOMEM)?;
+                moved_gd.push(GrowsDownArea {
+                    range: dst_start + (lo - old_addr)..new_hi,
+                    flags: gds[gi].flags,
+                    locked: gds[gi].locked,
+                });
+                gi += 1;
+            }
+        }
         let mut old_vpns = Vec::new();
         let mut moved_vpns = Vec::new();
         {
@@ -2753,6 +3155,10 @@ impl Memory {
         self.lazy_anon
             .get_mut()
             .try_reserve(moved_anon.len() + 3)
+            .map_err(|_| ENOMEM)?;
+        self.growsdown
+            .get_mut()
+            .try_reserve(moved_gd.len() + 3)
             .map_err(|_| ENOMEM)?;
         // 参照 mmap 顺序：先完成旧尾部与固定目标区间的共享页写回，再为实体页分配目标叶表。
         if keep_end < old_end {
@@ -2839,6 +3245,10 @@ impl Memory {
         for area in moved_anon {
             self.insert_anon_area_reserved(area);
         }
+        self.remove_growsdown_range_reserved(old_addr..old_end);
+        for area in moved_gd {
+            self.insert_growsdown_area_reserved(area);
+        }
         any_exec |= self.insert_remap_tail(dst_tail, extra_frames);
         self.apply_accounting_delta(source, self.range_accounting(dst_range.clone()));
         self.prune_range(old_range);
@@ -2913,6 +3323,10 @@ impl Memory {
             }
             areas.try_reserve(2).map_err(|_| ENOMEM)?;
         }
+        self.growsdown
+            .get_mut()
+            .try_reserve(2)
+            .map_err(|_| ENOMEM)?;
         if added > 0 && self.user_data_bytes() + added > self.rlimit_cur(RLIMIT_DATA) {
             return Err(ENOMEM);
         }
@@ -2949,6 +3363,7 @@ impl Memory {
         if has_anon {
             self.update_anon_range_reserved(addr..end_aligned, Some(flags), None);
         }
+        self.update_growsdown_range_reserved(addr..end_aligned, Some(flags), None);
         self.apply_accounting_delta(before, self.range_accounting(addr..end_aligned));
         if flags.contains(Flags::X) {
             crate::hal::sync_instruction_cache();
