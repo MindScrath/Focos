@@ -27,7 +27,7 @@ pub use fat32_adapter::Fat32Filesystem;
 pub use fd::{FdTable, OpenFileDescription};
 pub use loopdev::{LoopConfig, LoopControl, LoopDevice, LoopInfo, LoopInfo64};
 pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider, ProcTaskStatus};
-pub use tmpfs::TmpFs;
+pub use tmpfs::{HeapPageStore, TmpFs, TmpPageStore};
 pub use tty::{SerialBackend, Termios, Termios2, TtyConsole, TtyReadWait, Winsize};
 
 const MAX_SYMLINK_DEPTH: usize = 40;
@@ -309,6 +309,11 @@ pub trait Filesystem: Send + Sync {
     fn is_read_only(&self) -> bool {
         false
     }
+
+    /// 伪文件系统可为少数控制文件（如 `/proc/<pid>/{uid_map,gid_map,setgroups}`）开放写入。
+    fn allows_inode_write(&self, _ino: u64) -> bool {
+        false
+    }
     fn stats(&self) -> Result<FsStats, FsError> {
         Err(FsError::Unsupported)
     }
@@ -410,6 +415,10 @@ pub trait Filesystem: Send + Sync {
         new_name: &str,
     ) -> Result<Option<(u64, bool)>, FsError>;
     fn sync(&self) -> Result<(), FsError>;
+    /// 重挂载时动态调整文件系统最大页数配额（目前仅 `TmpFs` 使用；`None` 表示无上限）。
+    fn reconfigure_max_pages(&self, _max_pages: Option<usize>) -> Result<(), FsError> {
+        Ok(())
+    }
     /// 卸载后端前的持久化与清理；默认执行 `sync()`。
     fn unmount(&self) -> Result<(), FsError> {
         self.sync()
@@ -567,6 +576,14 @@ impl Mount {
             Err(FsError::ReadOnly)
         } else {
             Ok(())
+        }
+    }
+
+    pub(super) fn check_inode_writable(&self, ino: u64) -> Result<(), FsError> {
+        if !self.read_only.load(Ordering::Relaxed) && self.fs.allows_inode_write(ino) {
+            Ok(())
+        } else {
+            self.check_writable()
         }
     }
 
@@ -1721,7 +1738,7 @@ impl Vfs {
         read_only: bool,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
-        self.remount_mount_flags_inner(cwd, target, read_only, None, false, creds)
+        self.remount_mount_flags_inner(cwd, target, read_only, None, false, None, creds)
     }
 
     pub fn remount_mount_flags_with_nosuid<'a>(
@@ -1742,7 +1759,7 @@ impl Vfs {
         nosuid: bool,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
-        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), false, creds)
+        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), false, None, creds)
     }
 
     pub fn remount_mount_as<'a>(
@@ -1753,9 +1770,22 @@ impl Vfs {
         nosuid: bool,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
-        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), true, creds)
+        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), true, None, creds)
     }
 
+    pub fn remount_mount_with_max_pages_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        read_only: bool,
+        nosuid: bool,
+        max_pages: Option<Option<usize>>,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
+        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), true, max_pages, creds)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn remount_mount_flags_inner<'a>(
         &self,
         cwd: impl Into<PathBase<'a>>,
@@ -1763,6 +1793,7 @@ impl Vfs {
         read_only: bool,
         nosuid: Option<bool>,
         sync_on_ro: bool,
+        max_pages: Option<Option<usize>>,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
         let cwd = cwd.into();
@@ -1785,6 +1816,12 @@ impl Vfs {
             if sync_on_ro {
                 node.mount.fs.sync()?;
             }
+        }
+        // 所有可能失败的检查通过后再应用新容量，避免失败的 remount 留下副作用。
+        if let Some(pages) = max_pages
+            && node.mount.fs.name() == "tmpfs"
+        {
+            node.mount.fs.reconfigure_max_pages(pages)?;
         }
         node.mount.read_only.store(read_only, Ordering::Relaxed);
         if let Some(nosuid) = nosuid {
@@ -2122,7 +2159,7 @@ impl Vfs {
         if (writable || flags.contains(OpenFlags::TRUNC))
             && resolved.meta.kind.writes_filesystem_data()
         {
-            resolved.mount.check_writable()?;
+            resolved.mount.check_inode_writable(resolved.meta.ino)?;
         }
         if writable
             && resolved.meta.kind == NodeKind::BlockDevice

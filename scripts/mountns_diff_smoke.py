@@ -536,7 +536,7 @@ extern "C" fn fhs_main() -> ! {
     for bad_mount_flag in [1usize << 20, 1usize << 19, 1usize << 17] {
         assert_eq!(sc(40, 0, c"/".as_ptr() as usize, 0, bad_mount_flag), -22);
     }
-    for bad_ns_flag in [0x2000_0000usize, 0x1000_0000, 0x0200_0000] {
+    for bad_ns_flag in [0x2000_0000usize, 0x0200_0000] {
         assert_eq!(sc(97, bad_ns_flag, 0, 0, 0), -22);
     }
     let msg = b"FHS_PLAIN_ROOTFS_AND_BOUNDARIES_OK\n";

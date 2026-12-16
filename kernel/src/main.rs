@@ -152,6 +152,39 @@ impl ProcStateProvider for KernelProcProvider {
         process::runtime::pid_exe_magic_target(pid)
     }
 
+    fn pid_id_map_read(
+        &self,
+        pid: Option<u64>,
+        is_gid: bool,
+    ) -> Result<String, focos_kernel::fs::FsError> {
+        process::runtime::pid_id_map_read(pid, is_gid)
+    }
+
+    fn pid_id_map_write(
+        &self,
+        pid: Option<u64>,
+        is_gid: bool,
+        data: &[u8],
+    ) -> Result<(), focos_kernel::fs::FsError> {
+        process::runtime::pid_id_map_write(pid, is_gid, data)
+    }
+
+    fn pid_setgroups_read(&self, pid: Option<u64>) -> Result<String, focos_kernel::fs::FsError> {
+        process::runtime::pid_setgroups_read(pid)
+    }
+
+    fn pid_setgroups_write(
+        &self,
+        pid: Option<u64>,
+        data: &[u8],
+    ) -> Result<(), focos_kernel::fs::FsError> {
+        process::runtime::pid_setgroups_write(pid, data)
+    }
+
+    fn pid_user_ns_id(&self, pid: Option<u64>) -> Result<u64, focos_kernel::fs::FsError> {
+        process::runtime::pid_user_ns_id(pid)
+    }
+
     fn pid_fd_magic_target(
         &self,
         pid: Option<u64>,
@@ -400,10 +433,24 @@ fn mount_boot_filesystems(vfs: &Vfs, blocks: DevBlocks, bootargs: &str, total_ki
     vfs.mount("/sys", Arc::new(SysFs::new(sys_blocks)))
         .expect("mount /sys");
     let clock = vfs.clock();
-    vfs.mount("/tmp", Arc::new(TmpFs::with_clock(5, clock)))
-        .expect("mount /tmp");
-    vfs.mount("/dev/shm", Arc::new(TmpFs::with_clock(6, clock)))
-        .expect("mount /dev/shm");
+    vfs.mount(
+        "/tmp",
+        Arc::new(TmpFs::with_clock_store(
+            5,
+            clock,
+            Arc::new(mm::PhysicalTmpPageStore::new()),
+        )),
+    )
+    .expect("mount /tmp");
+    vfs.mount(
+        "/dev/shm",
+        Arc::new(TmpFs::with_clock_store(
+            6,
+            clock,
+            Arc::new(mm::PhysicalTmpPageStore::new()),
+        )),
+    )
+    .expect("mount /dev/shm");
 }
 
 fn run_ext4_root(
@@ -534,9 +581,29 @@ fn reset_init_environment(vfs: &Vfs) -> Result<(), FsError> {
     vfs.umount_mounts_except(&["/", "/dev", "/proc", "/sys", "/tmp", "/dev/shm"])?;
     vfs.umount("/dev/shm")?;
     vfs.umount("/tmp")?;
+    let leaked = mm::tmpfs_allocated_frames();
+    if leaked != 0 {
+        hal::console_write_fmt(format_args!(
+            "FocOS cleanup: tmpfs physical frames still allocated after unmount: {leaked}\n"
+        ));
+    }
     let clock = vfs.clock();
-    vfs.mount("/tmp", Arc::new(TmpFs::with_clock(5, clock)))?;
-    vfs.mount("/dev/shm", Arc::new(TmpFs::with_clock(6, clock)))
+    vfs.mount(
+        "/tmp",
+        Arc::new(TmpFs::with_clock_store(
+            5,
+            clock,
+            Arc::new(mm::PhysicalTmpPageStore::new()),
+        )),
+    )?;
+    vfs.mount(
+        "/dev/shm",
+        Arc::new(TmpFs::with_clock_store(
+            6,
+            clock,
+            Arc::new(mm::PhysicalTmpPageStore::new()),
+        )),
+    )
 }
 
 fn run_ext4_init(vfs: &Vfs, bootargs: &str, frequency: u64) {
