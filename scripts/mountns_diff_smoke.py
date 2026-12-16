@@ -532,11 +532,11 @@ extern "C" fn fhs_main() -> ! {
     assert_eq!(sc(56, CWD, c"/proc/passwd".as_ptr() as usize, 0, 0), -2);
     assert_eq!(sc(56, CWD, c"/musl".as_ptr() as usize, 0, 0), -2);
     assert_eq!(sc(56, CWD, c"/glibc".as_ptr() as usize, 0, 0), -2);
-    // FocOS PR 1 显式拒绝未实现挂载传播与命名空间标志。
+    // FocOS 显式拒绝尚未实现的挂载传播与命名空间标志（NEWPID / NEWUSER / NEWCGROUP）。
     for bad_mount_flag in [1usize << 20, 1usize << 19, 1usize << 17] {
         assert_eq!(sc(40, 0, c"/".as_ptr() as usize, 0, bad_mount_flag), -22);
     }
-    for bad_ns_flag in [0x0200_0000usize, 0x1000_0000, 0x4000_0000] {
+    for bad_ns_flag in [0x0200_0000usize, 0x1000_0000] {
         assert_eq!(sc(97, bad_ns_flag, 0, 0, 0), -22);
     }
     let msg = b"FHS_PLAIN_ROOTFS_AND_BOUNDARIES_OK\n";

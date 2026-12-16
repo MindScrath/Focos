@@ -311,17 +311,25 @@ impl Scheduler {
                 n
             }
             nr::UNSHARE => {
-                const SUPPORTED: usize =
-                    abi::CLONE_FS | abi::CLONE_FILES | abi::CLONE_NEWNS | abi::CLONE_NEWPID;
+                const SUPPORTED: usize = abi::CLONE_FS
+                    | abi::CLONE_FILES
+                    | abi::CLONE_SYSVSEM
+                    | abi::CLONE_NEWNS
+                    | abi::CLONE_NEWUTS
+                    | abi::CLONE_NEWIPC
+                    | abi::CLONE_NEWPID
+                    | abi::CLONE_NEWNET;
                 if a & !SUPPORTED != 0 {
                     return Err(EINVAL);
                 }
                 let new_mount_ns = a & abi::CLONE_NEWNS != 0;
                 let new_pid_ns = a & abi::CLONE_NEWPID != 0;
-                if new_mount_ns && task.creds.euid != 0 {
-                    return Err(EPERM);
-                }
-                if new_pid_ns && task.creds.cap_effective & abi::CAP_SYS_ADMIN == 0 {
+                let new_uts_ns = a & abi::CLONE_NEWUTS != 0;
+                let new_ipc_ns = a & abi::CLONE_NEWIPC != 0;
+                let new_net_ns = a & abi::CLONE_NEWNET != 0;
+                if (new_mount_ns || new_pid_ns || new_uts_ns || new_ipc_ns || new_net_ns)
+                    && task.creds.cap_effective & abi::CAP_SYS_ADMIN == 0
+                {
                     return Err(EPERM);
                 }
                 if new_pid_ns && !Rc::ptr_eq(&task.pid_ns_for_children, &task.pid_ns) {
@@ -346,6 +354,30 @@ impl Scheduler {
                 }
                 if let Some(pid_ns) = next_pid_ns {
                     task.pid_ns_for_children = pid_ns;
+                }
+                if new_uts_ns {
+                    let cloned = task.uts_ns.borrow().clone();
+                    task.uts_ns = Rc::new(RefCell::new(cloned));
+                }
+                if a & (abi::CLONE_SYSVSEM | abi::CLONE_NEWIPC) != 0 {
+                    if Rc::strong_count(&task.sem_undo_id) == 1 {
+                        task.ipc_ns
+                            .borrow_mut()
+                            .sysv
+                            .on_undo_exit(*task.sem_undo_id, task.tgid);
+                    }
+                    // 使用独立高位计数器，避免消耗 PID 空间或与 fork 的 PID 号冲突。
+                    static NEXT_UNSHARE_UNDO_ID: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(1 << 40);
+                    let next_id =
+                        NEXT_UNSHARE_UNDO_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    task.sem_undo_id = Rc::new(next_id);
+                }
+                if new_ipc_ns {
+                    task.ipc_ns = Rc::new(RefCell::new(super::IpcNamespace::default()));
+                }
+                if new_net_ns {
+                    task.net_ns = Rc::new(super::NetNamespace::new_isolated());
                 }
                 0
             }
@@ -1084,7 +1116,7 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 task.fds.check_free_slot()?;
-                let socket = crate::net::socket(a, b & 0xf, c)?;
+                let socket = crate::net::socket_in_ns(task.net_ns.id(), a, b & 0xf, c)?;
                 task.fds.socket(socket, flags)?
             }
             nr::BIND => {
@@ -1957,6 +1989,8 @@ impl Scheduler {
                     return Err(EPERM);
                 }
                 let tgid = task.tgid;
+                let old_group = task.group;
+                let old_session = task.session;
                 task.group = tgid;
                 task.session = tgid;
                 task.has_ctty = false;
@@ -1969,6 +2003,16 @@ impl Scheduler {
                         t.group = tgid;
                         t.session = tgid;
                         t.has_ctty = false;
+                    }
+                }
+                for old_id in [old_group, old_session] {
+                    if old_id != 0
+                        && old_id != task.tgid
+                        && old_id != task.pid
+                        && old_id != task.group
+                        && old_id != task.session
+                    {
+                        self.reap_pid_refs(&task.pid_ns, 0, old_id, 0);
                     }
                 }
                 task.pid_ns.vpid_of(tgid)
@@ -1998,13 +2042,15 @@ impl Scheduler {
                 ] {
                     data[i * 65..i * 65 + text.len()].copy_from_slice(text.as_bytes());
                 }
-                data[65..130].copy_from_slice(&self.uts_nodename);
-                data[325..390].copy_from_slice(&self.uts_domainname);
+                let uts = task.uts_ns.borrow();
+                data[65..130].copy_from_slice(&uts.nodename);
+                data[325..390].copy_from_slice(&uts.domainname);
+                drop(uts);
                 task.memory.borrow().write(a, &data)?;
                 0
             }
             nr::SETHOSTNAME | nr::SETDOMAINNAME => {
-                if task.creds.euid != 0 {
+                if task.creds.cap_effective & abi::CAP_SYS_ADMIN == 0 {
                     return Err(EPERM);
                 }
                 let len = b as isize;
@@ -2016,10 +2062,11 @@ impl Scheduler {
                 if n != 0 {
                     task.memory.borrow().read(a, &mut buf[..n])?;
                 }
+                let mut uts = task.uts_ns.borrow_mut();
                 if number == nr::SETHOSTNAME {
-                    self.uts_nodename = buf;
+                    uts.nodename = buf;
                 } else {
-                    self.uts_domainname = buf;
+                    uts.domainname = buf;
                 }
                 0
             }
@@ -2338,16 +2385,27 @@ impl Scheduler {
                 task.creds.groups = Arc::from(groups);
                 0
             }
-            nr::MSGGET => self.sysv.msgget(a as i32, b, &task.creds)?,
+            nr::MSGGET => task
+                .ipc_ns
+                .borrow_mut()
+                .sysv
+                .msgget(a as i32, b, &task.creds)?,
             nr::MSGSND => {
                 const IPC_NOWAIT: usize = 0o4000;
-                let (mtype, data) =
-                    self.sysv
-                        .msgsnd_prepare(&task.memory.borrow(), a as i32, b, c)?;
-                if !self
-                    .sysv
-                    .try_msgsnd(a as i32, mtype, &data, &task.creds, task.tgid, false)?
-                {
+                let (mtype, data) = task.ipc_ns.borrow().sysv.msgsnd_prepare(
+                    &task.memory.borrow(),
+                    a as i32,
+                    b,
+                    c,
+                )?;
+                if !task.ipc_ns.borrow_mut().sysv.try_msgsnd(
+                    a as i32,
+                    mtype,
+                    &data,
+                    &task.creds,
+                    task.tgid,
+                    false,
+                )? {
                     if d & IPC_NOWAIT != 0 {
                         return Err(EAGAIN);
                     }
@@ -2363,7 +2421,7 @@ impl Scheduler {
             }
             nr::MSGRCV => {
                 const IPC_NOWAIT: usize = 0o4000;
-                if let Some(n) = self.sysv.try_msgrcv(
+                if let Some(n) = task.ipc_ns.borrow_mut().sysv.try_msgrcv(
                     &task.memory.borrow(),
                     a as i32,
                     b,
@@ -2390,10 +2448,19 @@ impl Scheduler {
                     )));
                 }
             }
-            nr::MSGCTL => self
-                .sysv
-                .msgctl(&task.memory.borrow(), a as i32, b, c, &task.creds)?,
-            nr::SEMGET => self.sysv.semget(a as i32, b as i32, c, &task.creds)?,
+            nr::MSGCTL => task.ipc_ns.borrow_mut().sysv.msgctl(
+                &task.memory.borrow(),
+                a as i32,
+                b,
+                c,
+                &task.creds,
+            )?,
+            nr::SEMGET => {
+                task.ipc_ns
+                    .borrow_mut()
+                    .sysv
+                    .semget(a as i32, b as i32, c, &task.creds)?
+            }
             nr::SEMOP | nr::SEMTIMEDOP => {
                 let deadline = if number == nr::SEMTIMEDOP && d != 0 {
                     let mut raw = [0u8; abi::Timespec::SIZE];
@@ -2414,9 +2481,13 @@ impl Scheduler {
                 if c > 500 {
                     return Err(E2BIG);
                 }
-                let ops = self.sysv.read_semops(&task.memory.borrow(), b, c)?;
+                let ops = task
+                    .ipc_ns
+                    .borrow()
+                    .sysv
+                    .read_semops(&task.memory.borrow(), b, c)?;
                 if let super::sysv_ipc::SemOpOutcome::Blocked { num, for_zero } =
-                    self.sysv.try_semop(
+                    task.ipc_ns.borrow_mut().sysv.try_semop(
                         a as i32,
                         &ops,
                         &task.creds,
@@ -2442,8 +2513,9 @@ impl Scheduler {
                 let semid = a as i32;
                 let semnum = b as i32;
                 let (mut ncnt, mut zcnt) = (0usize, 0usize);
-                for (_, wait) in &self.blocked {
-                    if let Wait::SemOp(p) = wait
+                for (waiter, wait) in &self.blocked {
+                    if Rc::ptr_eq(&waiter.ipc_ns, &task.ipc_ns)
+                        && let Wait::SemOp(p) = wait
                         && p.semid == semid
                         && i32::from(p.blocked_num) == semnum
                     {
@@ -2454,7 +2526,7 @@ impl Scheduler {
                         }
                     }
                 }
-                self.sysv.semctl(
+                task.ipc_ns.borrow_mut().sysv.semctl(
                     &task.memory.borrow(),
                     semid,
                     semnum,
@@ -2466,11 +2538,13 @@ impl Scheduler {
                     zcnt,
                 )?
             }
-            nr::SHMGET => task
-                .files
-                .shm
-                .shmget(a as i32, b, c, &task.creds, task.tgid)?,
-            nr::SHMAT => task.files.shm.shmat(
+            nr::SHMGET => {
+                task.ipc_ns
+                    .borrow()
+                    .shm
+                    .shmget(a as i32, b, c, &task.creds, task.tgid)?
+            }
+            nr::SHMAT => task.ipc_ns.borrow().shm.shmat(
                 &mut task.memory.borrow_mut(),
                 a as i32,
                 b,
@@ -2479,14 +2553,12 @@ impl Scheduler {
                 task.tgid,
             )?,
             nr::SHMDT => {
-                task.files
-                    .shm
-                    .shmdt(&mut task.memory.borrow_mut(), a, task.tgid)?;
+                super::shm::ShmTable::shmdt_memory(&mut task.memory.borrow_mut(), a, task.tgid)?;
                 0
             }
             nr::SHMCTL => {
                 let memlock_limit = task.rlimits.borrow()[abi::RLIMIT_MEMLOCK][0];
-                task.files.shm.shmctl(
+                task.ipc_ns.borrow().shm.shmctl(
                     &task.memory.borrow(),
                     a as i32,
                     b,
@@ -2518,7 +2590,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.files.shm.release_ids(&detached, task.tgid);
+                super::shm::ShmTable::release_detached(&detached, task.tgid);
                 result
             }
             nr::MUNMAP => {
@@ -2527,7 +2599,7 @@ impl Scheduler {
                     mem.munmap(a, b)?;
                     mem.take_detached_shm()
                 };
-                task.files.shm.release_ids(&detached, task.tgid);
+                super::shm::ShmTable::release_detached(&detached, task.tgid);
                 let _ = task.files.mappings.reap();
                 0
             }
@@ -2539,7 +2611,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.files.shm.release_ids(&detached, task.tgid);
+                super::shm::ShmTable::release_detached(&detached, task.tgid);
                 let _ = task.files.mappings.reap();
                 result?
             }
@@ -2783,9 +2855,10 @@ impl Scheduler {
                 task.clear_posix_timers();
                 task.robust_list = 0;
                 if Rc::strong_count(&task.memory) == 1 {
-                    task.files
-                        .shm
-                        .detach_all(&mut task.memory.borrow_mut(), task.tgid);
+                    super::shm::ShmTable::detach_all_memory(
+                        &mut task.memory.borrow_mut(),
+                        task.tgid,
+                    );
                 }
                 task.memory = Rc::new(RefCell::new(program.memory));
                 let _ = task.files.mappings.reap();
@@ -2838,7 +2911,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.files.shm.release_ids(&detached, task.tgid);
+                super::shm::ShmTable::release_detached(&detached, task.tgid);
                 // 即使其他 inode 的延迟写回失败，已经安装的映射仍需返回给调用者。
                 let _ = task.files.mappings.reap();
                 result?
@@ -3157,6 +3230,15 @@ impl Scheduler {
         if !exists_in_session {
             return Err(EPERM);
         }
+        let (old_group, target_pid_ns) = if task.tgid == pid {
+            (task.group, task.pid_ns.clone())
+        } else if let Some(t) = self.live().find(|t| t.tgid == pid) {
+            (t.group, t.pid_ns.clone())
+        } else if let Some(z) = self.zombies.iter().find(|z| z.pid == pid) {
+            (z.group, z.pid_ns.clone())
+        } else {
+            (0, task.pid_ns.clone())
+        };
         if task.tgid == pid {
             task.group = group;
         }
@@ -3173,6 +3255,15 @@ impl Scheduler {
             if z.pid == pid {
                 z.group = group;
             }
+        }
+        if old_group != 0
+            && old_group != group
+            && old_group != task.tgid
+            && old_group != task.pid
+            && old_group != task.group
+            && old_group != task.session
+        {
+            self.reap_pid_refs(&target_pid_ns, 0, old_group, 0);
         }
         Ok(())
     }
