@@ -117,15 +117,27 @@ fn map_ptrace_err(errno: isize) -> FsError {
     }
 }
 
-fn zombie_ptrace_check(caller: &Task, target_tgid: usize) -> Option<Result<(), FsError>> {
+fn zombie_ptrace_check(
+    scheduler: &Scheduler,
+    caller: &Task,
+    target_tgid: usize,
+) -> Option<Result<(), FsError>> {
     let tasks = PROC_TASKS.lock();
     let snap = tasks.get(&(target_tgid as u64))?;
     let st = &snap.status;
-    let allowed = caller.creds.euid == 0
-        || caller.tgid as u64 == st.tgid
-        || (snap.dumpable == 1
-            && [st.uid[0], st.uid[1], st.uid[2]] == [caller.creds.euid; 3]
-            && [st.gid[0], st.gid[1], st.gid[2]] == [caller.creds.egid; 3]);
+    let zombie_ns = scheduler
+        .zombies
+        .iter()
+        .find(|z| z.pid == target_tgid)
+        .map(|z| z.user_ns.clone())?;
+    let allowed = caller.ptrace_may_access(
+        target_tgid,
+        [st.uid[0], st.uid[1], st.uid[2]],
+        [st.gid[0], st.gid[1], st.gid[2]],
+        snap.dumpable,
+        &zombie_ns,
+        true,
+    );
     Some(if allowed {
         Ok(())
     } else {
@@ -159,7 +171,7 @@ pub fn pid_maps(pid: Option<u64>) -> Result<String, FsError> {
                 .map_err(map_ptrace_err)?;
             return Ok(target.memory.borrow().format_maps());
         }
-        if let Some(res) = zombie_ptrace_check(caller, target_tgid) {
+        if let Some(res) = zombie_ptrace_check(scheduler, caller, target_tgid) {
             res?;
             return Ok(String::new());
         }
@@ -187,7 +199,7 @@ pub fn pid_pagemap_read(pid: Option<u64>, offset: u64, buf: &mut [u8]) -> Result
             let show_pfn = caller.has_init_cap(super::abi::CAP_SYS_ADMIN);
             return Ok(target.memory.borrow().read_pagemap(offset, buf, show_pfn));
         }
-        if let Some(res) = zombie_ptrace_check(caller, target_tgid) {
+        if let Some(res) = zombie_ptrace_check(scheduler, caller, target_tgid) {
             res?;
             return Ok(0);
         }
@@ -208,7 +220,7 @@ pub fn pid_fds(pid: Option<u64>) -> Result<Vec<usize>, FsError> {
                 .map_err(map_ptrace_err)?;
             return Ok(target.fds.open_fd_numbers());
         }
-        if let Some(res) = zombie_ptrace_check(caller, target_tgid) {
+        if let Some(res) = zombie_ptrace_check(scheduler, caller, target_tgid) {
             res?;
             return Ok(Vec::new());
         }
@@ -283,19 +295,27 @@ pub fn check_pid_ptrace_read(pid: Option<u64>) -> Result<(), FsError> {
                 .map(|_| ())
                 .map_err(map_ptrace_err);
         }
-        zombie_ptrace_check(caller, target_tgid).unwrap_or(Err(FsError::NotFound))
+        zombie_ptrace_check(scheduler, caller, target_tgid).unwrap_or(Err(FsError::NotFound))
     })
     .unwrap_or(Err(FsError::NotFound))
 }
 
 pub fn pid_id_map_read(pid: Option<u64>, is_gid: bool) -> Result<String, FsError> {
-    with_active_proc_view(|scheduler, caller| {
+    with_active_proc_view_opener(|scheduler, caller, opener| {
         let target_tgid = match pid {
             None => caller.tgid,
             Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
         };
-        let target = find_live_target(scheduler, caller, target_tgid).ok_or(FsError::NotFound)?;
-        Ok(target.user_ns.format_map(&caller.user_ns, is_gid))
+        let reader_ns = opener.map_or(&caller.user_ns, |o| &o.user_ns);
+        if let Some(target) = find_live_target(scheduler, caller, target_tgid) {
+            return Ok(target.user_ns.format_map(reader_ns, is_gid));
+        }
+        let z = scheduler
+            .zombies
+            .iter()
+            .find(|z| z.pid == target_tgid)
+            .ok_or(FsError::NotFound)?;
+        Ok(z.user_ns.format_map(reader_ns, is_gid))
     })
     .unwrap_or(Err(FsError::NotFound))
 }
@@ -306,8 +326,19 @@ pub fn pid_user_ns_id(pid: Option<u64>) -> Result<u64, FsError> {
             None => caller.tgid,
             Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
         };
-        let target = find_live_target(scheduler, caller, target_tgid).ok_or(FsError::NotFound)?;
-        Ok(target.user_ns.ns_id())
+        if find_live_target(scheduler, caller, target_tgid).is_some() {
+            let target = scheduler
+                .check_proc_ptrace_read(caller, target_tgid)
+                .map_err(map_ptrace_err)?;
+            return Ok(target.user_ns.ns_id());
+        }
+        zombie_ptrace_check(scheduler, caller, target_tgid).unwrap_or(Err(FsError::NotFound))?;
+        let z = scheduler
+            .zombies
+            .iter()
+            .find(|z| z.pid == target_tgid)
+            .ok_or(FsError::NotFound)?;
+        Ok(z.user_ns.ns_id())
     })
     .unwrap_or(Err(FsError::NotFound))
 }

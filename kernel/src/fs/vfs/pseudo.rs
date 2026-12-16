@@ -1022,10 +1022,13 @@ impl Filesystem for ProcFs {
             || (PROC_PID_NS_USER_BASE + 1..=PROC_PID_NS_USER_BASE + PROC_PID_LIMIT).contains(&ino)
         {
             let pid = (ino != PROC_SELF_NS_USER_INO).then(|| ino - PROC_PID_NS_USER_BASE);
-            let ns_id = self.provider.pid_user_ns_id(pid)?;
-            let target = format!("user:[{ns_id}]");
+            if let Some(p) = pid
+                && !self.provider.pid_exists(p)
+            {
+                return Err(FsError::NotFound);
+            }
             let (uid, gid) = self.provider.pid_fd_owner(pid).unwrap_or((0, 0));
-            let mut meta = Self::proc_meta(ino, NodeKind::Symlink, 0o120777, target.len() as u64);
+            let mut meta = Self::proc_meta(ino, NodeKind::Symlink, 0o120777, 0);
             meta.uid = uid;
             meta.gid = gid;
             return Ok(meta);

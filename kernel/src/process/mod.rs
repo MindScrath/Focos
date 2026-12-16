@@ -301,14 +301,15 @@ impl UserNamespace {
         })
     }
 
-    pub(super) fn new_child(
-        parent: &Rc<Self>,
-        owner_uid: u32,
-        _owner_gid: u32,
-    ) -> Result<Rc<Self>> {
+    pub(super) fn new_child(parent: &Rc<Self>, owner_uid: u32, owner_gid: u32) -> Result<Rc<Self>> {
         // 对齐 Linux 4.9+ create_user_ns: parent_ns->level > 32 时返 -ENOSPC。
         if parent.level > MAX_USER_NS_LEVEL {
             return Err(ENOSPC);
+        }
+        // Linux create_user_ns: 创建者的 euid/egid 必须在父命名空间中已映射，否则返 -EPERM。
+        if parent.kuid_to_ns_opt(owner_uid).is_none() || parent.kgid_to_ns_opt(owner_gid).is_none()
+        {
+            return Err(EPERM);
         }
         Ok(Rc::new(Self {
             id: NEXT_USER_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
@@ -317,7 +318,7 @@ impl UserNamespace {
             owner_uid,
             uid_map: RefCell::new(None),
             gid_map: RefCell::new(None),
-            setgroups_denied: Cell::new(false),
+            setgroups_denied: Cell::new(parent.setgroups_denied.get()),
             setgroups_locked: Cell::new(false),
         }))
     }
@@ -487,21 +488,7 @@ impl UserNamespace {
         opener: Option<&OpenerCreds>,
         data: &[u8],
     ) -> core::result::Result<(), FsError> {
-        let s = core::str::from_utf8(data).map_err(|_| FsError::InvalidInput)?;
-        let token = s.strip_suffix('\n').unwrap_or(s);
-        let deny = match token {
-            "deny" => true,
-            "allow" => false,
-            _ => return Err(FsError::InvalidInput),
-        };
-        if self.level == 0 {
-            return if deny {
-                Err(FsError::NotPermitted)
-            } else {
-                Ok(())
-            };
-        }
-        // 对齐 Linux：打开者与写入者都必须在目标 user_ns 内具备 CAP_SETGID。
+        // 对齐 Linux：打开者与写入者都必须在目标 user_ns 内具备 CAP_SETGID（含初始命名空间）。
         let Some(opener) = opener else {
             return Err(FsError::NotPermitted);
         };
@@ -522,10 +509,18 @@ impl UserNamespace {
         if !writer_ok || !opener_ok {
             return Err(FsError::NotPermitted);
         }
+        let s = core::str::from_utf8(data).map_err(|_| FsError::InvalidInput)?;
+        let token = s.trim_end_matches(|c: char| c.is_ascii_whitespace());
+        let deny = match token {
+            "deny" => true,
+            "allow" => false,
+            _ => return Err(FsError::InvalidInput),
+        };
+        // 初始命名空间或已写入 gid_map（setgroups_locked）后，任何写入一律返 EPERM。
+        if self.level == 0 || self.setgroups_locked.get() {
+            return Err(FsError::NotPermitted);
+        }
         if deny {
-            if self.setgroups_locked.get() && !self.setgroups_denied.get() {
-                return Err(FsError::NotPermitted);
-            }
             self.setgroups_denied.set(true);
             Ok(())
         } else {
@@ -547,6 +542,36 @@ impl UserNamespace {
             return Err(FsError::NotPermitted);
         }
         let parent = self.parent.as_ref().ok_or(FsError::NotPermitted)?;
+        let needed_cap = if is_gid {
+            abi::CAP_SETGID
+        } else {
+            abi::CAP_SETUID
+        };
+        let Some(opener) = opener else {
+            return Err(FsError::NotPermitted);
+        };
+        // Linux map_write: 打开者与写入者所在 user_ns 均须属于 {self, parent} 且在目标 ns 具备 CAP_SETUID/GID。
+        let in_self_or_parent =
+            |ns: &Rc<UserNamespace>| Rc::ptr_eq(ns, self) || Rc::ptr_eq(ns, parent);
+        if !in_self_or_parent(&opener.user_ns)
+            || !in_self_or_parent(&writer.user_ns)
+            || !creds_capable(
+                &opener.user_ns,
+                opener.euid,
+                opener.cap_effective,
+                self,
+                needed_cap,
+            )
+            || !creds_capable(
+                &writer.user_ns,
+                writer.creds.euid,
+                writer.creds.cap_effective,
+                self,
+                needed_cap,
+            )
+        {
+            return Err(FsError::NotPermitted);
+        }
         {
             let cur = if is_gid {
                 self.gid_map.borrow()
@@ -616,18 +641,6 @@ impl UserNamespace {
         if extents.is_empty() {
             return Err(FsError::InvalidInput);
         }
-        let Some(opener) = opener else {
-            return Err(FsError::NotPermitted);
-        };
-        // Linux map_write: 打开者所在 user_ns 必须是目标 ns 或其直接父 ns。
-        if !Rc::ptr_eq(&opener.user_ns, self) && !Rc::ptr_eq(&opener.user_ns, parent) {
-            return Err(FsError::NotPermitted);
-        }
-        let needed_cap = if is_gid {
-            abi::CAP_SETGID
-        } else {
-            abi::CAP_SETUID
-        };
         // 复用 ns_capable 语义：既看祖先命名空间的能力位，也看 parent 创建者（owner_uid）。
         let has_parent_cap = |ns: &Rc<UserNamespace>, euid: u32, cap_eff: u64| {
             creds_capable(ns, euid, cap_eff, parent, needed_cap)
@@ -773,6 +786,33 @@ impl Task {
             target_ns,
             cap,
         )
+    }
+
+    /// 统一 `ptrace_may_access` 门控（覆盖 `/proc`、`process_vm_rw`、`kcmp` 与僵尸目标）。
+    pub(super) fn ptrace_may_access(
+        &self,
+        target_tgid: usize,
+        target_uid_triple: [u32; 3],
+        target_gid_triple: [u32; 3],
+        target_dumpable: u8,
+        target_ns: &Rc<UserNamespace>,
+        use_fscreds: bool,
+    ) -> bool {
+        if target_tgid == self.tgid {
+            return true;
+        }
+        if self.ns_capable(target_ns, abi::CAP_SYS_PTRACE) {
+            return true;
+        }
+        if target_dumpable != 1 || !Rc::ptr_eq(&self.user_ns, target_ns) {
+            return false;
+        }
+        let (my_uid, my_gid) = if use_fscreds {
+            (self.creds.euid, self.creds.egid)
+        } else {
+            (self.creds.uid, self.creds.gid)
+        };
+        target_uid_triple == [my_uid; 3] && target_gid_triple == [my_gid; 3]
     }
 
     pub(super) fn opener_creds(&self) -> OpenerCreds {
@@ -1150,20 +1190,15 @@ impl Scheduler {
             });
         }
         let target = self.live_task_by_tgid(target_tgid).ok_or(ENOENT)?;
-        let Creds {
-            uid,
-            euid,
-            suid,
-            gid,
-            egid,
-            sgid,
-            ..
-        } = target.creds;
-        if caller.creds.euid == 0
-            || (target.dumpable == 1
-                && [uid, euid, suid] == [caller.creds.euid; 3]
-                && [gid, egid, sgid] == [caller.creds.egid; 3])
-        {
+        let tc = &target.creds;
+        if caller.ptrace_may_access(
+            target.tgid,
+            [tc.uid, tc.euid, tc.suid],
+            [tc.gid, tc.egid, tc.sgid],
+            target.dumpable,
+            &target.user_ns,
+            true,
+        ) {
             Ok(target)
         } else {
             Err(EACCES)
@@ -2680,6 +2715,7 @@ fn load_program(
                 env,
                 stack_limit,
                 (caller_creds, &creds),
+                user_ns,
             )?;
             return Ok(Program {
                 memory,

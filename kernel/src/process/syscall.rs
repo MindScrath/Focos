@@ -3573,14 +3573,16 @@ impl Scheduler {
             } else {
                 self.live().find(|t| t.pid as i32 == pid).ok_or(ESRCH)?
             };
-            if target.tgid != task.tgid && task.creds.euid != 0 {
-                let tc = &target.creds;
-                let ok = target.dumpable == 1
-                    && [tc.uid, tc.euid, tc.suid] == [task.creds.uid; 3]
-                    && [tc.gid, tc.egid, tc.sgid] == [task.creds.gid; 3];
-                if !ok {
-                    return Err(EACCES);
-                }
+            let tc = &target.creds;
+            if !task.ptrace_may_access(
+                target.tgid,
+                [tc.uid, tc.euid, tc.suid],
+                [tc.gid, tc.egid, tc.sgid],
+                target.dumpable,
+                &target.user_ns,
+                false,
+            ) {
+                return Err(EACCES);
             }
             Ok(target)
         };
@@ -3948,14 +3950,16 @@ impl Scheduler {
         } else {
             self.live().find(|t| t.pid as i32 == pid).ok_or(ESRCH)?
         };
-        if target.tgid != task.tgid && task.creds.euid != 0 {
-            let tc = &target.creds;
-            let same_real = target.dumpable == 1
-                && [tc.uid, tc.euid, tc.suid] == [task.creds.uid; 3]
-                && [tc.gid, tc.egid, tc.sgid] == [task.creds.gid; 3];
-            if !same_real {
-                return Err(EPERM);
-            }
+        let tc = &target.creds;
+        if !task.ptrace_may_access(
+            target.tgid,
+            [tc.uid, tc.euid, tc.suid],
+            [tc.gid, tc.egid, tc.sgid],
+            target.dumpable,
+            &target.user_ns,
+            false,
+        ) {
+            return Err(EPERM);
         }
         let mut buf = io_buffer(limit.min(PIPE_BUF))?;
         let local_mem = task.memory.borrow();
@@ -4185,10 +4189,29 @@ fn pio(
     } else {
         len
     };
-    if write && len >= 4096 && node.stats().is_ok_and(|st| st.magic == 0x9fa0) {
-        return Err(EINVAL);
-    }
+    let is_procfs = node
+        .stats()
+        .is_ok_and(|st| st.magic == crate::fs::vfs::pseudo::PROC_SUPER_MAGIC);
     let opener = file.opener();
+    if write && is_procfs {
+        if len >= 4096 {
+            return Err(EINVAL);
+        }
+        let mut buf = io_buffer(len)?;
+        let mem = task.memory.borrow();
+        let mut cursor = 0usize;
+        for &(base, size) in vectors {
+            if size == 0 {
+                continue;
+            }
+            mem.read(base, &mut buf[cursor..cursor + size])?;
+            cursor += size;
+        }
+        let got = super::runtime::with_proc_view_opener(scheduler, task, opener.as_ref(), || {
+            node.write_at(offset, &buf).map_err(FsError::to_errno)
+        })?;
+        return Ok(Action::Return(got));
+    }
     let mut buf = io_buffer(max_len.min(PIPE_BUF))?;
     let mut done = 0usize;
     let mem = task.memory.borrow();
@@ -4212,10 +4235,15 @@ fn pio(
                     Ok(got)
                 } else {
                     mem.check(at, n, true)?;
-                    let got = scheduler.with_proc_view(task, || {
-                        node.read_at(offset, &mut buf[..n])
-                            .map_err(FsError::to_errno)
-                    })?;
+                    let got = super::runtime::with_proc_view_opener(
+                        scheduler,
+                        task,
+                        opener.as_ref(),
+                        || {
+                            node.read_at(offset, &mut buf[..n])
+                                .map_err(FsError::to_errno)
+                        },
+                    )?;
                     if mapped_file {
                         task.files
                             .mappings
@@ -4275,10 +4303,30 @@ fn io(
         } else {
             len
         };
-        if write && len >= 4096 && node.stats().is_ok_and(|st| st.magic == 0x9fa0) {
-            return Err(EINVAL);
-        }
+        let is_procfs = node
+            .stats()
+            .is_ok_and(|st| st.magic == crate::fs::vfs::pseudo::PROC_SUPER_MAGIC);
         let opener = file.opener();
+        if write && is_procfs {
+            if len >= 4096 {
+                return Err(EINVAL);
+            }
+            let mut buf = io_buffer(len)?;
+            let mem = task.memory.borrow();
+            let mut cursor = 0usize;
+            for &(base, size) in vectors.iter() {
+                if size == 0 {
+                    continue;
+                }
+                mem.read(base, &mut buf[cursor..cursor + size])?;
+                cursor += size;
+            }
+            let got =
+                super::runtime::with_proc_view_opener(scheduler, task, opener.as_ref(), || {
+                    file.write_with_append(&buf, opts.append)
+                })?;
+            return Ok(Action::Return(got));
+        }
         let mut buf = io_buffer(max_len.min(PIPE_BUF))?;
         let mut done = 0;
         let mem = task.memory.borrow();
@@ -4307,7 +4355,12 @@ fn io(
                     } else {
                         mem.check(at, n, true)?;
                         let offset = node.offset();
-                        let got = scheduler.with_proc_view(task, || file.read(&mut buf[..n]))?;
+                        let got = super::runtime::with_proc_view_opener(
+                            scheduler,
+                            task,
+                            opener.as_ref(),
+                            || file.read(&mut buf[..n]),
+                        )?;
                         if mapped_file {
                             task.files
                                 .mappings
@@ -6178,19 +6231,25 @@ fn copy_between_fds(
             }
             to_write = clamp_fsize_write(task, offset, got)?;
         }
+        let dst_opener = dst.opener();
         let write_res = if let Some(off) = off_out.as_mut() {
             let dst_node = dst.node().map_err(|_| ESPIPE)?;
-            dst_node
-                .write_at(*off, &buf[..to_write])
-                .map_err(FsError::to_errno)
-                .inspect(|&n| {
-                    if dst_node.kind() == NodeKind::RegularFile {
-                        task.files.mappings.wrote(dst_node, *off, &buf[..n]);
-                    }
-                    *off = off.saturating_add(n as u64);
-                })
+            super::runtime::with_proc_view_opener(scheduler, task, dst_opener.as_ref(), || {
+                dst_node
+                    .write_at(*off, &buf[..to_write])
+                    .map_err(FsError::to_errno)
+            })
+            .inspect(|&n| {
+                if dst_node.kind() == NodeKind::RegularFile {
+                    task.files.mappings.wrote(dst_node, *off, &buf[..n]);
+                }
+                *off = off.saturating_add(n as u64);
+            })
         } else {
-            dst.write(&buf[..to_write]).inspect(|&n| {
+            super::runtime::with_proc_view_opener(scheduler, task, dst_opener.as_ref(), || {
+                dst.write(&buf[..to_write])
+            })
+            .inspect(|&n| {
                 if let Ok(dst_node) = dst.node()
                     && dst_node.kind() == NodeKind::RegularFile
                 {
@@ -6575,18 +6634,24 @@ fn handle_splice(
                 }
             }
         }
+        let dst_opener = dst.opener();
         let write_res = if let Some(off) = off_out {
             let dst_node = dst.node().map_err(|_| EINVAL)?;
-            dst_node
-                .write_at(off, &buf[..to_write])
-                .map_err(FsError::to_errno)
-                .inspect(|&n| {
-                    if dst_node.kind() == NodeKind::RegularFile {
-                        task.files.mappings.wrote(dst_node, off, &buf[..n]);
-                    }
-                })
+            super::runtime::with_proc_view_opener(scheduler, task, dst_opener.as_ref(), || {
+                dst_node
+                    .write_at(off, &buf[..to_write])
+                    .map_err(FsError::to_errno)
+            })
+            .inspect(|&n| {
+                if dst_node.kind() == NodeKind::RegularFile {
+                    task.files.mappings.wrote(dst_node, off, &buf[..n]);
+                }
+            })
         } else {
-            dst.write(&buf[..to_write]).inspect(|&n| {
+            super::runtime::with_proc_view_opener(scheduler, task, dst_opener.as_ref(), || {
+                dst.write(&buf[..to_write])
+            })
+            .inspect(|&n| {
                 if let Ok(dst_node) = dst.node()
                     && dst_node.kind() == NodeKind::RegularFile
                 {
