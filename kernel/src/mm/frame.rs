@@ -31,6 +31,25 @@ impl StackFrameAllocator {
         self.recycled.clear();
     }
 
+    /// O(1) 分配单个物理页（在从线性区间切出新页时预留 `recycled` 容量，避免后续 `dealloc` 触发堆 OOM）。
+    pub fn alloc_checked(&mut self) -> Option<PhysPageNum> {
+        if let Some(ppn) = self.recycled.pop() {
+            Some(PhysPageNum(ppn))
+        } else if self.current < self.end {
+            let needed = (self.current - self.start) + 1;
+            if self.recycled.capacity() < needed {
+                self.recycled
+                    .try_reserve(needed - self.recycled.len())
+                    .ok()?;
+            }
+            let ppn = self.current;
+            self.current += 1;
+            Some(PhysPageNum(ppn))
+        } else {
+            None
+        }
+    }
+
     /// O(1) 分配单个物理页。
     pub fn alloc(&mut self) -> Option<PhysPageNum> {
         if let Some(ppn) = self.recycled.pop() {
@@ -176,11 +195,18 @@ pub fn tmpfs_allocated_frames() -> usize {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+#[derive(Clone, Copy)]
+enum TmpfsPageLimit {
+    Default,
+    Unlimited,
+    Limit(usize),
+}
+
 /// 基于物理页帧分配器的 `TmpFs` 存储后端（绕开内核静态堆，按全局物理内存 50% 预算并预留安全水位，支持用户 `size=`/`nr_blocks=` 与 remount）。
 #[cfg(target_arch = "riscv64")]
 pub struct PhysicalTmpPageStore {
-    /// `0` 表示使用默认 50% 上限；`usize::MAX` 表示不设实例上限（`size=0`）；其余为用户请求的页数上限。
-    max_pages_override: core::sync::atomic::AtomicUsize,
+    limit: Mutex<TmpfsPageLimit>,
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -189,19 +215,20 @@ impl PhysicalTmpPageStore {
     const RESERVE_FRAMES: usize = 512;
     /// 写入新页前要求内核堆至少保留 512 KiB 余量（防止极端大文件 `BTreeMap` 触发堆 OOM）。
     const MIN_HEAP_BYTES: usize = 512 * 1024;
+    /// 每页在 `TmpFs` `BTreeMap` 与 `recycled` 中估算的堆开销（字节）。
+    const HEAP_BYTES_PER_PAGE: usize = 64;
 
     pub const fn new() -> Self {
         Self {
-            max_pages_override: core::sync::atomic::AtomicUsize::new(0),
+            limit: Mutex::new(TmpfsPageLimit::Default),
         }
     }
 
-    pub const fn with_max_pages(max_pages: usize) -> Self {
+    pub const fn with_max_pages(max_pages: Option<usize>) -> Self {
         Self {
-            max_pages_override: core::sync::atomic::AtomicUsize::new(if max_pages == 0 {
-                usize::MAX
-            } else {
-                max_pages
+            limit: Mutex::new(match max_pages {
+                None => TmpfsPageLimit::Unlimited,
+                Some(n) => TmpfsPageLimit::Limit(n),
             }),
         }
     }
@@ -222,6 +249,15 @@ impl Default for PhysicalTmpPageStore {
 
 #[cfg(target_arch = "riscv64")]
 impl crate::fs::TmpPageStore for PhysicalTmpPageStore {
+    fn check_batch_budget(&self, count: usize) -> Result<(), crate::fs::FsError> {
+        let need =
+            Self::MIN_HEAP_BYTES.saturating_add(count.saturating_mul(Self::HEAP_BYTES_PER_PAGE));
+        if super::available_heap_bytes() < need {
+            return Err(crate::fs::FsError::NoSpace);
+        }
+        Ok(())
+    }
+
     fn alloc_zero_page(&self) -> Result<u64, crate::fs::FsError> {
         if super::available_heap_bytes() < Self::MIN_HEAP_BYTES {
             return Err(crate::fs::FsError::NoSpace);
@@ -234,7 +270,7 @@ impl crate::fs::TmpPageStore for PhysicalTmpPageStore {
             {
                 return Err(crate::fs::FsError::NoSpace);
             }
-            let ppn = alloc.alloc().ok_or(crate::fs::FsError::NoSpace)?;
+            let ppn = alloc.alloc_checked().ok_or(crate::fs::FsError::NoSpace)?;
             TMPFS_ALLOCATED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             ppn
         };
@@ -268,35 +304,26 @@ impl crate::fs::TmpPageStore for PhysicalTmpPageStore {
         page[offset..offset + len].fill(0);
     }
 
-    fn max_pages(&self) -> usize {
-        match self
-            .max_pages_override
-            .load(core::sync::atomic::Ordering::Relaxed)
-        {
-            0 => (total_frames() / 2).max(2048),
-            limit => limit,
+    fn max_pages(&self) -> Option<usize> {
+        match *self.limit.lock() {
+            TmpfsPageLimit::Default => Some((total_frames() / 2).max(2048)),
+            TmpfsPageLimit::Unlimited => None,
+            TmpfsPageLimit::Limit(n) => Some(n),
         }
     }
 
-    fn set_max_pages(&self, max_pages: usize) -> Result<(), crate::fs::FsError> {
-        let encoded = if max_pages == 0 {
-            usize::MAX
-        } else {
-            max_pages
+    fn set_max_pages(&self, max_pages: Option<usize>) -> Result<(), crate::fs::FsError> {
+        *self.limit.lock() = match max_pages {
+            None => TmpfsPageLimit::Unlimited,
+            Some(n) => TmpfsPageLimit::Limit(n),
         };
-        self.max_pages_override
-            .store(encoded, core::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
     fn free_pages(&self, used_pages: usize) -> usize {
-        let global_rem =
-            Self::global_budget(total_frames()).saturating_sub(tmpfs_allocated_frames());
-        let alloc_rem = available_frames().saturating_sub(Self::RESERVE_FRAMES);
+        // 对齐 Linux shmem_statfs：按本挂载点自身配额报告剩余页数，避免跨挂载点互相干扰。
         self.max_pages()
-            .saturating_sub(used_pages)
-            .min(global_rem)
-            .min(alloc_rem)
+            .map_or(0, |limit| limit.saturating_sub(used_pages))
     }
 }
 

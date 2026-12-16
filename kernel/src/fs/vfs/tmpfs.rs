@@ -5,7 +5,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::fs::error::FsError;
@@ -24,6 +24,10 @@ const MAX_INODES: usize = 4096;
 ///
 /// 每次调用均在 `TmpFs` 内部互斥锁保护下执行；页句柄仅由本 `TmpPageStore` 实例解释。
 pub trait TmpPageStore: Send + Sync {
+    /// 批量分配 `count` 页前的堆/预算预检（默认无额外限制）。
+    fn check_batch_budget(&self, _count: usize) -> Result<(), FsError> {
+        Ok(())
+    }
     /// 分配一个 4 KiB 已清零页，返回不透明页句柄。
     fn alloc_zero_page(&self) -> Result<u64, FsError>;
     /// 释放一个已分配的页句柄。
@@ -34,21 +38,22 @@ pub trait TmpPageStore: Send + Sync {
     fn write_page(&self, handle: u64, offset: usize, src: &[u8]);
     /// 将页内 `[offset..offset + len]` 填充为 0。
     fn zero_range(&self, handle: u64, offset: usize, len: usize);
-    /// 本后端允许的最大页数（用于 `statfs` 与配额上限；`usize::MAX` 表示无实例上限）。
-    fn max_pages(&self) -> usize;
+    /// 本后端允许的最大页数（`None` 表示无实例上限，对应 `size=0`）。
+    fn max_pages(&self) -> Option<usize>;
     /// 动态调整本后端的最大页数（用于 `MS_REMOUNT` 的 `size=`/`nr_blocks=`）。
-    fn set_max_pages(&self, _max_pages: usize) -> Result<(), FsError> {
+    fn set_max_pages(&self, _max_pages: Option<usize>) -> Result<(), FsError> {
         Err(FsError::Unsupported)
     }
     /// 估算当前可用页数（默认按 `max_pages - used_pages`）。
     fn free_pages(&self, used_pages: usize) -> usize {
-        self.max_pages().saturating_sub(used_pages)
+        self.max_pages()
+            .map_or(0, |limit| limit.saturating_sub(used_pages))
     }
 }
 
 /// 默认基于内核堆 `Box<[u8; 4096]>` 的 `TmpPageStore` 实现（用于宿主单测与小容量 initramfs）。
 pub struct HeapPageStore {
-    max_pages: AtomicUsize,
+    max_pages: Mutex<Option<usize>>,
     next_id: AtomicU64,
     pages: Mutex<BTreeMap<u64, Box<[u8; PAGE_BYTES]>>>,
 }
@@ -56,7 +61,7 @@ pub struct HeapPageStore {
 impl HeapPageStore {
     pub fn new(max_pages: usize) -> Self {
         Self {
-            max_pages: AtomicUsize::new(max_pages),
+            max_pages: Mutex::new(Some(max_pages)),
             next_id: AtomicU64::new(1),
             pages: Mutex::new(BTreeMap::new()),
         }
@@ -108,12 +113,12 @@ impl TmpPageStore for HeapPageStore {
         }
     }
 
-    fn max_pages(&self) -> usize {
-        self.max_pages.load(Ordering::Relaxed)
+    fn max_pages(&self) -> Option<usize> {
+        *self.max_pages.lock()
     }
 
-    fn set_max_pages(&self, max_pages: usize) -> Result<(), FsError> {
-        self.max_pages.store(max_pages, Ordering::Relaxed);
+    fn set_max_pages(&self, max_pages: Option<usize>) -> Result<(), FsError> {
+        *self.max_pages.lock() = max_pages;
         Ok(())
     }
 }
@@ -261,14 +266,15 @@ impl TmpInner {
                 scan += take;
             }
         }
-        let max_pages = self.store.max_pages();
-        if self
-            .used_pages
-            .checked_add(missing.len())
-            .is_none_or(|n| n > max_pages)
+        if let Some(max_pages) = self.store.max_pages()
+            && self
+                .used_pages
+                .checked_add(missing.len())
+                .is_none_or(|n| n > max_pages)
         {
             return Err(FsError::NoSpace);
         }
+        self.store.check_batch_budget(missing.len())?;
         let mut staged: Vec<(u64, u64)> = Vec::new();
         staged
             .try_reserve_exact(missing.len())
@@ -397,14 +403,12 @@ impl Filesystem for TmpFs {
 
     fn stats(&self) -> Result<FsStats, FsError> {
         let inner = self.inner.lock();
-        let max_pages = inner.store.max_pages();
-        let (total_blocks, free) = if max_pages == usize::MAX {
-            (0u64, 0u64)
-        } else {
-            (
+        let (total_blocks, free) = match inner.store.max_pages() {
+            None => (0u64, 0u64),
+            Some(max_pages) => (
                 max_pages as u64,
                 inner.store.free_pages(inner.used_pages) as u64,
-            )
+            ),
         };
         Ok(FsStats {
             magic: TMPFS_MAGIC,
@@ -420,9 +424,11 @@ impl Filesystem for TmpFs {
         })
     }
 
-    fn reconfigure_max_pages(&self, max_pages: usize) -> Result<(), FsError> {
+    fn reconfigure_max_pages(&self, max_pages: Option<usize>) -> Result<(), FsError> {
         let inner = self.inner.lock();
-        if max_pages < inner.used_pages {
+        if let Some(limit) = max_pages
+            && limit < inner.used_pages
+        {
             return Err(FsError::InvalidInput);
         }
         inner.store.set_max_pages(max_pages)
@@ -688,14 +694,15 @@ impl Filesystem for TmpFs {
                         }
                     }
                 }
-                let max_pages = inner.store.max_pages();
-                if inner
-                    .used_pages
-                    .checked_add(missing.len())
-                    .is_none_or(|n| n > max_pages)
+                if let Some(max_pages) = inner.store.max_pages()
+                    && inner
+                        .used_pages
+                        .checked_add(missing.len())
+                        .is_none_or(|n| n > max_pages)
                 {
                     return Err(FsError::NoSpace);
                 }
+                inner.store.check_batch_budget(missing.len())?;
                 let mut staged: Vec<(u64, u64)> = Vec::new();
                 staged
                     .try_reserve_exact(missing.len())
@@ -1287,7 +1294,7 @@ mod tests {
             fn zero_range(&self, handle: u64, offset: usize, len: usize) {
                 self.inner.zero_range(handle, offset, len);
             }
-            fn max_pages(&self) -> usize {
+            fn max_pages(&self) -> Option<usize> {
                 self.inner.max_pages()
             }
         }

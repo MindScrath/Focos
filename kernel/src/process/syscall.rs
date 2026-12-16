@@ -5148,8 +5148,8 @@ fn signal_action(
     Ok(())
 }
 
-fn parse_tmpfs_max_pages(data: &str, total_pages: usize) -> Result<Option<usize>> {
-    let mut result = None;
+fn parse_tmpfs_max_pages(data: &str, total_pages: usize) -> Result<Option<Option<usize>>> {
+    let mut result: Option<Option<usize>> = None;
     for opt in data.split(',').filter(|s| !s.is_empty()) {
         if let Some(val) = opt.strip_prefix("size=") {
             if val.is_empty() {
@@ -5162,10 +5162,12 @@ fn parse_tmpfs_max_pages(data: &str, total_pages: usize) -> Result<Option<usize>
                 let pct: u64 = pct_str.parse().map_err(|_| EINVAL)?;
                 // Linux shmem 不限制百分比上限（size=101% 合法），u128 运算与 try_from 防溢出。
                 let pages = if pct == 0 {
-                    usize::MAX
+                    None
                 } else {
-                    usize::try_from((total_pages as u128 * pct as u128) / 100)
-                        .map_err(|_| EINVAL)?
+                    Some(
+                        usize::try_from((total_pages as u128 * pct as u128) / 100)
+                            .map_err(|_| EINVAL)?,
+                    )
                 };
                 result = Some(pages);
             } else {
@@ -5185,9 +5187,9 @@ fn parse_tmpfs_max_pages(data: &str, total_pages: usize) -> Result<Option<usize>
                     .and_then(|n| n.checked_mul(mult))
                     .ok_or(EINVAL)?;
                 let pages = if bytes == 0 {
-                    usize::MAX
+                    None
                 } else {
-                    usize::try_from(bytes.div_ceil(4096)).map_err(|_| EINVAL)?
+                    Some(usize::try_from(bytes.div_ceil(4096)).map_err(|_| EINVAL)?)
                 };
                 result = Some(pages);
             }
@@ -5196,10 +5198,14 @@ fn parse_tmpfs_max_pages(data: &str, total_pages: usize) -> Result<Option<usize>
                 return Err(EINVAL);
             }
             let blocks: u64 = val.parse().map_err(|_| EINVAL)?;
+            // 对齐 Linux shmem_parse_one：超过最大可寻址页数返 EINVAL，不再与 size=0 哨兵冲突。
+            if blocks > (usize::MAX / 4096) as u64 {
+                return Err(EINVAL);
+            }
             let pages = if blocks == 0 {
-                usize::MAX
+                None
             } else {
-                usize::try_from(blocks).map_err(|_| EINVAL)?
+                Some(usize::try_from(blocks).map_err(|_| EINVAL)?)
             };
             result = Some(pages);
         }

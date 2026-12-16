@@ -410,8 +410,8 @@ pub trait Filesystem: Send + Sync {
         new_name: &str,
     ) -> Result<Option<(u64, bool)>, FsError>;
     fn sync(&self) -> Result<(), FsError>;
-    /// 重挂载时动态调整文件系统最大页数配额（目前仅 `TmpFs` 使用）。
-    fn reconfigure_max_pages(&self, _max_pages: usize) -> Result<(), FsError> {
+    /// 重挂载时动态调整文件系统最大页数配额（目前仅 `TmpFs` 使用；`None` 表示无上限）。
+    fn reconfigure_max_pages(&self, _max_pages: Option<usize>) -> Result<(), FsError> {
         Ok(())
     }
     /// 卸载后端前的持久化与清理；默认执行 `sync()`。
@@ -1751,7 +1751,7 @@ impl Vfs {
         target: &str,
         read_only: bool,
         nosuid: bool,
-        max_pages: Option<usize>,
+        max_pages: Option<Option<usize>>,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
         self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), true, max_pages, creds)
@@ -1765,7 +1765,7 @@ impl Vfs {
         read_only: bool,
         nosuid: Option<bool>,
         sync_on_ro: bool,
-        max_pages: Option<usize>,
+        max_pages: Option<Option<usize>>,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
         let cwd = cwd.into();
