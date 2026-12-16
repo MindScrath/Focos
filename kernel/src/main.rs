@@ -145,6 +145,13 @@ impl ProcStateProvider for KernelProcProvider {
         process::runtime::pid_exe_target(pid)
     }
 
+    fn pid_exe_magic_target(
+        &self,
+        pid: Option<u64>,
+    ) -> Result<Option<focos_kernel::fs::MagicLinkTarget>, focos_kernel::fs::FsError> {
+        process::runtime::pid_exe_magic_target(pid)
+    }
+
     fn pid_fd_magic_target(
         &self,
         pid: Option<u64>,

@@ -442,25 +442,9 @@ impl Task {
             Some(node.clone())
         };
 
-        let name = raw.to_string();
-        let mut proc_path = None;
-        let root = self.fs_context.borrow().root.clone();
-        if let Some(dir) = &dir
-            && dir.belongs_to(&self.mount_ns)
-            && let Ok(rel) = dir.directory_path_relative_to(&self.mount_ns, root.as_deref())
-        {
-            let path = rel.strip_prefix("(unreachable)").unwrap_or(&rel);
-            if path == "/proc"
-                || path.starts_with("/proc/")
-                || (path == "/" && raw.starts_with("proc/"))
-            {
-                proc_path = Some(format!("{}/{name}", path.trim_end_matches('/')));
-            }
-        }
         Ok(TaskPath {
             dir,
-            name,
-            proc_path,
+            name: raw.to_string(),
         })
     }
 
@@ -473,28 +457,11 @@ impl Task {
 struct TaskPath {
     dir: Option<Arc<OpenFileDescription>>,
     name: String,
-    proc_path: Option<String>,
 }
 
 impl TaskPath {
     fn base(&self) -> PathBase<'_> {
         self.dir.as_ref().map_or(PathBase::Root, PathBase::Dir)
-    }
-
-    fn proc_name(&self) -> &str {
-        self.proc_path.as_deref().unwrap_or(&self.name)
-    }
-
-    fn proc_exe_tgid(&self, self_tgid: usize) -> Option<usize> {
-        let mid = self
-            .proc_name()
-            .strip_prefix("/proc/")?
-            .strip_suffix("/exe")?;
-        if mid == "self" {
-            Some(self_tgid)
-        } else {
-            mid.parse().ok()
-        }
     }
 }
 
@@ -2245,12 +2212,7 @@ fn executable_comm(path: &str) -> [u8; 16] {
 
 fn load_program(
     fs: &BootVolume,
-    (mut executable_fs, mut base, path, mut exe_desc): (
-        &BootVolume,
-        PathBase<'_>,
-        &str,
-        Option<&Arc<OpenFileDescription>>,
-    ),
+    (mut executable_fs, mut base, path): (&BootVolume, PathBase<'_>, &str),
     mut argv: Vec<Vec<u8>>,
     env: &[Vec<u8>],
     stack_limit: usize,
@@ -2259,11 +2221,7 @@ fn load_program(
     let comm = executable_comm(path);
     let mut name = path.to_string();
     for _ in 0..4 {
-        let file = if let Some(desc) = exe_desc.take() {
-            executable_fs.executable_from_description(desc, caller_creds)?
-        } else {
-            executable_fs.executable_at(base, &name, caller_creds)?
-        };
+        let file = executable_fs.executable_at(base, &name, caller_creds)?;
         let mut prefix = [0u8; 256];
         let len = file.info.size.min(prefix.len() as u64) as usize;
         let bytes = &mut prefix[..len];
@@ -2351,7 +2309,7 @@ pub unsafe fn run(
         dumpable,
     } = load_program(
         &volume,
-        (&volume, PathBase::Root, program, None),
+        (&volume, PathBase::Root, program),
         argv.into_iter().map(String::into_bytes).collect(),
         &env,
         memory::STACK_CAPACITY,

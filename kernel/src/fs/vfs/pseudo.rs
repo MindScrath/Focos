@@ -665,6 +665,12 @@ pub trait ProcStateProvider: Send + Sync {
     fn pid_exe_target(&self, _pid: Option<u64>) -> Result<String, FsError> {
         Err(FsError::NotFound)
     }
+    fn pid_exe_magic_target(
+        &self,
+        _pid: Option<u64>,
+    ) -> Result<Option<super::MagicLinkTarget>, FsError> {
+        Ok(None)
+    }
     /// 跟随 `/proc/{self,<pid>}/fd/<fd>` 魔法链接时返回底层 VFS 打开文件描述或非 VFS 对象标记。
     fn pid_fd_magic_target(
         &self,
@@ -1367,6 +1373,14 @@ impl Filesystem for ProcFs {
     }
 
     fn magic_link_target(&self, ino: u64) -> Result<Option<super::MagicLinkTarget>, FsError> {
+        if ino == PROC_SELF_EXE_INO {
+            return self.provider.pid_exe_magic_target(None);
+        }
+        if (PROC_PID_EXE_BASE + 1..=PROC_PID_EXE_BASE + PROC_PID_LIMIT).contains(&ino) {
+            return self
+                .provider
+                .pid_exe_magic_target(Some(ino - PROC_PID_EXE_BASE));
+        }
         let Some((pid, fd)) = Self::decode_fd_link_ino(ino) else {
             return Ok(None);
         };

@@ -1,6 +1,6 @@
 //! RISC-V Linux 系统调用分派。阻塞时保留 ecall，唤醒后重新验证参数与资源。
 use super::{
-    Action, Pending, Scheduler, Task, TaskPath, Wait,
+    Action, Pending, Scheduler, Task, Wait,
     abi::{self, nr},
     error::*,
     fd::{NONBLOCK, OpenFile, PIPE_BUF},
@@ -295,16 +295,12 @@ impl Scheduler {
                     })?
                 } else {
                     let path = task.path(a, &raw)?;
-                    if let Some(target) = self.proc_exe_target(task, &path)? {
-                        self.proc_exe_path(task, target)
-                    } else {
-                        self.with_proc_view(task, || {
-                            volume
-                                .vfs
-                                .readlink_as(path.base(), &path.name, &task.fs_creds())
-                                .map_err(FsError::to_errno)
-                        })?
-                    }
+                    self.with_proc_view(task, || {
+                        volume
+                            .vfs
+                            .readlink_as(path.base(), &path.name, &task.fs_creds())
+                            .map_err(FsError::to_errno)
+                    })?
                 };
                 let n = target.len().min(size as usize);
                 mem.write(c, &target.as_bytes()[..n])?;
@@ -1081,29 +1077,20 @@ impl Scheduler {
             nr::OPENAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 let creds = task.fs_creds();
-                const O_NOFOLLOW: usize = 0x20000;
-                let open_symlink_itself =
-                    c & (super::fd::O_PATH | O_NOFOLLOW) == (super::fd::O_PATH | O_NOFOLLOW);
-                if !open_symlink_itself && let Some(target) = self.proc_exe_target(task, &path)? {
-                    let exe_file = target.exe_file.clone();
+                let mode = d & !task.fs_context.borrow().umask;
+                match self.with_proc_view(task, || {
                     task.fds
-                        .open_description_as(&volume, &exe_file, c, &creds)?
-                } else {
-                    let mode = d & !task.fs_context.borrow().umask;
-                    match self.with_proc_view(task, || {
+                        .open_as_fs_err(&volume, path.base(), &path.name, c, mode, &creds)
+                }) {
+                    Ok(new_fd) => new_fd,
+                    Err(Ok(FsError::ExternalFd(pid, target_fd))) => {
+                        let orig = self.resolve_external_fd(task, pid, target_fd)?;
+                        let reopened = orig.reopen_proc_fd(c)?;
                         task.fds
-                            .open_as_fs_err(&volume, path.base(), &path.name, c, mode, &creds)
-                    }) {
-                        Ok(new_fd) => new_fd,
-                        Err(Ok(FsError::ExternalFd(pid, target_fd))) => {
-                            let orig = self.resolve_external_fd(task, pid, target_fd)?;
-                            let reopened = orig.reopen_proc_fd(c)?;
-                            task.fds
-                                .install_existing(reopened, c & super::fd::CLOEXEC != 0)?
-                        }
-                        Err(Ok(fs_err)) => return Err(fs_err.to_errno()),
-                        Err(Err(errno)) => return Err(errno),
+                            .install_existing(reopened, c & super::fd::CLOEXEC != 0)?
                     }
+                    Err(Ok(fs_err)) => return Err(fs_err.to_errno()),
+                    Err(Err(errno)) => return Err(errno),
                 }
             }
             nr::CLOSE => {
@@ -2809,9 +2796,6 @@ impl Scheduler {
             nr::EXECVE => {
                 let mem = task.memory.borrow();
                 let path = task.path((-100isize) as usize, &mem.string(a, 4096)?)?;
-                let exe_file = self
-                    .proc_exe_target(task, &path)?
-                    .map(|target| target.exe_file.clone());
                 let mut budget = 0;
                 let mut argv = mem.strings(b, &mut budget)?;
                 let env = mem.strings(c, &mut budget)?;
@@ -2823,7 +2807,7 @@ impl Scheduler {
                 let mut program = self.with_proc_view(task, || {
                     load_program(
                         &volume,
-                        (&volume, path.base(), &path.name, exe_file.as_ref()),
+                        (&volume, path.base(), &path.name),
                         argv,
                         &env,
                         task.stack_limit.get()[0],
@@ -3096,36 +3080,6 @@ impl Scheduler {
         Ok(Action::Return(result))
     }
 
-    fn proc_exe_target<'a>(&'a self, task: &'a Task, path: &TaskPath) -> Result<Option<&'a Task>> {
-        let Some(tgid) = path.proc_exe_tgid(task.tgid) else {
-            return Ok(None);
-        };
-        let parent = if path.name == "exe" {
-            "."
-        } else if let Some(p) = path.name.strip_suffix("/exe") {
-            if p.is_empty() { "/" } else { p }
-        } else {
-            return Ok(None);
-        };
-        // 按路径实际起点解析父目录，确认目标确实位于 ProcFs（兼容 jail 内挂载 /proc 与 chroot 前打开的宿主 /proc dirfd）。
-        let on_proc = self.with_proc_view(task, || {
-            task.vfs()
-                .stats_as(path.base(), parent, &task.fs_creds())
-                .is_ok_and(|s| s.magic == crate::fs::vfs::pseudo::PROC_SUPER_MAGIC)
-        });
-        if !on_proc {
-            return Ok(None);
-        }
-        Ok(Some(self.check_proc_ptrace_read(task, tgid)?))
-    }
-
-    fn proc_exe_path(&self, reader: &Task, target: &Task) -> alloc::string::String {
-        let root = reader.fs_context.borrow().root.clone();
-        target
-            .exe_file
-            .path_relative_to(&reader.mount_ns, root.as_deref())
-    }
-
     fn info_at(&self, task: &Task, dirfd: usize, address: usize, flags: usize) -> Result<Metadata> {
         const NOFOLLOW: usize = 0x100;
         const EMPTY_PATH: usize = 0x1000;
@@ -3148,27 +3102,6 @@ impl Scheduler {
         }
         let path = task.path(dirfd, &name)?;
         let volume = task.volume();
-        if let Some(target) = self.proc_exe_target(task, &path)? {
-            return if flags & NOFOLLOW != 0 {
-                Ok(Metadata {
-                    dev: 3,
-                    ino: 0x40000 + target.tgid as u64,
-                    kind: NodeKind::Symlink,
-                    mode: 0o120777,
-                    rdev: 0,
-                    uid: target.creds.uid,
-                    gid: target.creds.gid,
-                    nlink: 1,
-                    size: self.proc_exe_path(task, target).len() as u64,
-                    blocks: 0,
-                    atime: 0,
-                    mtime: 0,
-                    ctime: 0,
-                })
-            } else {
-                target.exe_file.stat().map_err(FsError::to_errno)
-            };
-        }
         match self.with_proc_view(task, || {
             volume.vfs.stat_as(
                 path.base(),

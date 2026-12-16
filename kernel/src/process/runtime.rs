@@ -244,6 +244,24 @@ pub fn pid_exe_target(pid: Option<u64>) -> Result<String, FsError> {
     .unwrap_or(Err(FsError::NotFound))
 }
 
+pub fn pid_exe_magic_target(
+    pid: Option<u64>,
+) -> Result<Option<crate::fs::MagicLinkTarget>, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = scheduler
+            .check_proc_ptrace_read(caller, target_tgid)
+            .map_err(map_ptrace_err)?;
+        Ok(Some(crate::fs::MagicLinkTarget::VfsNode(
+            target.exe_file.clone(),
+        )))
+    })
+    .unwrap_or(Ok(None))
+}
+
 pub fn pid_fd_magic_target(
     pid: Option<u64>,
     fd: usize,

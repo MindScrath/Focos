@@ -2126,7 +2126,7 @@ impl Fds {
             }
         }
     }
-    fn parse_open_flags(flags: usize, for_magic_link: bool) -> Result<(OpenFlags, bool, usize)> {
+    fn parse_open_flags(flags: usize) -> Result<(OpenFlags, bool, usize)> {
         const CREAT: usize = 0x40;
         const EXCL: usize = 0x80;
         const TRUNC: usize = 0x200;
@@ -2152,14 +2152,6 @@ impl Fds {
             return Err(EOPNOTSUPP);
         }
         let path_only = flags & O_PATH != 0;
-        if for_magic_link && !path_only {
-            if flags & CREAT != 0 && flags & EXCL != 0 {
-                return Err(EEXIST);
-            }
-            if flags & NOFOLLOW != 0 {
-                return Err(ELOOP);
-            }
-        }
         let mut options = if path_only {
             OpenFlags::PATH
         } else {
@@ -2174,28 +2166,20 @@ impl Fds {
             if flags & DIRECTORY != 0 {
                 options |= OpenFlags::DIRECTORY;
             }
-            if !for_magic_link && flags & NOFOLLOW != 0 {
+            if flags & NOFOLLOW != 0 {
                 options |= OpenFlags::NOFOLLOW;
             }
         } else {
             for (bit, opt) in [
+                (CREAT, OpenFlags::CREAT),
+                (EXCL, OpenFlags::EXCL),
                 (TRUNC, OpenFlags::TRUNC),
                 (APPEND, OpenFlags::APPEND),
                 (DIRECTORY, OpenFlags::DIRECTORY),
+                (NOFOLLOW, OpenFlags::NOFOLLOW),
             ] {
                 if flags & bit != 0 {
                     options |= opt;
-                }
-            }
-            if !for_magic_link {
-                for (bit, opt) in [
-                    (CREAT, OpenFlags::CREAT),
-                    (EXCL, OpenFlags::EXCL),
-                    (NOFOLLOW, OpenFlags::NOFOLLOW),
-                ] {
-                    if flags & bit != 0 {
-                        options |= opt;
-                    }
                 }
             }
         }
@@ -2205,32 +2189,6 @@ impl Fds {
             flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY)
         };
         Ok((options, path_only, keep))
-    }
-
-    /// 按给定的 `OpenFileDescription` 直接重新打开并安装到 fd 表（供 `/proc/*/exe` 魔法链接复用）。
-    pub fn open_description_as(
-        &self,
-        fs: &BootVolume,
-        desc: &Arc<OpenFileDescription>,
-        flags: usize,
-        creds: &FsCreds,
-    ) -> Result<usize> {
-        let fd = self
-            .table
-            .borrow()
-            .free_from(0, self.soft_limit())
-            .ok_or(EMFILE)?;
-        let (options, path_only, keep) = Self::parse_open_flags(flags, true)?;
-        let node = fs.open_description_as(desc, options, creds)?;
-        let kind = if path_only {
-            Kind::PathOnly(node)
-        } else {
-            Kind::Node(node)
-        };
-        self.table
-            .borrow_mut()
-            .install(fd, OpenFile::new(kind, 0, keep), flags & CLOEXEC != 0);
-        Ok(fd)
     }
 
     /// 供 `OPENAT` 区分 `FsError::ExternalFd` 以接管非 VFS 的 `/proc/<pid>/fd/<n>` 魔法链接。
@@ -2248,7 +2206,7 @@ impl Fds {
             .borrow()
             .free_from(0, self.soft_limit())
             .ok_or(Err(EMFILE))?;
-        let (options, path_only, keep) = Self::parse_open_flags(flags, false).map_err(Err)?;
+        let (options, path_only, keep) = Self::parse_open_flags(flags).map_err(Err)?;
         let node = fs
             .open_at_as_fs_err(base, path, options, mode as u16 & 0o7777, creds)
             .map_err(Ok)?;
