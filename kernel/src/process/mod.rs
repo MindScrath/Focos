@@ -708,6 +708,7 @@ struct Task {
     signal_mask: u64,
     signal_actions: Rc<RefCell<BTreeMap<usize, UserSignalAction>>>,
     group_signals: Rc<RefCell<signal::GroupSignals>>,
+    pidfd_state: Rc<fd::PidFdState>,
     pending: signal::Signals,
     claimed: Option<signal::Info>,
     restore_mask: Option<u64>,
@@ -1047,6 +1048,7 @@ struct Zombie {
     status: i32,
     usage: Usage,
     total_usage: Usage,
+    pidfd_state: Rc<fd::PidFdState>,
 }
 
 struct Scheduler {
@@ -1553,7 +1555,12 @@ impl Scheduler {
         }
     }
 
-    fn fork(&mut self, task: &Task, args: [usize; 6]) -> Result<Action> {
+    fn fork(
+        &mut self,
+        task: &mut Task,
+        args: [usize; 6],
+        clone3_pidfd_ptr: Option<usize>,
+    ) -> Result<Action> {
         let (policy, priority, nice, deadline_params) = if task.sched_reset_on_fork {
             (SCHED_NORMAL, 0, task.nice.max(0), [0; 3])
         } else {
@@ -1599,6 +1606,7 @@ impl Scheduler {
                 | CHILD_SETTID
                 | abi::CLONE_FS
                 | abi::CLONE_FILES
+                | abi::CLONE_PIDFD
                 | abi::CLONE_NEWNS
                 | abi::CLONE_NEWUSER
                 | abi::CLONE_IO
@@ -1609,8 +1617,10 @@ impl Scheduler {
             != 0
             || (new_mount_ns || new_user_ns) && flags & abi::CLONE_FS != 0
             || new_user_ns && (thread || sighand)
-            || (vf || sighand) && !vm
+            || sighand && !vm
             || thread && (!sighand || vf || exit_signal != 0)
+            || (flags & abi::CLONE_PIDFD != 0
+                && (thread || (clone3_pidfd_ptr.is_none() && flags & PARENT_SETTID != 0)))
             || exit_signal > 64
         {
             return Err(EINVAL);
@@ -1649,6 +1659,13 @@ impl Scheduler {
         if crate::mm::available_heap_bytes() < 2 * 1024 * 1024 {
             return Err(ENOMEM);
         }
+        let pidfd_out_ptr = if flags & abi::CLONE_PIDFD != 0 {
+            let ptr = clone3_pidfd_ptr.unwrap_or(parent_tid);
+            task.memory.borrow().check(ptr, 4, true)?;
+            Some(ptr)
+        } else {
+            None
+        };
         for (bit, ptr) in [(PARENT_SETTID, parent_tid), (CHILD_SETTID, child_tid)] {
             if flags & bit != 0 {
                 task.memory.borrow().check(ptr, 4, true)?;
@@ -1691,6 +1708,31 @@ impl Scheduler {
                 .borrow()
                 .write(parent_tid, &(pid as i32).to_le_bytes())?;
         }
+        let child_pidfd_state = if thread {
+            task.pidfd_state.clone()
+        } else {
+            fd::PidFdState::new(pid)
+        };
+        let child_fds = if flags & abi::CLONE_FILES != 0 {
+            if let Some(ptr) = pidfd_out_ptr {
+                let pfd = task.fds.pidfd(child_pidfd_state.clone(), false)?;
+                if let Err(e) = task.memory.borrow().write(ptr, &(pfd as i32).to_le_bytes()) {
+                    let _ = task.fds.close(pfd);
+                    return Err(e);
+                }
+            }
+            task.fds.clone()
+        } else {
+            let copied = task.fds.fork_copy();
+            if let Some(ptr) = pidfd_out_ptr {
+                let pfd = task.fds.pidfd(child_pidfd_state.clone(), false)?;
+                if let Err(e) = task.memory.borrow().write(ptr, &(pfd as i32).to_le_bytes()) {
+                    let _ = task.fds.close(pfd);
+                    return Err(e);
+                }
+            }
+            copied
+        };
         let child_stack_limit = if thread {
             task.stack_limit.clone()
         } else {
@@ -1746,11 +1788,7 @@ impl Scheduler {
             user_ns: child_user_ns,
             context,
             memory,
-            fds: if flags & abi::CLONE_FILES != 0 {
-                task.fds.clone()
-            } else {
-                task.fds.fork_copy()
-            },
+            fds: child_fds,
             fs_context,
             stack_limit: child_stack_limit,
             rlimits: child_rlimits,
@@ -1776,6 +1814,7 @@ impl Scheduler {
             } else {
                 Rc::default()
             },
+            pidfd_state: child_pidfd_state,
             pending: signal::Signals::default(),
             claimed: None,
             restore_mask: None,
@@ -1855,6 +1894,7 @@ impl Scheduler {
                 m.write(address, &z.status.to_le_bytes())?;
             }
             let child = self.zombies.swap_remove(i);
+            child.pidfd_state.mark_reaped();
             runtime::unregister_tgid(child.pid);
             task.children_usage.accumulate(child.total_usage);
             return Ok(Action::Return(child.pid));
@@ -1895,6 +1935,7 @@ impl Scheduler {
         const P_ALL: usize = 0;
         const P_PID: usize = 1;
         const P_PGID: usize = 2;
+        const P_PIDFD: usize = 3;
         const WEXITED: u32 = 4;
         const WNOWAIT: u32 = 0x0100_0000;
         let [idtype, id, infop, options, usage, _] = args;
@@ -1904,6 +1945,7 @@ impl Scheduler {
         {
             return Err(EINVAL);
         }
+        let mut pidfd_nonblock = false;
         let selector = match idtype {
             P_ALL => -1isize,
             P_PID => {
@@ -1917,6 +1959,19 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 if id == 0 { 0 } else { -(id as isize) }
+            }
+            P_PIDFD => {
+                let fd = i32::try_from(id as isize)
+                    .ok()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or(EINVAL)?;
+                let file = task.fds.get(fd)?;
+                let state = file.pidfd().map_err(|_| EBADF)?;
+                pidfd_nonblock = file.flags() & fd::NONBLOCK != 0;
+                if state.reaped.get() {
+                    return Err(ECHILD);
+                }
+                state.tgid as isize
             }
             _ => return Err(EINVAL),
         };
@@ -1962,6 +2017,7 @@ impl Scheduler {
             }
             if options & WNOWAIT == 0 {
                 let child = self.zombies.swap_remove(i);
+                child.pidfd_state.mark_reaped();
                 runtime::unregister_tgid(child.pid);
                 task.children_usage.accumulate(child.total_usage);
             }
@@ -1999,6 +2055,8 @@ impl Scheduler {
                 task.memory.borrow().write(infop, &[0u8; 128])?;
             }
             Ok(Action::Return(0))
+        } else if pidfd_nonblock {
+            Err(EAGAIN)
         } else {
             Ok(Action::Block(Wait::Child(wanted)))
         }
@@ -2198,6 +2256,7 @@ impl Scheduler {
                 z.parent = reaper;
                 z.exit_signal = SIGCHLD;
                 if reaper_auto_reaps {
+                    z.pidfd_state.mark_reaped();
                     runtime::unregister_tgid(z.pid);
                     return false;
                 }
@@ -2223,11 +2282,13 @@ impl Scheduler {
                 status,
             ));
         }
+        task.pidfd_state.mark_exited();
         if task.exit_signal == SIGCHLD
             && self
                 .live()
                 .any(|t| t.tgid == task.parent && t.auto_reap_children())
         {
+            task.pidfd_state.mark_reaped();
             runtime::unregister_tgid(task.tgid);
             return None;
         }
@@ -2247,6 +2308,7 @@ impl Scheduler {
             status,
             usage,
             total_usage,
+            pidfd_state: task.pidfd_state.clone(),
         });
         None
     }
@@ -2463,6 +2525,7 @@ impl Scheduler {
                                 address,
                                 task.stack_limit.get()[0],
                                 task.creds.euid == 0,
+                                store_page_fault,
                             )
                         {
                             task.usage.minor_faults += 1;
@@ -2753,6 +2816,7 @@ pub unsafe fn run(
         signal_mask: 0,
         signal_actions: Rc::default(),
         group_signals: Rc::default(),
+        pidfd_state: fd::PidFdState::new(1),
         pending: signal::Signals::default(),
         claimed: None,
         restore_mask: None,

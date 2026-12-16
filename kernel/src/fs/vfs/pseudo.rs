@@ -538,22 +538,34 @@ const PROC_PIPE_MAX_SIZE_INO: u64 = 19;
 const PROC_SHMMAX_INO: u64 = 20;
 const PROC_SHMALL_INO: u64 = 21;
 const PROC_SHMMNI_INO: u64 = 22;
-const PROC_SELF_UID_MAP_INO: u64 = 23;
-const PROC_SELF_GID_MAP_INO: u64 = 24;
-const PROC_SELF_SETGROUPS_INO: u64 = 25;
-const PROC_SELF_NS_INO: u64 = 26;
-const PROC_SELF_NS_USER_INO: u64 = 27;
+const PROC_SELF_PAGEMAP_INO: u64 = 23;
+const PROC_SELF_UID_MAP_INO: u64 = 24;
+const PROC_SELF_GID_MAP_INO: u64 = 25;
+const PROC_SELF_SETGROUPS_INO: u64 = 26;
+const PROC_SELF_NS_INO: u64 = 27;
+const PROC_SELF_NS_USER_INO: u64 = 28;
+pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+
+/// 若 `ino` 是 `ProcFs` 中的 `/proc/<pid>` 目录 inode，返回对应的 TGID。
+pub fn proc_pid_dir_tgid(ino: u64) -> Option<usize> {
+    if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&ino) {
+        usize::try_from(ino - PROC_PID_DIR_BASE).ok()
+    } else {
+        None
+    }
+}
 const PROC_PID_DIR_BASE: u64 = 0x10000;
 const PROC_PID_STAT_BASE: u64 = 0x20000;
 const PROC_PID_STATUS_BASE: u64 = 0x30000;
 const PROC_PID_MOUNTS_BASE: u64 = 0x40000;
 const PROC_PID_MAPS_BASE: u64 = 0x50000;
 const PROC_PID_FD_BASE: u64 = 0x60000;
-const PROC_PID_UID_MAP_BASE: u64 = 0x70000;
-const PROC_PID_GID_MAP_BASE: u64 = 0x80000;
-const PROC_PID_SETGROUPS_BASE: u64 = 0x90000;
-const PROC_PID_NS_BASE: u64 = 0xa0000;
-const PROC_PID_NS_USER_BASE: u64 = 0xb0000;
+const PROC_PID_PAGEMAP_BASE: u64 = 0x70000;
+const PROC_PID_UID_MAP_BASE: u64 = 0x80000;
+const PROC_PID_GID_MAP_BASE: u64 = 0x90000;
+const PROC_PID_SETGROUPS_BASE: u64 = 0xa0000;
+const PROC_PID_NS_BASE: u64 = 0xb0000;
+const PROC_PID_NS_USER_BASE: u64 = 0xc0000;
 const PROC_FD_LINK_TAG: u64 = 1u64 << 48;
 const PROC_FD_LINK_MAX_FD: usize = 0x00ff_ffff;
 const PROC_PID_LIMIT: u64 = 32768;
@@ -634,6 +646,15 @@ pub trait ProcStateProvider: Send + Sync {
     }
     /// 返回 `/proc/{self,<pid>}/maps` 内容（由调用方按 ptrace-read 规则校验权限）。
     fn pid_maps(&self, _pid: Option<u64>) -> Result<String, FsError> {
+        Err(FsError::NotFound)
+    }
+    /// 读取 `/proc/{self,<pid>}/pagemap` 二进制页表项（每 8 字节对应 1 个虚拟页）。
+    fn pid_pagemap_read(
+        &self,
+        _pid: Option<u64>,
+        _offset: u64,
+        _buf: &mut [u8],
+    ) -> Result<usize, FsError> {
         Err(FsError::NotFound)
     }
     /// 返回 `/proc/{self,<pid>}/fd` 目录中的打开 fd 编号列表（按 ptrace-read 规则校验权限）。
@@ -922,7 +943,7 @@ impl ProcFs {
 
 impl Filesystem for ProcFs {
     fn stats(&self) -> Result<super::FsStats, FsError> {
-        Ok(super::FsStats::pseudo(0x9fa0, 3, true))
+        Ok(super::FsStats::pseudo(PROC_SUPER_MAGIC, 3, true))
     }
 
     fn name(&self) -> &'static str {
@@ -1038,6 +1059,23 @@ impl Filesystem for ProcFs {
             }
             return Ok(meta);
         }
+        if ino == PROC_SELF_PAGEMAP_INO {
+            let mut meta = Self::proc_meta(ino, NodeKind::RegularFile, 0o100400, 0);
+            if let Some((uid, gid)) = self.provider.pid_fd_owner(None) {
+                meta.uid = uid;
+                meta.gid = gid;
+            }
+            return Ok(meta);
+        }
+        if (PROC_PID_PAGEMAP_BASE + 1..=PROC_PID_PAGEMAP_BASE + PROC_PID_LIMIT).contains(&ino) {
+            let pid = ino - PROC_PID_PAGEMAP_BASE;
+            let mut meta = Self::proc_meta(ino, NodeKind::RegularFile, 0o100400, 0);
+            if let Some((uid, gid)) = self.provider.pid_fd_owner(Some(pid)) {
+                meta.uid = uid;
+                meta.gid = gid;
+            }
+            return Ok(meta);
+        }
         if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&ino)
             && !self.provider.pid_exists(ino - PROC_PID_DIR_BASE)
         {
@@ -1118,6 +1156,18 @@ impl Filesystem for ProcFs {
                     .current_pid()
                     .filter(|&p| (1..=PROC_PID_LIMIT).contains(&p))
                     .map_or(PROC_SELF_MAPS_INO, |p| PROC_PID_MAPS_BASE + p);
+                return match self.stat(ino) {
+                    Ok(meta) => Ok(Some(meta)),
+                    Err(FsError::NotFound) => Ok(None),
+                    Err(err) => Err(err),
+                };
+            }
+            (PROC_SELF_INO, "pagemap") => {
+                let ino = self
+                    .provider
+                    .current_pid()
+                    .filter(|&p| (1..=PROC_PID_LIMIT).contains(&p))
+                    .map_or(PROC_SELF_PAGEMAP_INO, |p| PROC_PID_PAGEMAP_BASE + p);
                 return match self.stat(ino) {
                     Ok(meta) => Ok(Some(meta)),
                     Err(FsError::NotFound) => Ok(None),
@@ -1214,6 +1264,16 @@ impl Filesystem for ProcFs {
                     Err(err) => Err(err),
                 };
             }
+            (p, "pagemap")
+                if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                let ino = PROC_PID_PAGEMAP_BASE + (p - PROC_PID_DIR_BASE);
+                return match self.stat(ino) {
+                    Ok(meta) => Ok(Some(meta)),
+                    Err(FsError::NotFound) => Ok(None),
+                    Err(err) => Err(err),
+                };
+            }
             (p, "fd")
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
             {
@@ -1302,6 +1362,7 @@ impl Filesystem for ProcFs {
                 entry(PROC_SELF_MOUNTS_INO, NodeKind::RegularFile, "mounts"),
                 entry(PROC_SELF_STATUS_INO, NodeKind::RegularFile, "status"),
                 entry(PROC_SELF_MAPS_INO, NodeKind::RegularFile, "maps"),
+                entry(PROC_SELF_PAGEMAP_INO, NodeKind::RegularFile, "pagemap"),
                 entry(PROC_SELF_FD_INO, NodeKind::Directory, "fd"),
                 entry(PROC_SELF_UID_MAP_INO, NodeKind::RegularFile, "uid_map"),
                 entry(PROC_SELF_GID_MAP_INO, NodeKind::RegularFile, "gid_map"),
@@ -1373,6 +1434,11 @@ impl Filesystem for ProcFs {
                     entry(PROC_PID_STAT_BASE + pid, NodeKind::RegularFile, "stat"),
                     entry(PROC_PID_STATUS_BASE + pid, NodeKind::RegularFile, "status"),
                     entry(PROC_PID_MAPS_BASE + pid, NodeKind::RegularFile, "maps"),
+                    entry(
+                        PROC_PID_PAGEMAP_BASE + pid,
+                        NodeKind::RegularFile,
+                        "pagemap",
+                    ),
                     entry(PROC_PID_FD_BASE + pid, NodeKind::Directory, "fd"),
                     entry(
                         PROC_PID_UID_MAP_BASE + pid,
@@ -1407,6 +1473,21 @@ impl Filesystem for ProcFs {
     fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         if self.is_dir_ino(ino) {
             return Err(FsError::IsADirectory);
+        }
+        if ino == PROC_SELF_PAGEMAP_INO {
+            return match self.provider.pid_pagemap_read(None, offset, buf) {
+                Ok(n) => Ok(n),
+                Err(FsError::NotFound) => Ok(0),
+                Err(err) => Err(err),
+            };
+        }
+        if (PROC_PID_PAGEMAP_BASE + 1..=PROC_PID_PAGEMAP_BASE + PROC_PID_LIMIT).contains(&ino) {
+            let pid = ino - PROC_PID_PAGEMAP_BASE;
+            return match self.provider.pid_pagemap_read(Some(pid), offset, buf) {
+                Ok(n) => Ok(n),
+                Err(FsError::NotFound) => Ok(0),
+                Err(err) => Err(err),
+            };
         }
         let content = match self.render_file(ino) {
             Ok(text) => text,
@@ -1505,12 +1586,20 @@ impl Filesystem for ProcFs {
             return Err(FsError::ReadOnly);
         }
         match ino {
-            PROC_SELF_MAPS_INO | PROC_SELF_FD_INO => self.provider.check_pid_ptrace_read(None),
+            PROC_SELF_MAPS_INO | PROC_SELF_PAGEMAP_INO | PROC_SELF_FD_INO => {
+                self.provider.check_pid_ptrace_read(None)
+            }
             ino if (PROC_PID_MAPS_BASE + 1..=PROC_PID_MAPS_BASE + PROC_PID_LIMIT)
                 .contains(&ino) =>
             {
                 self.provider
                     .check_pid_ptrace_read(Some(ino - PROC_PID_MAPS_BASE))
+            }
+            ino if (PROC_PID_PAGEMAP_BASE + 1..=PROC_PID_PAGEMAP_BASE + PROC_PID_LIMIT)
+                .contains(&ino) =>
+            {
+                self.provider
+                    .check_pid_ptrace_read(Some(ino - PROC_PID_PAGEMAP_BASE))
             }
             ino if (PROC_PID_FD_BASE + 1..=PROC_PID_FD_BASE + PROC_PID_LIMIT).contains(&ino) => {
                 self.provider
