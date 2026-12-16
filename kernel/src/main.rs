@@ -389,16 +389,22 @@ fn mount_boot_filesystems(vfs: &Vfs, blocks: DevBlocks, bootargs: &str, total_ki
     vfs.mount("/sys", Arc::new(SysFs::new(sys_blocks)))
         .expect("mount /sys");
     let clock = vfs.clock();
-    let tmp_store: Arc<dyn focos_kernel::fs::TmpPageStore> =
-        Arc::new(mm::PhysicalTmpPageStore::new());
     vfs.mount(
         "/tmp",
-        Arc::new(TmpFs::with_clock_store(5, clock, tmp_store.clone())),
+        Arc::new(TmpFs::with_clock_store(
+            5,
+            clock,
+            Arc::new(mm::PhysicalTmpPageStore::new()),
+        )),
     )
     .expect("mount /tmp");
     vfs.mount(
         "/dev/shm",
-        Arc::new(TmpFs::with_clock_store(6, clock, tmp_store)),
+        Arc::new(TmpFs::with_clock_store(
+            6,
+            clock,
+            Arc::new(mm::PhysicalTmpPageStore::new()),
+        )),
     )
     .expect("mount /dev/shm");
 }
@@ -538,15 +544,21 @@ fn reset_init_environment(vfs: &Vfs) -> Result<(), FsError> {
         ));
     }
     let clock = vfs.clock();
-    let tmp_store: Arc<dyn focos_kernel::fs::TmpPageStore> =
-        Arc::new(mm::PhysicalTmpPageStore::new());
     vfs.mount(
         "/tmp",
-        Arc::new(TmpFs::with_clock_store(5, clock, tmp_store.clone())),
+        Arc::new(TmpFs::with_clock_store(
+            5,
+            clock,
+            Arc::new(mm::PhysicalTmpPageStore::new()),
+        )),
     )?;
     vfs.mount(
         "/dev/shm",
-        Arc::new(TmpFs::with_clock_store(6, clock, tmp_store)),
+        Arc::new(TmpFs::with_clock_store(
+            6,
+            clock,
+            Arc::new(mm::PhysicalTmpPageStore::new()),
+        )),
     )
 }
 
