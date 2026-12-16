@@ -2024,4 +2024,28 @@ fn chroot_bounds_absolute_paths_symlinks_dotdot_and_getcwd() {
             .unwrap(),
         "/sub"
     );
+
+    // chroot 根目录之上叠挂子挂载时，从子挂载根解析 `..` 必须停留在 chroot 顶层挂载，不能逃逸到宿主机。
+    let overlay = tmpfs(2);
+    vfs.mount("/jail", overlay).unwrap();
+    let overlay_file = jailed
+        .open(
+            "/",
+            "/on_overlay",
+            OpenFlags::CREAT | OpenFlags::WRONLY,
+            0o644,
+        )
+        .unwrap();
+    overlay_file.write(b"ov").unwrap();
+    drop(overlay_file);
+    assert!(jailed.stat("/", "/../on_overlay", false).is_ok());
+    assert!(jailed.stat("/", "/../../on_overlay", false).is_ok());
+    assert_eq!(
+        jailed.stat("/", "/../outside/secret", false).err(),
+        Some(FsError::NotFound)
+    );
+    assert_eq!(
+        jailed.stat("/", "/../../outside/secret", false).err(),
+        Some(FsError::NotFound)
+    );
 }

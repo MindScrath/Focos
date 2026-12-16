@@ -3027,17 +3027,18 @@ impl Vfs {
         Ok(root)
     }
 
+    fn is_chroot_root(&self, cur: &ResolvedNode) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|root| Arc::ptr_eq(&cur.mount, &root.mount) && cur.meta.ino == root.ino())
+    }
+
     fn step_dotdot(&self, cur: &mut ResolvedNode) -> Result<(), FsError> {
-        if let Some(root) = &self.root
-            && Arc::ptr_eq(&cur.mount, &root.mount)
-            && cur.meta.ino == root.ino()
-        {
-            cur.parent_ino = None;
-            cur.parent_meta = None;
-            return Ok(());
-        }
         cur.parent_ino = None;
         cur.parent_meta = None;
+        if self.is_chroot_root(cur) {
+            return Ok(());
+        }
         while cur.meta.ino == cur.mount.root_ino {
             let Some(ns) = cur.mount.active_namespace() else {
                 return Ok(());
@@ -3050,6 +3051,10 @@ impl Vfs {
                 } => {
                     cur.mount = ns.mount_by_id(parent_mount_id)?;
                     cur.meta = cur.mount.fs.stat(host_ino)?;
+                    if self.is_chroot_root(cur) {
+                        ns.enter_topmost_mount(cur)?;
+                        return Ok(());
+                    }
                 }
                 MountAttachment::VirtualChild {
                     parent_mount_id, ..

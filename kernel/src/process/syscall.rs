@@ -3043,7 +3043,7 @@ impl Scheduler {
         // 按路径实际起点解析父目录，确认目标确实位于 ProcFs（兼容 jail 内挂载 /proc 与 chroot 前打开的宿主 /proc dirfd）。
         let on_proc = self.with_proc_view(task, || {
             task.vfs()
-                .stats_as(path.base(), parent, &FsCreds::root())
+                .stats_as(path.base(), parent, &task.fs_creds())
                 .is_ok_and(|s| s.magic == crate::fs::vfs::pseudo::PROC_SUPER_MAGIC)
         });
         if !on_proc {
