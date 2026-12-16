@@ -146,6 +146,34 @@ pub fn pid_maps(pid: Option<u64>) -> Result<String, FsError> {
     .unwrap_or(Err(FsError::NotFound))
 }
 
+pub fn pid_pagemap_read(pid: Option<u64>, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    if !offset.is_multiple_of(8) || !buf.len().is_multiple_of(8) {
+        return Err(FsError::InvalidInput);
+    }
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        if find_live_target(scheduler, caller, target_tgid).is_some() {
+            let target = scheduler
+                .check_proc_ptrace_read(caller, target_tgid)
+                .map_err(map_ptrace_err)?;
+            let show_pfn = caller.creds.cap_effective & super::abi::CAP_SYS_ADMIN != 0;
+            return Ok(target.memory.borrow().read_pagemap(offset, buf, show_pfn));
+        }
+        if let Some(res) = zombie_ptrace_check(caller, target_tgid) {
+            res?;
+            return Ok(0);
+        }
+        Err(FsError::NotFound)
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
 pub fn pid_fds(pid: Option<u64>) -> Result<Vec<usize>, FsError> {
     with_active_proc_view(|scheduler, caller| {
         let target_tgid = match pid {

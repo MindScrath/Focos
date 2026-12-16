@@ -203,8 +203,11 @@ pub mod nr {
     pub const PREADV2: usize = 286;
     pub const PWRITEV2: usize = 287;
     pub const STATX: usize = 291;
+    pub const PIDFD_SEND_SIGNAL: usize = 424;
+    pub const PIDFD_OPEN: usize = 434;
     pub const CLONE3: usize = 435;
     pub const CLOSE_RANGE: usize = 436;
+    pub const PIDFD_GETFD: usize = 438;
     pub const FACCESSAT2: usize = 439;
     pub const EPOLL_PWAIT2: usize = 441;
     pub const FCHMODAT2: usize = 452;
@@ -219,6 +222,7 @@ pub const CLONE_NEWNS: usize = 0x0002_0000;
 pub const CLONE_NEWPID: usize = 0x2000_0000;
 pub const CLONE_IO: usize = 0x8000_0000;
 pub const CLONE_VFORK: usize = 0x4000;
+pub const PIDFD_NONBLOCK: u32 = 0o4000;
 
 pub const WNOHANG: u32 = 1;
 pub const WUNTRACED: u32 = 2;
@@ -245,6 +249,7 @@ pub const MAP_FIXED_NOREPLACE: usize = 0x100000;
 pub const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
 pub const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
 pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+pub const CAP_KILL: u64 = 1 << 5;
 pub const CAP_SETPCAP: u64 = 1 << 8;
 pub const CAP_SYS_PTRACE: u64 = 1 << 19;
 pub const CAP_SYS_ADMIN: u64 = 1 << 21;

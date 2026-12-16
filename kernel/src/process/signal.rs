@@ -1086,7 +1086,7 @@ impl Scheduler {
         )
     }
 
-    fn send_signal_with_info(
+    pub(super) fn send_signal_with_info(
         &mut self,
         task: &mut Task,
         nr: usize,
