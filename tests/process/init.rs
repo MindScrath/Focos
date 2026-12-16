@@ -13041,10 +13041,15 @@ fn check_userns() {
     const AT_FDCWD: usize = (-100isize) as usize;
     const NR_OPENAT: usize = 56;
     const NR_CLOSE: usize = 57;
+    const NR_PIPE2: usize = 59;
+    const NR_LSEEK: usize = 62;
     const NR_READ: usize = 63;
     const NR_WRITE: usize = 64;
     const NR_READLINKAT: usize = 78;
+    const NR_CAPGET: usize = 90;
+    const NR_CAPSET: usize = 91;
     const NR_UNSHARE: usize = 97;
+    const NR_GET_ROBUST_LIST: usize = 100;
     const NR_SETGID: usize = 144;
     const NR_SETUID: usize = 146;
     const NR_SETGROUPS: usize = 159;
@@ -13053,10 +13058,14 @@ fn check_userns() {
     const NR_GETGID: usize = 176;
     const NR_GETEGID: usize = 177;
     const NR_CLONE: usize = 220;
+    const NR_PIDFD_SEND_SIGNAL: usize = 424;
+    const NR_PIDFD_OPEN: usize = 434;
+    const NR_PIDFD_GETFD: usize = 438;
     const CLONE_VM: usize = 0x0000_0100;
     const CLONE_FS: usize = 0x0000_0200;
     const CLONE_SIGHAND: usize = 0x0000_0800;
     const CLONE_THREAD: usize = 0x0001_0000;
+    const CLONE_NEWNS: usize = 0x0002_0000;
     const CLONE_NEWUSER: usize = 0x1000_0000;
     const SIGCHLD: usize = 17;
     const O_WRONLY: usize = 1;
@@ -13139,11 +13148,40 @@ fn check_userns() {
         assert_eq!(call(NR_GETGID, 0, 0, 0), 65534);
         assert_eq!(call(NR_GETEGID, 0, 0, 0), 65534);
 
-        // 非初始 user_ns 不得执行宿主全局特权操作（clock_settime 返 -EPERM），
+        // 非初始 user_ns 不得执行宿主全局特权操作（clock_settime / pidfd_send_signal /
+        // pidfd_getfd / pagemap PFN），但写 uid_map 前已持本命名空间 CAP_SYS_ADMIN 可 unshare(CLONE_NEWNS)；
         // 且 gid_map 尚未写入时 setgroups(0, NULL) 必须返 -EPERM(-1)。
         let ts = [1_700_000_000i64, 0i64];
         assert_eq!(call(112, 0, ts.as_ptr() as usize, 0), -1);
         assert_eq!(call(NR_SETGROUPS, 0, 0, 0), -1);
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWNS, 0, 0), 0);
+        let init_pfd = call(NR_PIDFD_OPEN, 1, 0, 0);
+        assert!(init_pfd >= 0);
+        assert_eq!(
+            syscall(NR_PIDFD_SEND_SIGNAL, [init_pfd as usize, 0, 0, 0, 0, 0]),
+            -1
+        );
+        assert_eq!(call(NR_PIDFD_GETFD, init_pfd as usize, 0, 0), -1);
+        assert_eq!(call(NR_CLOSE, init_pfd as usize, 0, 0), 0);
+        let stack_probe = 0x1234_5678u64;
+        let pm_fd = call(
+            NR_OPENAT,
+            AT_FDCWD,
+            c"/proc/self/pagemap".as_ptr() as usize,
+            0,
+        );
+        assert!(pm_fd >= 0);
+        let pm_off = ((&stack_probe as *const u64 as usize) / 4096) * 8;
+        assert_eq!(call(NR_LSEEK, pm_fd as usize, pm_off, 0), pm_off as isize);
+        let mut pm_raw = [0u8; 8];
+        assert_eq!(
+            call(NR_READ, pm_fd as usize, pm_raw.as_mut_ptr() as usize, 8),
+            8
+        );
+        let pm_entry = u64::from_le_bytes(pm_raw);
+        assert_ne!(pm_entry & (1u64 << 63), 0);
+        assert_eq!(pm_entry & ((1u64 << 55) - 1), 0);
+        assert_eq!(call(NR_CLOSE, pm_fd as usize, 0, 0), 0);
 
         // 未写 setgroups="deny" 时非特权写 gid_map 返 -EPERM(-1)。
         let gfd = syscall(
@@ -13285,4 +13323,113 @@ fn check_userns() {
         exit(0);
     }
     assert_eq!(wait(child), 0);
+
+    // 3. 跨 user_ns 同 UID 目标不得绕过 cap_permitted 子集比较（get_robust_list / pidfd_getfd 返 -EPERM）。
+    let mut sync_pipe = [-1i32; 2];
+    let mut ready_pipe = [-1i32; 2];
+    assert_eq!(call(NR_PIPE2, sync_pipe.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(NR_PIPE2, ready_pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let peer = fork();
+    assert!(peer >= 0);
+    if peer == 0 {
+        assert_eq!(call(NR_CLOSE, sync_pipe[1] as usize, 0, 0), 0);
+        assert_eq!(call(NR_CLOSE, ready_pipe[0] as usize, 0, 0), 0);
+        assert_eq!(call(NR_SETGID, 1000, 0, 0), 0);
+        assert_eq!(call(NR_SETUID, 1000, 0, 0), 0);
+        let b = [1u8; 1];
+        assert_eq!(
+            call(NR_WRITE, ready_pipe[1] as usize, b.as_ptr() as usize, 1),
+            1
+        );
+        assert_eq!(call(NR_CLOSE, ready_pipe[1] as usize, 0, 0), 0);
+        let mut r = [0u8; 1];
+        let _ = call(NR_READ, sync_pipe[0] as usize, r.as_mut_ptr() as usize, 1);
+        assert_eq!(call(NR_CLOSE, sync_pipe[0] as usize, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(call(NR_CLOSE, sync_pipe[0] as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, ready_pipe[1] as usize, 0, 0), 0);
+    let mut rb = [0u8; 1];
+    assert_eq!(
+        call(NR_READ, ready_pipe[0] as usize, rb.as_mut_ptr() as usize, 1),
+        1
+    );
+    assert_eq!(call(NR_CLOSE, ready_pipe[0] as usize, 0, 0), 0);
+    let sub = fork();
+    assert!(sub >= 0);
+    if sub == 0 {
+        assert_eq!(call(NR_CLOSE, sync_pipe[1] as usize, 0, 0), 0);
+        assert_eq!(call(NR_SETGID, 1000, 0, 0), 0);
+        assert_eq!(call(NR_SETUID, 1000, 0, 0), 0);
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWUSER, 0, 0), 0);
+        let mut head = 0usize;
+        let mut len = 0usize;
+        assert_eq!(
+            call(
+                NR_GET_ROBUST_LIST,
+                peer as usize,
+                (&mut head as *mut usize) as usize,
+                (&mut len as *mut usize) as usize
+            ),
+            -1
+        );
+        let peer_pfd = call(NR_PIDFD_OPEN, peer as usize, 0, 0);
+        assert!(peer_pfd >= 0);
+        assert_eq!(call(NR_PIDFD_GETFD, peer_pfd as usize, 0, 0), -1);
+        assert_eq!(call(NR_CLOSE, peer_pfd as usize, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(sub), 0);
+    assert_eq!(call(NR_CLOSE, sync_pipe[1] as usize, 0, 0), 0);
+    assert_eq!(wait(peer), 0);
+
+    // 4. euid == 0 丢弃 CAP_SETUID/CAP_SETGID/CAP_SYS_ADMIN 后，不得借 euid == 0 捷径切换凭据或建挂载命名空间。
+    let nocap = fork();
+    assert!(nocap >= 0);
+    if nocap == 0 {
+        #[repr(C)]
+        struct UserCapHeader {
+            version: u32,
+            pid: i32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct UserCapData {
+            effective: u32,
+            permitted: u32,
+            inheritable: u32,
+        }
+        let mut hdr = UserCapHeader {
+            version: 0x2008_0522,
+            pid: 0,
+        };
+        let mut data = [UserCapData::default(); 2];
+        assert_eq!(
+            call(
+                NR_CAPGET,
+                (&mut hdr as *mut UserCapHeader) as usize,
+                data.as_mut_ptr() as usize,
+                0
+            ),
+            0
+        );
+        let drop_mask = (1u32 << 6) | (1u32 << 7) | (1u32 << 21);
+        data[0].effective &= !drop_mask;
+        data[0].permitted &= !drop_mask;
+        assert_eq!(
+            call(
+                NR_CAPSET,
+                (&mut hdr as *mut UserCapHeader) as usize,
+                data.as_ptr() as usize,
+                0
+            ),
+            0
+        );
+        assert_eq!(call(NR_SETUID, 1000, 0, 0), -1);
+        assert_eq!(call(NR_SETGID, 1000, 0, 0), -1);
+        assert_eq!(call(NR_SETGROUPS, 0, 0, 0), -1);
+        assert_eq!(call(NR_UNSHARE, CLONE_NEWNS, 0, 0), -1);
+        exit(0);
+    }
+    assert_eq!(wait(nocap), 0);
 }

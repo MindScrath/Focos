@@ -322,8 +322,7 @@ impl Scheduler {
                 }
                 if new_mount_ns
                     && !new_user_ns
-                    && task.creds.euid != 0
-                    && task.user_ns.kuid_to_ns(task.creds.euid) != 0
+                    && !task.ns_capable(&task.user_ns, abi::CAP_SYS_ADMIN)
                 {
                     return Err(EPERM);
                 }
@@ -2138,8 +2137,7 @@ impl Scheduler {
                 let raw = a as u32;
                 let id = task.user_ns.map_to_kuid(raw).ok_or(EINVAL)?;
                 let (ou, oe, os) = (task.creds.uid, task.creds.euid, task.creds.suid);
-                let has_priv =
-                    task.creds.euid == 0 || (task.creds.cap_effective & abi::CAP_SETUID != 0);
+                let has_priv = task.creds.cap_effective & abi::CAP_SETUID != 0;
                 if has_priv {
                     task.creds.uid = id;
                     task.creds.euid = id;
@@ -2156,8 +2154,7 @@ impl Scheduler {
             nr::SETGID => {
                 let raw = a as u32;
                 let id = task.user_ns.map_to_kgid(raw).ok_or(EINVAL)?;
-                let has_priv =
-                    task.creds.euid == 0 || (task.creds.cap_effective & abi::CAP_SETGID != 0);
+                let has_priv = task.creds.cap_effective & abi::CAP_SETGID != 0;
                 if has_priv {
                     task.creds.gid = id;
                     task.creds.egid = id;
@@ -2185,7 +2182,7 @@ impl Scheduler {
                 let old_uid = task.creds.uid;
                 let old_euid = task.creds.euid;
                 let old_suid = task.creds.suid;
-                let has_priv = old_euid == 0 || (task.creds.cap_effective & abi::CAP_SETUID != 0);
+                let has_priv = task.creds.cap_effective & abi::CAP_SETUID != 0;
                 let ruid_ok = ruid == u32::MAX || ruid == old_uid || ruid == old_euid;
                 let euid_ok =
                     euid == u32::MAX || euid == old_uid || euid == old_euid || euid == old_suid;
@@ -2221,8 +2218,7 @@ impl Scheduler {
                 let old_gid = task.creds.gid;
                 let old_egid = task.creds.egid;
                 let old_sgid = task.creds.sgid;
-                let has_priv =
-                    task.creds.euid == 0 || (task.creds.cap_effective & abi::CAP_SETGID != 0);
+                let has_priv = task.creds.cap_effective & abi::CAP_SETGID != 0;
                 let rgid_ok = rgid == u32::MAX || rgid == old_gid || rgid == old_egid;
                 let egid_ok =
                     egid == u32::MAX || egid == old_gid || egid == old_egid || egid == old_sgid;
@@ -2259,7 +2255,7 @@ impl Scheduler {
                     task.user_ns.map_to_kuid(raw_s).ok_or(EINVAL)?
                 };
                 let (ou, oe, os) = (task.creds.uid, task.creds.euid, task.creds.suid);
-                let has_priv = oe == 0 || (task.creds.cap_effective & abi::CAP_SETUID != 0);
+                let has_priv = task.creds.cap_effective & abi::CAP_SETUID != 0;
                 let allowed = |v: u32| v == u32::MAX || v == ou || v == oe || v == os;
                 if !has_priv && (!allowed(ruid) || !allowed(euid) || !allowed(suid)) {
                     return Err(EPERM);
@@ -2295,8 +2291,7 @@ impl Scheduler {
                     task.user_ns.map_to_kgid(raw_s).ok_or(EINVAL)?
                 };
                 let (og, oe, os) = (task.creds.gid, task.creds.egid, task.creds.sgid);
-                let has_priv =
-                    task.creds.euid == 0 || (task.creds.cap_effective & abi::CAP_SETGID != 0);
+                let has_priv = task.creds.cap_effective & abi::CAP_SETGID != 0;
                 let allowed = |v: u32| v == u32::MAX || v == og || v == oe || v == os;
                 if !has_priv && (!allowed(rgid) || !allowed(egid) || !allowed(sgid)) {
                     return Err(EPERM);
@@ -2317,8 +2312,7 @@ impl Scheduler {
                 let old = task.user_ns.kuid_to_ns(task.creds.fsuid);
                 let raw = a as u32;
                 if let Some(id) = task.user_ns.map_to_kuid(raw)
-                    && (task.creds.euid == 0
-                        || task.creds.cap_effective & abi::CAP_SETUID != 0
+                    && (task.creds.cap_effective & abi::CAP_SETUID != 0
                         || id == task.creds.uid
                         || id == task.creds.euid
                         || id == task.creds.suid
@@ -2332,8 +2326,7 @@ impl Scheduler {
                 let old = task.user_ns.kgid_to_ns(task.creds.fsgid);
                 let raw = a as u32;
                 if let Some(id) = task.user_ns.map_to_kgid(raw)
-                    && (task.creds.euid == 0
-                        || task.creds.cap_effective & abi::CAP_SETGID != 0
+                    && (task.creds.cap_effective & abi::CAP_SETGID != 0
                         || id == task.creds.gid
                         || id == task.creds.egid
                         || id == task.creds.sgid
@@ -2386,7 +2379,7 @@ impl Scheduler {
                 if task.user_ns.setgroups_denied() || !task.user_ns.gid_map_written() {
                     return Err(EPERM);
                 }
-                if task.creds.euid != 0 && task.creds.cap_effective & abi::CAP_SETGID == 0 {
+                if task.creds.cap_effective & abi::CAP_SETGID == 0 {
                     return Err(EPERM);
                 }
                 if a > 65536 {
@@ -2636,7 +2629,8 @@ impl Scheduler {
                     let target = self.live().find(|t| t.pid as i32 == tid).ok_or(ESRCH)?;
                     let allowed = target.tgid == task.tgid
                         || task.ns_capable(&target.user_ns, abi::CAP_SYS_PTRACE)
-                        || (target.dumpable == 1
+                        || (Rc::ptr_eq(&task.user_ns, &target.user_ns)
+                            && target.dumpable == 1
                             && [target.creds.uid, target.creds.euid, target.creds.suid]
                                 == [task.creds.uid; 3]
                             && [target.creds.gid, target.creds.egid, target.creds.sgid]
@@ -2741,7 +2735,7 @@ impl Scheduler {
                         .iter()
                         .find(|z| z.pid == target_tgid)
                         .ok_or(ESRCH)?;
-                    if target_tgid != task.tgid && task.creds.cap_effective & abi::CAP_KILL == 0 {
+                    if target_tgid != task.tgid && !task.ns_capable(&z.user_ns, abi::CAP_KILL) {
                         let same_session_cont = sig == 18 && z.session == task.session;
                         let uid_ok = task.creds.euid == z.uid || task.creds.uid == z.uid;
                         if !same_session_cont && !uid_ok {
@@ -2750,15 +2744,17 @@ impl Scheduler {
                     }
                     return Ok(Action::Return(0));
                 }
-                if target_tgid != task.tgid && task.creds.cap_effective & abi::CAP_KILL == 0 {
+                if target_tgid != task.tgid {
                     let target = self.live_task_by_tgid(target_tgid).ok_or(ESRCH)?;
-                    let same_session_cont = sig == 18 && target.session == task.session;
-                    let uid_ok = task.creds.euid == target.creds.uid
-                        || task.creds.euid == target.creds.suid
-                        || task.creds.uid == target.creds.uid
-                        || task.creds.uid == target.creds.suid;
-                    if !same_session_cont && !uid_ok {
-                        return Err(EPERM);
+                    if !task.ns_capable(&target.user_ns, abi::CAP_KILL) {
+                        let same_session_cont = sig == 18 && target.session == task.session;
+                        let uid_ok = task.creds.euid == target.creds.uid
+                            || task.creds.euid == target.creds.suid
+                            || task.creds.uid == target.creds.uid
+                            || task.creds.uid == target.creds.suid;
+                        if !same_session_cont && !uid_ok {
+                            return Err(EPERM);
+                        }
                     }
                 }
                 return self.send_signal_with_info(
@@ -2792,8 +2788,9 @@ impl Scheduler {
                     task.fds.get(target_fd)?
                 } else {
                     let target = self.live_task_by_tgid(state.tgid).ok_or(ESRCH)?;
-                    let allowed = task.creds.cap_effective & abi::CAP_SYS_PTRACE != 0
-                        || (target.dumpable == 1
+                    let allowed = task.ns_capable(&target.user_ns, abi::CAP_SYS_PTRACE)
+                        || (Rc::ptr_eq(&task.user_ns, &target.user_ns)
+                            && target.dumpable == 1
                             && [target.creds.uid, target.creds.euid, target.creds.suid]
                                 == [task.creds.uid; 3]
                             && [target.creds.gid, target.creds.egid, target.creds.sgid]

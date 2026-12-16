@@ -1049,6 +1049,7 @@ struct Zombie {
     usage: Usage,
     total_usage: Usage,
     pidfd_state: Rc<fd::PidFdState>,
+    user_ns: Rc<UserNamespace>,
 }
 
 struct Scheduler {
@@ -1625,11 +1626,7 @@ impl Scheduler {
         {
             return Err(EINVAL);
         }
-        if new_mount_ns
-            && !new_user_ns
-            && task.creds.euid != 0
-            && task.user_ns.kuid_to_ns(task.creds.euid) != 0
-        {
+        if new_mount_ns && !new_user_ns && !task.ns_capable(&task.user_ns, abi::CAP_SYS_ADMIN) {
             return Err(EPERM);
         }
         let child_user_ns = if new_user_ns {
@@ -2309,6 +2306,7 @@ impl Scheduler {
             usage,
             total_usage,
             pidfd_state: task.pidfd_state.clone(),
+            user_ns: task.user_ns.clone(),
         });
         None
     }

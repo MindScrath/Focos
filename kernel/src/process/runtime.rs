@@ -184,7 +184,7 @@ pub fn pid_pagemap_read(pid: Option<u64>, offset: u64, buf: &mut [u8]) -> Result
             let target = scheduler
                 .check_proc_ptrace_read(caller, target_tgid)
                 .map_err(map_ptrace_err)?;
-            let show_pfn = caller.creds.cap_effective & super::abi::CAP_SYS_ADMIN != 0;
+            let show_pfn = caller.has_init_cap(super::abi::CAP_SYS_ADMIN);
             return Ok(target.memory.borrow().read_pagemap(offset, buf, show_pfn));
         }
         if let Some(res) = zombie_ptrace_check(caller, target_tgid) {
