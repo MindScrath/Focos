@@ -218,6 +218,62 @@ struct DeadThreads {
     leader_status: Option<i32>,
 }
 
+#[derive(Clone)]
+struct UtsNamespace {
+    nodename: [u8; 65],
+    domainname: [u8; 65],
+}
+
+impl Default for UtsNamespace {
+    fn default() -> Self {
+        let mut nodename = [0u8; 65];
+        nodename[..5].copy_from_slice(b"focos");
+        Self {
+            nodename,
+            domainname: [0u8; 65],
+        }
+    }
+}
+
+#[derive(Default)]
+struct IpcNamespace {
+    sysv: sysv_ipc::SysvIpcTable,
+    shm: Rc<shm::ShmTable>,
+}
+
+impl Drop for IpcNamespace {
+    fn drop(&mut self) {
+        // 仍被外部映射持有的段只标记待删除，不再整体跳过清理。
+        self.shm.destroy_orphaned();
+    }
+}
+
+struct NetNamespace {
+    id: u64,
+}
+
+impl NetNamespace {
+    fn root() -> Self {
+        Self { id: 0 }
+    }
+
+    fn new_isolated() -> Self {
+        Self {
+            id: crate::net::alloc_namespace_id(),
+        }
+    }
+
+    fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for NetNamespace {
+    fn drop(&mut self) {
+        crate::net::drop_namespace(self.id);
+    }
+}
+
 struct Task {
     pid: usize,
     tgid: usize,
@@ -231,6 +287,9 @@ struct Task {
     exit_signal: usize,
     files: Rc<ProcessFiles>,
     mount_ns: Arc<MountNamespace>,
+    uts_ns: Rc<RefCell<UtsNamespace>>,
+    ipc_ns: Rc<RefCell<IpcNamespace>>,
+    net_ns: Rc<NetNamespace>,
     context: UserContext,
     memory: Rc<RefCell<Memory>>,
     fds: Fds,
@@ -571,9 +630,6 @@ struct Scheduler {
     next_pid: usize,
     preemptions: usize,
     trace: bool,
-    sysv: sysv_ipc::SysvIpcTable,
-    uts_nodename: [u8; 65],
-    uts_domainname: [u8; 65],
 }
 
 #[derive(Clone, Copy)]
@@ -922,27 +978,30 @@ impl Scheduler {
                             false
                         }
                     }
-                    Wait::MsgSend(p) => match self.sysv.try_msgsnd(
-                        p.msqid,
-                        p.mtype,
-                        &p.data,
-                        &task.creds,
-                        task.tgid,
-                        true,
-                    ) {
-                        Ok(true) => {
-                            wrote = true;
-                            task.finish(0);
-                            true
+                    Wait::MsgSend(p) => {
+                        let res = task.ipc_ns.borrow_mut().sysv.try_msgsnd(
+                            p.msqid,
+                            p.mtype,
+                            &p.data,
+                            &task.creds,
+                            task.tgid,
+                            true,
+                        );
+                        match res {
+                            Ok(true) => {
+                                wrote = true;
+                                task.finish(0);
+                                true
+                            }
+                            Ok(false) => false,
+                            Err(e) => {
+                                task.finish(-e);
+                                true
+                            }
                         }
-                        Ok(false) => false,
-                        Err(e) => {
-                            task.finish(-e);
-                            true
-                        }
-                    },
+                    }
                     Wait::MsgRecv(p) => {
-                        let res = self.sysv.try_msgrcv(
+                        let res = task.ipc_ns.borrow_mut().sysv.try_msgrcv(
                             &task.memory.borrow(),
                             p.msqid,
                             p.msgp,
@@ -967,14 +1026,15 @@ impl Scheduler {
                         }
                     }
                     Wait::SemOp(p) => {
-                        match self.sysv.try_semop(
+                        let res = task.ipc_ns.borrow_mut().sysv.try_semop(
                             p.semid,
                             &p.ops,
                             &task.creds,
                             task.tgid,
                             *task.sem_undo_id,
                             true,
-                        ) {
+                        );
+                        match res {
                             Ok(sysv_ipc::SemOpOutcome::Done) => {
                                 wrote = true;
                                 task.finish(0);
@@ -1108,6 +1168,9 @@ impl Scheduler {
         let sighand = flags & SIGHAND != 0;
         let exit_signal = flags & abi::CSIGNAL;
         let new_mount_ns = flags & abi::CLONE_NEWNS != 0;
+        let new_uts_ns = flags & abi::CLONE_NEWUTS != 0;
+        let new_ipc_ns = flags & abi::CLONE_NEWIPC != 0;
+        let new_net_ns = flags & abi::CLONE_NEWNET != 0;
         if flags
             & !(abi::CSIGNAL
                 | VFORK_VM
@@ -1119,6 +1182,9 @@ impl Scheduler {
                 | abi::CLONE_FILES
                 | abi::CLONE_PIDFD
                 | abi::CLONE_NEWNS
+                | abi::CLONE_NEWUTS
+                | abi::CLONE_NEWIPC
+                | abi::CLONE_NEWNET
                 | abi::CLONE_IO
                 | SIGHAND
                 | THREAD
@@ -1126,6 +1192,7 @@ impl Scheduler {
                 | DETACHED)
             != 0
             || new_mount_ns && flags & abi::CLONE_FS != 0
+            || new_ipc_ns && flags & SYSVSEM != 0
             || sighand && !vm
             || thread && (!sighand || vf || exit_signal != 0)
             || (flags & abi::CLONE_PIDFD != 0
@@ -1134,7 +1201,9 @@ impl Scheduler {
         {
             return Err(EINVAL);
         }
-        if new_mount_ns && task.creds.euid != 0 {
+        if (new_mount_ns || new_uts_ns || new_ipc_ns || new_net_ns)
+            && task.creds.cap_effective & abi::CAP_SYS_ADMIN == 0
+        {
             return Err(EPERM);
         }
         if task.creds.uid != 0 && task.creds.euid != 0 {
@@ -1243,13 +1312,28 @@ impl Scheduler {
             limit
         };
         if !vm {
-            task.files.shm.on_fork(&memory.borrow(), task.tgid);
+            shm::ShmTable::on_fork_memory(&memory.borrow(), task.tgid);
         }
         self.next_pid = next;
         let mount_ns = if new_mount_ns {
             task.mount_ns.clone_namespace()
         } else {
             task.mount_ns.clone()
+        };
+        let uts_ns = if new_uts_ns {
+            Rc::new(RefCell::new(task.uts_ns.borrow().clone()))
+        } else {
+            task.uts_ns.clone()
+        };
+        let ipc_ns = if new_ipc_ns {
+            Rc::new(RefCell::new(IpcNamespace::default()))
+        } else {
+            task.ipc_ns.clone()
+        };
+        let net_ns = if new_net_ns {
+            Rc::new(NetNamespace::new_isolated())
+        } else {
+            task.net_ns.clone()
         };
         let fs_context = if flags & abi::CLONE_FS != 0 {
             task.fs_context.clone()
@@ -1277,6 +1361,9 @@ impl Scheduler {
             },
             files: task.files.clone(),
             mount_ns,
+            uts_ns,
+            ipc_ns,
+            net_ns,
             context,
             memory,
             fds: child_fds,
@@ -1627,7 +1714,10 @@ impl Scheduler {
         self.release_vfork(task.pid);
         self.release_thread_words(task);
         if Rc::strong_count(&task.sem_undo_id) == 1 {
-            self.sysv.on_undo_exit(*task.sem_undo_id, task.tgid);
+            task.ipc_ns
+                .borrow_mut()
+                .sysv
+                .on_undo_exit(*task.sem_undo_id, task.tgid);
         }
         let final_cpu_ns =
             signal::cpu_ticks_to_ns(task.usage.user.saturating_add(task.usage.system));
@@ -1681,9 +1771,7 @@ impl Scheduler {
             task.dead_threads.borrow_mut().leader_status = Some(status);
         }
         if Rc::strong_count(&task.memory) == 1 {
-            task.files
-                .shm
-                .detach_all(&mut task.memory.borrow_mut(), task.tgid);
+            shm::ShmTable::detach_all_memory(&mut task.memory.borrow_mut(), task.tgid);
         }
         let peer = |t: &&Task| t.tgid == task.tgid;
         let survivor = self
@@ -2266,8 +2354,6 @@ pub unsafe fn run(
     let cwd = volume.open(cwd, OpenFlags::DIRECTORY, 0)?;
     drop(volume);
     runtime::clear_tgids();
-    let mut uts_nodename = [0u8; 65];
-    uts_nodename[..5].copy_from_slice(b"focos");
     let mut sched = Scheduler {
         timer: Timer::start(frequency),
         ready: RunQueue::new(),
@@ -2276,9 +2362,6 @@ pub unsafe fn run(
         next_pid: 2,
         preemptions: 0,
         trace,
-        sysv: sysv_ipc::SysvIpcTable::default(),
-        uts_nodename,
-        uts_domainname: [0u8; 65],
     };
     let init = Task {
         pid: 1,
@@ -2293,6 +2376,9 @@ pub unsafe fn run(
         exit_signal: SIGCHLD,
         files: files.clone(),
         mount_ns,
+        uts_ns: Rc::new(RefCell::new(UtsNamespace::default())),
+        ipc_ns: Rc::new(RefCell::new(IpcNamespace::default())),
+        net_ns: Rc::new(NetNamespace::root()),
         context,
         memory: Rc::new(RefCell::new(memory)),
         fds,
@@ -2338,9 +2424,7 @@ pub unsafe fn run(
     let ready = core::iter::from_fn(|| sched.ready.pop_front());
     for task in ready.chain(sched.blocked.drain(..).map(|(task, _)| task)) {
         if Rc::strong_count(&task.memory) == 1 {
-            task.files
-                .shm
-                .detach_all(&mut task.memory.borrow_mut(), task.tgid);
+            shm::ShmTable::detach_all_memory(&mut task.memory.borrow_mut(), task.tgid);
         }
     }
     sched.zombies.clear();
@@ -2356,7 +2440,6 @@ pub unsafe fn run(
     drop(sched);
     runtime::clear_tgids();
     let reap_result = files.mappings.reap();
-    files.shm.clear_all();
     files.locks.clear_all();
     files.flocks.clear_all();
     if let Err(errno) = reap_result {

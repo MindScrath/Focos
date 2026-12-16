@@ -113,6 +113,12 @@ impl OpenFileDescription {
         (self.mount.id, self.ino)
     }
 
+    /// 创建专供 `cwd`/`root` 锚定使用的静默目录描述符副本（固定 `OpenFlags::PATH`、`silent_inotify: true`），
+    /// 避免拖延原 fd 关闭时的 `IN_CLOSE_NOWRITE` 或在销毁时多发未配对关闭事件。
+    pub fn clone_anchor(&self) -> Arc<Self> {
+        self.rebind_mount(self.mount.clone())
+    }
+
     pub(crate) fn rebind_mount(&self, new_mount: Arc<Mount>) -> Arc<Self> {
         debug_assert_eq!(self.kind, NodeKind::Directory);
         // self 保证原 inode 的打开引用在登记新句柄期间仍然存在。
@@ -122,11 +128,11 @@ impl OpenFileDescription {
             mount: new_mount,
             ino: self.ino,
             kind: self.kind,
-            flags: self.flags,
-            offset: Mutex::new(self.offset()),
+            flags: OpenFlags::PATH,
+            offset: Mutex::new(0),
             path_hint: self.path_hint.clone(),
             parent_entry: self.parent_entry.clone(),
-            silent_inotify: self.silent_inotify,
+            silent_inotify: true,
             core: self.core.clone(),
         })
     }

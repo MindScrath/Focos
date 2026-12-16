@@ -140,7 +140,7 @@ impl ShmTable {
     }
 
     pub fn shmat(
-        &self,
+        self: &Rc<Self>,
         memory: &mut Memory,
         shmid: i32,
         shmaddr: usize,
@@ -167,32 +167,21 @@ impl ShmTable {
         let start = memory
             .map_shared_frames(addr_hint, shmaddr != 0, writable, &seg.frames)
             .map_err(|e| if e == EEXIST { EINVAL } else { e })?;
-        memory.record_shm_attach(start, seg.frames.len() * PAGE_SIZE, shmid);
+        memory.record_shm_attach(start, seg.frames.len() * PAGE_SIZE, shmid, self.clone());
         seg.nattach = seg.nattach.saturating_add(1);
         seg.lpid = pid;
         seg.atime = now_secs();
         Ok(start)
     }
 
-    pub fn shmdt(&self, memory: &mut Memory, shmaddr: usize, pid: usize) -> Result<()> {
-        let Some((ranges, shmid)) = memory.take_shm_attach(shmaddr) else {
+    pub fn shmdt_memory(memory: &mut Memory, shmaddr: usize, pid: usize) -> Result<()> {
+        let Some((ranges, shmid, table)) = memory.take_shm_attach(shmaddr) else {
             return Err(EINVAL);
         };
         memory.unmap_shm_ranges(&ranges);
         let extra = memory.take_detached_shm();
-        self.release_ids(&extra, pid);
-        let mut inner = self.inner.borrow_mut();
-        let remove = if let Some(seg) = inner.segments.get_mut(&shmid) {
-            seg.nattach = seg.nattach.saturating_sub(1);
-            seg.lpid = pid;
-            seg.dtime = now_secs();
-            seg.marked_remove && seg.nattach == 0
-        } else {
-            false
-        };
-        if remove {
-            inner.segments.remove(&shmid);
-        }
+        Self::release_detached(&extra, pid);
+        table.release_one(shmid, pid);
         Ok(())
     }
 
@@ -336,10 +325,10 @@ impl ShmTable {
         memory.write(buf, &ds.to_bytes())
     }
 
-    pub fn on_fork(&self, memory: &Memory, pid: usize) {
-        let mut inner = self.inner.borrow_mut();
+    pub fn on_fork_memory(memory: &Memory, pid: usize) {
         let mut now = None;
-        for shmid in memory.shm_attached_ids() {
+        for (table, shmid) in memory.shm_attached_ids() {
+            let mut inner = table.inner.borrow_mut();
             if let Some(seg) = inner.segments.get_mut(&shmid) {
                 seg.nattach = seg.nattach.saturating_add(1);
                 seg.lpid = pid;
@@ -348,34 +337,40 @@ impl ShmTable {
         }
     }
 
-    pub fn release_ids(&self, shmids: &[i32], pid: usize) {
-        if shmids.is_empty() {
-            return;
-        }
+    fn release_one(&self, shmid: i32, pid: usize) {
         let mut inner = self.inner.borrow_mut();
-        let now = now_secs();
-        for &shmid in shmids {
-            let remove = if let Some(seg) = inner.segments.get_mut(&shmid) {
-                seg.nattach = seg.nattach.saturating_sub(1);
-                seg.lpid = pid;
-                seg.dtime = now;
-                seg.marked_remove && seg.nattach == 0
-            } else {
-                false
-            };
-            if remove {
-                inner.segments.remove(&shmid);
-            }
+        let remove = if let Some(seg) = inner.segments.get_mut(&shmid) {
+            seg.nattach = seg.nattach.saturating_sub(1);
+            seg.lpid = pid;
+            seg.dtime = now_secs();
+            seg.marked_remove && seg.nattach == 0
+        } else {
+            false
+        };
+        if remove {
+            inner.segments.remove(&shmid);
         }
     }
 
-    pub fn detach_all(&self, memory: &mut Memory, pid: usize) {
-        let mut shmids = memory.take_detached_shm();
-        shmids.extend(memory.drain_shm_attachments());
-        self.release_ids(&shmids, pid);
+    pub fn release_detached(detached: &[(Rc<Self>, i32)], pid: usize) {
+        for (table, shmid) in detached {
+            table.release_one(*shmid, pid);
+        }
     }
 
-    pub fn clear_all(&self) {
-        self.inner.borrow_mut().segments.clear();
+    pub fn detach_all_memory(memory: &mut Memory, pid: usize) {
+        let mut items = memory.take_detached_shm();
+        items.extend(memory.drain_shm_attachments());
+        Self::release_detached(&items, pid);
+    }
+
+    /// 命名空间销毁时对齐 Linux `shm_destroy_orphaned`：立即释放无附着的段，
+    /// 其余段标记为待删除，最后一次 `shmdt` 后回收。
+    pub fn destroy_orphaned(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.segments.retain(|_, seg| seg.nattach != 0);
+        for seg in inner.segments.values_mut() {
+            seg.marked_remove = true;
+        }
     }
 }
