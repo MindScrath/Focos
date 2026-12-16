@@ -167,7 +167,7 @@ impl Scheduler {
                     if let Some(addr) = node.checked_add_signed(offset as isize)
                         && addr.is_multiple_of(4)
                         && let Ok(old) = word(task, addr)
-                        && old & !(OWNER_DIED | WAITERS) == task.pid as u32
+                        && old & !(OWNER_DIED | WAITERS) == task.pid_ns.vpid_of(task.pid) as u32
                         && m.write(addr, &((old & WAITERS) | OWNER_DIED).to_le_bytes())
                             .is_ok()
                         && old & WAITERS != 0

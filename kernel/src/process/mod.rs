@@ -1418,9 +1418,16 @@ impl Scheduler {
         };
         let child_fds = if flags & abi::CLONE_FILES != 0 {
             if let Some(ptr) = pidfd_out_ptr {
-                let pfd = task.fds.pidfd(child_pidfd_state.clone(), false)?;
+                let pfd = match task.fds.pidfd(child_pidfd_state.clone(), false) {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        child_pid_ns.rollback_register(pid);
+                        return Err(e);
+                    }
+                };
                 if let Err(e) = task.memory.borrow().write(ptr, &(pfd as i32).to_le_bytes()) {
                     let _ = task.fds.close(pfd);
+                    child_pid_ns.rollback_register(pid);
                     return Err(e);
                 }
             }
@@ -1428,9 +1435,16 @@ impl Scheduler {
         } else {
             let copied = task.fds.fork_copy();
             if let Some(ptr) = pidfd_out_ptr {
-                let pfd = task.fds.pidfd(child_pidfd_state.clone(), false)?;
+                let pfd = match task.fds.pidfd(child_pidfd_state.clone(), false) {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        child_pid_ns.rollback_register(pid);
+                        return Err(e);
+                    }
+                };
                 if let Err(e) = task.memory.borrow().write(ptr, &(pfd as i32).to_le_bytes()) {
                     let _ = task.fds.close(pfd);
+                    child_pid_ns.rollback_register(pid);
                     return Err(e);
                 }
             }
@@ -1605,7 +1619,7 @@ impl Scheduler {
             }
             let child = self.zombies.swap_remove(i);
             let ret_pid = task.pid_ns.vpid_of(child.pid);
-            child.pid_ns.unregister_global(child.pid);
+            self.reap_pid_refs(&child.pid_ns, child.pid, child.group, child.session);
             child.pidfd_state.mark_reaped();
             runtime::unregister_tgid(child.pid);
             task.children_usage.accumulate(child.total_usage);
@@ -1739,7 +1753,7 @@ impl Scheduler {
             }
             if options & WNOWAIT == 0 {
                 let child = self.zombies.swap_remove(i);
-                child.pid_ns.unregister_global(child.pid);
+                self.reap_pid_refs(&child.pid_ns, child.pid, child.group, child.session);
                 child.pidfd_state.mark_reaped();
                 runtime::unregister_tgid(child.pid);
                 task.children_usage.accumulate(child.total_usage);
@@ -1890,23 +1904,48 @@ impl Scheduler {
         }
     }
 
+    fn is_pid_referenced(&self, global_id: usize) -> bool {
+        self.live().any(|t| {
+            t.pid == global_id
+                || t.tgid == global_id
+                || t.group == global_id
+                || t.session == global_id
+        }) || self
+            .zombies
+            .iter()
+            .any(|z| z.pid == global_id || z.group == global_id || z.session == global_id)
+    }
+
+    fn reap_pid_refs(&self, ns: &PidNamespace, pid: usize, group: usize, session: usize) {
+        for id in [pid, group, session] {
+            if id != 0 && !self.is_pid_referenced(id) {
+                ns.unregister_global(id);
+            }
+        }
+    }
+
     fn find_reaper(&self, start_parent: usize, pid_ns: &PidNamespace) -> usize {
-        let ns_init = pid_ns.child_reaper_tgid().unwrap_or(1);
-        let fallback = || {
-            if !pid_ns.is_root() || self.live().any(|t| t.tgid == ns_init) {
-                ns_init
-            } else {
-                1
+        // 若当前命名空间的 child_reaper 已非存活任务（僵尸或已回收），沿 parent 逐级向上寻找存活命名空间。
+        let mut target_ns = pid_ns;
+        let ns_init = loop {
+            if let Some(init) = target_ns.child_reaper_tgid()
+                && self.live().any(|t| t.tgid == init)
+            {
+                break init;
+            }
+            match target_ns.parent.as_deref() {
+                Some(parent_ns) => target_ns = parent_ns,
+                None => break 1,
             }
         };
         let mut cur = start_parent;
         for _ in 0..1024 {
             if cur <= 1 || cur == ns_init {
-                return fallback();
+                return ns_init;
             }
-            // 不跨越 PID 命名空间边界：若当前祖先在 `pid_ns` 中不可见，直接收归本 ns 的 reaper。
-            if !pid_ns.is_root() && pid_ns.vpid_of(cur) == 0 {
-                return fallback();
+            // 不跨越目标 PID 命名空间边界：若当前祖先在 `target_ns` 中不可见，直接收归其存活 reaper。
+            if !target_ns.is_root() && target_ns.vpid_of(cur) == 0 {
+                return ns_init;
             }
             if let Some(t) = self.live().find(|t| t.tgid == cur) {
                 if t.group_signals.borrow().is_child_subreaper {
@@ -1916,10 +1955,10 @@ impl Scheduler {
             } else if let Some(z) = self.zombies.iter().find(|z| z.pid == cur) {
                 cur = z.parent;
             } else {
-                return fallback();
+                return ns_init;
             }
         }
-        fallback()
+        ns_init
     }
 
     /// 非根 PID 命名空间的 PID 1 退出时，标记命名空间死亡并对残留成员走正常 SIGKILL 退出路径，
@@ -1947,16 +1986,20 @@ impl Scheduler {
                 .chain(self.blocked.iter().map(|(t, _)| t))
                 .any(|t| t.tgid == parent_tgid && !ns.is_same_or_ancestor_of(&t.pid_ns))
         };
+        let mut reaped = Vec::new();
         self.zombies.retain(|z| {
             if ns.is_same_or_ancestor_of(&z.pid_ns) && !parent_outside_ns(z.parent) {
-                z.pid_ns.unregister_global(z.pid);
                 z.pidfd_state.mark_reaped();
                 runtime::unregister_tgid(z.pid);
+                reaped.push((z.pid_ns.clone(), z.pid, z.group, z.session));
                 false
             } else {
                 true
             }
         });
+        for (z_ns, z_pid, z_group, z_session) in reaped {
+            self.reap_pid_refs(&z_ns, z_pid, z_group, z_session);
+        }
     }
 
     fn exit_task(&mut self, task: Task, status: i32, whole_group: bool) -> Option<i32> {
@@ -2059,6 +2102,7 @@ impl Scheduler {
             }
         }
         let mut reparented_zombies = Vec::new();
+        let mut auto_reaped = Vec::new();
         self.zombies.retain_mut(|z| {
             if z.parent == task.tgid
                 && let Some(&(_, reaper)) = zombie_reapers.iter().find(|(pid, _)| *pid == z.pid)
@@ -2066,9 +2110,9 @@ impl Scheduler {
                 z.parent = reaper;
                 z.exit_signal = SIGCHLD;
                 if auto_reapers.contains(&reaper) {
-                    z.pid_ns.unregister_global(z.pid);
                     z.pidfd_state.mark_reaped();
                     runtime::unregister_tgid(z.pid);
+                    auto_reaped.push((z.pid_ns.clone(), z.pid, z.group, z.session));
                     return false;
                 }
                 runtime::reparent(z.pid, reaper);
@@ -2076,6 +2120,9 @@ impl Scheduler {
             }
             true
         });
+        for (z_ns, z_pid, z_group, z_session) in auto_reaped {
+            self.reap_pid_refs(&z_ns, z_pid, z_group, z_session);
+        }
         for (zpid, zuid, zstatus, reaper) in reparented_zombies {
             if let Some(r) = self.live().find(|t| t.tgid == reaper) {
                 let _ = r.queue_group_signal(signal::Info::child(
@@ -2102,7 +2149,7 @@ impl Scheduler {
                 .live()
                 .any(|t| t.tgid == task.parent && t.auto_reap_children())
         {
-            task.pid_ns.unregister_global(task.tgid);
+            self.reap_pid_refs(&task.pid_ns, task.tgid, task.group, task.session);
             task.pidfd_state.mark_reaped();
             runtime::unregister_tgid(task.tgid);
             return None;

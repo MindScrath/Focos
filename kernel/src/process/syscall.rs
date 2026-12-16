@@ -2775,6 +2775,9 @@ impl Scheduler {
                 program.memory.set_privileged(program.creds.euid == 0);
                 self.end_peers(task.tgid);
                 self.release_thread_words(task);
+                if task.pid != task.tgid {
+                    task.pid_ns.unregister_global(task.pid);
+                }
                 task.pid = task.tgid;
                 task.dead_threads.borrow_mut().leader_status = None;
                 task.clear_posix_timers();
@@ -3477,7 +3480,7 @@ impl Scheduler {
                 return Err(EINVAL);
             }
         };
-        if hdr.pid != 0 && hdr.pid != task.pid as i32 {
+        if hdr.pid != 0 && hdr.pid != task.pid_ns.vpid_of(task.pid) as i32 {
             return Err(EPERM);
         }
         if data_ptr == 0 {
