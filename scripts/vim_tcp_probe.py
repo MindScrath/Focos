@@ -1,9 +1,9 @@
 """用本机 TCP 串口驱动客体里的完整 Vim，验证保存与 make 增量闭环。
 
 两台机器上的差异：**Windows 上**用管道接 `-serial stdio` 时，宿主侧的 raw 读取
-收不齐 `iFOCOS-VIM` / `0x1b` / `:wq\\r` 三批字节，Vim 会卡住；改成宿主只监听
-127.0.0.1 的临时端口、QEMU 用 `-serial tcp:` 连过来之后就稳定了。TCP 只承载
-串口，客体仍然走 UART 与 TTY。
+收不齐 `iFOCOS-VIM` / `0x1b` / `:wq\\r` 三批字节，Vim 会卡住（根因未确定，限本次
+环境所见）；改成宿主只监听 127.0.0.1 的临时端口、QEMU 用 `-serial tcp:` 连过来
+之后就稳定了。TCP 只承载串口，客体仍然走 UART 与 TTY。
 
 用法（在仓库根目录、按 `docs/reference/tools-baseline.md` 构建好内核的前提下）：
 
@@ -15,10 +15,17 @@
 init=/bin/sh cwd=/root`）；原始串口、QEMU stderr 和工程盘都落在
 `../work/tools-25/tcp-<mode>-<时间戳>/`。
 
-断言按**整行**比对，不按子串：`RUN11=11` 不会匹配到 `RUN11=110`；增量、清理、
-重建三段分别要求命令**恰好**是预期的那几条（增量里少了链接或少编 `b.c` 都会失败）。
-`BEFORE=0` 只是 `stty -a > before.txt` 成功；`AFTER=0` 是退出 Vim 后再取一份
-`stty -a`，`cmp` 两份快照相等——它证明终端状态恢复，不是某个命令的退出码。
+判定按**整行**且按**先后顺序**：
+
+- 状态码必须整行出现（`RUN11=110` 不满足 `RUN11=11`），且顺序符合流程
+  （全量 → 运行 9 → Vim → 增量 → 运行 11 → clean → 重建 → 运行 11 → 终端状态）；
+- 全量 / 增量 / clean / 重建四段分别要求命令**恰好**是预期的那几条；
+- clean 之后、重建之前，`ls` 只能有 `Makefile`、`a.c`、`b.c`；
+- `BEFORE=0` 是 `stty -a` 快照写入成功，`AFTER=0` 是退出 Vim 后再取 `stty -a`
+  与快照 `cmp` 相等（证明终端状态恢复），不是 `head` 的退出码。
+
+读线程在串口 EOF / 断连时置 `eof`；`wait_after` 与等待 `DONE` 的循环看到 `eof`
+后做最后一次缓冲匹配就提前结束，不会白等满超时；已收日志照常落盘。
 """
 import argparse
 import hashlib
@@ -87,6 +94,12 @@ FULL_CMDS = ["cc -c a.c", "cc -c b.c", "cc -o app a.o b.o"]
 INC_CMDS = ["cc -c b.c", "cc -o app a.o b.o"]
 REBUILD_CMDS = ["cc -c a.c", "cc -c b.c", "cc -o app a.o b.o"]
 
+# 状态必须按这个先后出现（整行）
+P0_ORDER = ["TTY=0", "BEFORE=0", "VIM=0", "REOPEN=0", "ORIGINAL=0", "COPY=0",
+            "AFTER=0", "DONE"]
+P1_ORDER = ["BEFORE=0", "FULL=0", "RUN9=9", "VIMB=0", "INC=0", "RUN11=11",
+            "CLEAN=0", "REBUILD=0", "RUN11B=11", "AFTER=0", "DONE"]
+
 
 def build_project(path: pathlib.Path) -> str:
     """写出工程盘 proj.tar（USTAR，补齐到 4 KiB），返回 SHA-256。"""
@@ -125,16 +138,33 @@ def _expect_lines(bad: list[str], label: str, got: list[str], want: list[str]) -
         bad.append(f"{label}: 命令应为 {sorted(want)}，实际 {sorted(got)}")
 
 
+def _check_order(bad: list[str], lines: list[str], order: list[str]) -> dict[str, int]:
+    """整行定位并核对先后顺序；缺行或乱序都记进 bad。"""
+    idx: dict[str, int] = {}
+    for need in order:
+        pos = _first(lines, need)
+        if pos is None:
+            bad.append(f"缺少整行 {need}")
+        else:
+            idx[need] = pos
+    if bad:
+        return idx
+    for earlier, later in zip(order, order[1:]):
+        if idx[earlier] >= idx[later]:
+            bad.append(f"顺序不对：{earlier} 应在 {later} 之前")
+    return idx
+
+
 def check_p0(text: str) -> list[str]:
     """P0：成批输入、保存、重开、独立预期比对、终端状态恢复。"""
     lines = _lines(text)
     bad: list[str] = []
-    for need in ("TTY=0", "BEFORE=0", "VIM=0", "REOPEN=0", "ORIGINAL=0",
-                 "COPY=0", "AFTER=0"):
-        if need not in lines:
-            bad.append(f"缺少整行 {need}")
+    _check_order(bad, lines, P0_ORDER)
     if "46 4f 43 4f 53 2d 56 49 4d 0a" not in lines:
         bad.append("副本十六进制不是整行 46 4f 43 4f 53 2d 56 49 4d 0a")
+    elif "COPY=0" in lines and \
+            lines.index("46 4f 43 4f 53 2d 56 49 4d 0a") < lines.index("COPY=0"):
+        bad.append("十六进制行出现在 COPY 之前")
     if "speed 115200 baud; rows 24; columns 80" not in text:
         bad.append("stty -a 首行未见 115200 / 24x80")
     if "VIM - Vi IMproved 9.1" not in text:
@@ -146,14 +176,7 @@ def check_p1(text: str) -> list[str]:
     """P1：全量 → Vim 改 b.c → 增量只重编 b.c → clean → 重建。"""
     lines = _lines(text)
     bad: list[str] = []
-    idx: dict[str, int] = {}
-    for need in ("BEFORE=0", "FULL=0", "RUN9=9", "VIMB=0", "INC=0", "RUN11=11",
-                 "CLEAN=0", "REBUILD=0", "RUN11B=11", "AFTER=0"):
-        pos = _first(lines, need)
-        if pos is None:
-            bad.append(f"缺少整行 {need}")
-        else:
-            idx[need] = pos
+    idx = _check_order(bad, lines, P1_ORDER)
     if bad:
         return bad
 
@@ -164,16 +187,17 @@ def check_p1(text: str) -> list[str]:
     _expect_lines(bad, "clean", _between(lines, idx["RUN11=11"], idx["CLEAN=0"]),
                   ["rm -f app a.o b.o"])
 
-    # clean 之后的 ls 行：只能有 Makefile、a.c、b.c
-    ls_line = ""
-    for line in lines[idx["CLEAN=0"] + 1: idx["REBUILD=0"]]:
+    # clean 之后的 ls 行：只能有 Makefile、a.c、b.c。
+    # 从 CLEAN=0 之后开始找下标，不能用 lines.index() 从整份日志开头搜。
+    ls_pos = None
+    for pos, line in enumerate(lines[idx["CLEAN=0"] + 1: idx["REBUILD=0"]],
+                               start=idx["CLEAN=0"] + 1):
         if set(line.split()) == {"Makefile", "a.c", "b.c"}:
-            ls_line = line
+            ls_pos = pos
             break
-    if not ls_line:
+    if ls_pos is None:
         bad.append("clean 后 ls 未显示只剩 Makefile / a.c / b.c")
         return bad
-    ls_pos = lines.index(ls_line)
     _expect_lines(bad, "重建", _between(lines, ls_pos, idx["REBUILD=0"]),
                   REBUILD_CMDS)
     return bad
@@ -236,43 +260,59 @@ def run(mode: str, out: pathlib.Path) -> tuple[bytes, int, list[str]]:
     console.settimeout(0.2)
     buf = bytearray()
     done = threading.Event()
+    eof = threading.Event()
 
     def pump() -> None:
-        """串口字节收进缓冲；DONE 只置位，继续收 init exit 与 BOOT_OK。"""
-        while True:
-            try:
-                data = console.recv(4096)
-            except socket.timeout:
-                continue
-            except (ConnectionResetError, OSError):
-                return
-            if not data:
-                return
-            buf.extend(data)
-            if b"\r\nDONE\r\n" in buf or b"\nDONE\r\n" in buf:
-                done.set()
+        """串口字节收进缓冲；DONE 只置位，继续收 init exit 与 BOOT_OK。
 
-    threading.Thread(target=pump, daemon=True).start()
+        EOF / 断连时置 eof，等在外面的循环据此提前收尾，不再白等超时。
+        """
+        try:
+            while True:
+                try:
+                    data = console.recv(4096)
+                except socket.timeout:
+                    continue
+                except (ConnectionResetError, OSError):
+                    return
+                if not data:
+                    return
+                buf.extend(data)
+                if _has_done(buf):
+                    done.set()
+        finally:
+            eof.set()
 
-    def wait_after(marker: bytes, pattern: bytes, timeout: float) -> bool:
-        """从 marker 之后找 pattern，避免被启动日志里的同名文本提前满足。"""
+    def _has_done(data: bytearray) -> bool:
+        return b"\r\nDONE\r\n" in data or b"\nDONE\r\n" in data
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+
+    def wait_after(marker: bytes, patterns: tuple[bytes, ...], timeout: float) -> bool:
+        """只在整行 marker 之后找 patterns，避免被启动日志/构建输出提前满足。"""
+        line_mark = b"\n" + marker + b"\r\n"
         end = time.time() + timeout
         base = -1
-        while time.time() < end:
-            if proc.poll() is not None and not buf:
-                return False
+        while True:
             if base == -1:
-                base = buf.find(marker)
-            elif base >= 0 and pattern in buf[base + len(marker):]:
-                return True
+                base = buf.find(line_mark)
+            if base >= 0:
+                tail = buf[base + len(line_mark):]
+                if all(p in tail for p in patterns):
+                    return True
+            if eof.is_set() or proc.poll() is not None and not buf:
+                return False
+            if time.time() >= end:
+                return False
             time.sleep(0.05)
-        return False
 
     if mode == "p0":
-        ready = wait_after(b"VIM_START", b"~", 60)
+        ready = wait_after(b"VIM_START", (b"~",), 60)
         batches = [(b"iFOCOS-VIM", 2.0), (b"\x1b", 1.5), (b":wq\r", 2.0)]
     else:
-        ready = wait_after(b"RUN9=9", b"~", 90)
+        # 全量后先等整行 RUN9=9，再等 Vim 画出 b.c 与成屏 ~
+        ready = wait_after(b"RUN9=9", (b"b.c", b"~"), 90)
         batches = [(b":s/9/11/\r:wq\r", 2.0)]
 
     if ready:
@@ -284,15 +324,21 @@ def run(mode: str, out: pathlib.Path) -> tuple[bytes, int, list[str]]:
     else:
         problems.append("界面未在超时内就绪")
 
-    done.wait(180)
+    # 等 DONE 或串口 EOF；断连时保留已收日志并等读线程结束
+    end = time.time() + 180
+    while time.time() < end and not done.is_set() and not eof.is_set():
+        time.sleep(0.1)
     if not done.is_set():
-        problems.append("180 秒内未看到 DONE")
+        if _has_done(buf):
+            done.set()
+        else:
+            problems.append("未看到 DONE（连接中断）" if eof.is_set() else "180 秒内未看到 DONE")
+    reader.join(timeout=2.0)
     try:
         proc.wait(timeout=15)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
-    time.sleep(0.3)
     console.close()
     server.close()
     err_file.close()

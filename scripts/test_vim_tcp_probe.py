@@ -104,6 +104,24 @@ class P1Checks(unittest.TestCase):
         self.assertTrue(any("全量构建" in m for m in problems), problems)
         self.assertTrue(any("增量构建" in m for m in problems), problems)
 
+    def test_swapped_run9_and_after_is_rejected(self):
+        """架构师第 22 轮：交换 RUN9=9 与 AFTER=0 两行仍通过，这里要求按顺序。"""
+        text = p1_text().replace("RUN9=9\n", "").replace("AFTER=0\n", "AFTER=0\nRUN9=9\n")
+        problems = probe.check_p1(text)
+        self.assertTrue(any("顺序" in m for m in problems), problems)
+
+    def test_duplicate_ls_line_earlier_does_not_confuse_rebuild(self):
+        """CLEAN=0 之前出现同名 ls 行时，重建段仍应按 CLEAN=0 之后的那个算。"""
+        text = p1_text().replace("RUN9=9\n", "RUN9=9\nMakefile  a.c       b.c\n")
+        self.assertEqual(probe.check_p1(text), [])
+
+    def test_ls_line_must_be_between_clean_and_rebuild(self):
+        # ls 行挪到 REBUILD=0 之后就说明 clean 后没核对产物，必须失败
+        text = p1_text().replace("Makefile  a.c       b.c\n", "").replace(
+            "RUN11B=11\n", "Makefile  a.c       b.c\nRUN11B=11\n")
+        problems = probe.check_p1(text)
+        self.assertTrue(any("ls" in m or "重建" in m for m in problems), problems)
+
     def test_clean_removing_wrong_file_is_rejected(self):
         text = p1_text().replace("rm -f app a.o b.o", "rm -f app a.o")
         self.assertTrue(any("clean" in m for m in probe.check_p1(text)))

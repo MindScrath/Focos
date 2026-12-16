@@ -237,7 +237,7 @@ probe "export TERM=vt100; vim -Nu NONE -i NONE -n edit.txt; echo VIM_SERIAL=\$?;
 
 ## TCP 串口驱动完整 Vim 与 make 增量闭环（2026-12-15）
 
-**Windows 宿主**上用管道接 `-serial stdio` 时，`Alpine` 工具盘上的完整 `vim` 不稳定：宿主按批送入 `iFOCOS-VIM`、`0x1b`、`:wq\r` 三批，raw 读取在观察窗口内收不齐，Vim 卡在插入模式。改成宿主只监听 `127.0.0.1` 的临时端口、QEMU 用 `-serial tcp:` 连过来之后就稳定复现。**TCP 只承载串口，客体仍走 UART 与 TTY**；`stdio` 那条是 Windows 宿主侧管道读取问题，作为独立问题保留，Linux 宿主未复现。
+**Windows 宿主**上用管道接 `-serial stdio` 时，`Alpine` 工具盘上的完整 `vim` 不稳定：宿主按批送入 `iFOCOS-VIM`、`0x1b`、`:wq\r` 三批，raw 读取在观察窗口内收不齐，Vim 卡在插入模式。改成宿主只监听 `127.0.0.1` 的临时端口、QEMU 用 `-serial tcp:` 连过来之后就稳定复现。**TCP 只承载串口，客体仍走 UART 与 TTY**；`stdio` 那条限定为本次 Windows 管道环境所见，**根因未确定**，作为独立问题保留，Linux 宿主未复现。
 
 仓库里自带驱动和断言，不依赖本机临时文件：
 
@@ -257,7 +257,9 @@ python -B -m unittest scripts.test_vim_tcp_probe  # 断言自身的反向回归�
 | 工具盘 `alpine-tools-rv64.img` | `d547220caf7b3ce4c1d67560bbed66f4ee491d10718d1ea3e55741019aef5eb4` |
 | 脚本生成的 `proj.tar` | `9ac524f02686e6e396e8247fc381a46a3498eb4e86dafe540b0f0a41d473e0d9` |
 
-**断言口径**：按整行匹配，不做子串匹配——`RUN11=110` 不会满足 `RUN11=11`；全量、增量、清理、重建四段分别要求命令**恰好**是 `cc -c a.c`/`cc -c b.c`/`cc -o app a.o b.o`、`cc -c b.c`/`cc -o app a.o b.o`（`a.c` 不得重编）、`rm -f app a.o b.o` 加 `ls` 只剩 `Makefile a.c b.c`、以及清理后的三行重建；少一条链接、多编一次 `a.c` 都会失败（`scripts/test_vim_tcp_probe.py` 覆盖了这些反向用例）。
+**断言口径**：按整行匹配，不做子串匹配——`RUN11=110` 不会满足 `RUN11=11`；状态行还要按先后顺序出现（交换 `RUN9=9` 与 `AFTER=0` 会被拒）。全量、增量、清理、重建四段分别要求命令**恰好**是 `cc -c a.c`/`cc -c b.c`/`cc -o app a.o b.o`、`cc -c b.c`/`cc -o app a.o b.o`（`a.c` 不得重编）、`rm -f app a.o b.o`、清理后到重建前的 `ls` 只剩 `Makefile a.c b.c`、以及清理后的三行重建；少一条链接、多编一次 `a.c`、`ls` 多留产物都会失败（`scripts/test_vim_tcp_probe.py` 14 条反向用例覆盖，含整行匹配、顺序、clean 残留与 `ls` 下标）。
+
+**就绪与断连**：就绪标记按整行定位（`VIM_START` / `RUN9=9`），`p1` 还要求整行 `RUN9=9` 之后再出现 Vim 的 `b.c` 画面与 `~`。读线程在串口 EOF / 断连时置 `eof`，就绪等待与 `DONE` 等待看到 `eof` 即做最后一次缓冲匹配并收尾，不白等超时；已收日志照常落盘，缺输入时约 1 秒内退出 1 并保留 `qemu.err`。
 
 `p0` 参数保持 `TERM=vt100`、`vim -Nu NONE -i NONE -n edit.txt`，不代答 DSR、不补发 Esc 或 CR：
 
