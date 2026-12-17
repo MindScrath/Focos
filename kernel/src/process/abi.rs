@@ -31,6 +31,7 @@ pub mod nr {
     pub const FACCESSAT: usize = 48;
     pub const CHDIR: usize = 49;
     pub const FCHDIR: usize = 50;
+    pub const CHROOT: usize = 51;
     pub const FCHMOD: usize = 52;
     pub const FCHMODAT: usize = 53;
     pub const FCHOWNAT: usize = 54;
@@ -261,6 +262,7 @@ pub const CAP_KILL: u64 = 1 << 5;
 pub const CAP_SETGID: u64 = 1 << 6;
 pub const CAP_SETUID: u64 = 1 << 7;
 pub const CAP_SETPCAP: u64 = 1 << 8;
+pub const CAP_SYS_CHROOT: u64 = 1 << 18;
 pub const CAP_SYS_PTRACE: u64 = 1 << 19;
 pub const CAP_SYS_ADMIN: u64 = 1 << 21;
 pub const CAP_SYS_RESOURCE: u64 = 1 << 24;

@@ -2249,3 +2249,133 @@ fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
     vfs.rmdir("/", "/cgroup/child").unwrap();
     vfs.umount("/cgroup").unwrap();
 }
+
+#[test]
+fn chroot_bounds_absolute_paths_symlinks_dotdot_and_getcwd() {
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mkdir("/", "/outside", 0o755).unwrap();
+    vfs.open(
+        "/",
+        "/outside/secret",
+        OpenFlags::CREAT | OpenFlags::WRONLY,
+        0o644,
+    )
+    .unwrap();
+    vfs.mkdir("/", "/jail", 0o755).unwrap();
+    vfs.mkdir("/", "/jail/sub", 0o755).unwrap();
+    let inside = vfs
+        .open(
+            "/",
+            "/jail/inside",
+            OpenFlags::CREAT | OpenFlags::WRONLY,
+            0o644,
+        )
+        .unwrap();
+    inside.write(b"ok").unwrap();
+    drop(inside);
+    vfs.symlink("/", "/inside", "/jail/abs_link").unwrap();
+    vfs.symlink("/", "../../outside/secret", "/jail/sub/rel_escape")
+        .unwrap();
+
+    let jail_root = vfs
+        .open("/", "/jail", OpenFlags::PATH | OpenFlags::DIRECTORY, 0)
+        .unwrap();
+    let jailed = Vfs::from_namespace_and_root(vfs.namespace().clone(), Some(jail_root.clone()));
+
+    // 绝对路径与 .. 均限制在 jail 内，无法访问 /outside/secret。
+    assert!(jailed.stat("/", "/inside", false).is_ok());
+    assert!(jailed.stat("/", "/../../inside", false).is_ok());
+    assert_eq!(
+        jailed.stat("/", "/../../outside/secret", false).err(),
+        Some(FsError::NotFound)
+    );
+    // 绝对符号链接与相对符号链接均不能逃出 jail。
+    assert!(jailed.stat("/", "/abs_link", true).is_ok());
+    assert_eq!(
+        jailed.stat("/", "/sub/rel_escape", true).err(),
+        Some(FsError::NotFound)
+    );
+
+    // getcwd 相对路径：外部目录返回 (unreachable) 前缀路径，jail 内返回相对路径。
+    let outside_dir = vfs
+        .open("/", "/outside", OpenFlags::PATH | OpenFlags::DIRECTORY, 0)
+        .unwrap();
+    let sub_dir = vfs
+        .open("/", "/jail/sub", OpenFlags::PATH | OpenFlags::DIRECTORY, 0)
+        .unwrap();
+    assert_eq!(
+        outside_dir
+            .directory_path_relative_to(vfs.namespace(), Some(&jail_root))
+            .unwrap(),
+        "(unreachable)/outside"
+    );
+    assert_eq!(
+        jail_root
+            .directory_path_relative_to(vfs.namespace(), Some(&jail_root))
+            .unwrap(),
+        "/"
+    );
+    assert_eq!(
+        sub_dir
+            .directory_path_relative_to(vfs.namespace(), Some(&jail_root))
+            .unwrap(),
+        "/sub"
+    );
+
+    // chroot 根目录之上叠挂子挂载时，从顶层子挂载目录解析 `..` 经挂载回退抵达 `self.root` 后必须停止，不能逃逸到宿主机。
+    let overlay = tmpfs(2);
+    vfs.mount("/jail", overlay).unwrap();
+    let overlay_file = vfs
+        .open(
+            "/",
+            "/jail/on_overlay",
+            OpenFlags::CREAT | OpenFlags::WRONLY,
+            0o644,
+        )
+        .unwrap();
+    overlay_file.write(b"ov").unwrap();
+    drop(overlay_file);
+    let overlay_dir = vfs
+        .open("/", "/jail", OpenFlags::PATH | OpenFlags::DIRECTORY, 0)
+        .unwrap();
+    // 从顶层 overlay 目录经 `..` 回退：应命中 `is_chroot_root` 并停留在顶层 `overlay` 挂载，而不逃逸到 `/outside/secret`。
+    assert!(
+        jailed
+            .stat(super::PathBase::Dir(&overlay_dir), "../on_overlay", false)
+            .is_ok()
+    );
+    assert!(
+        jailed
+            .stat(
+                super::PathBase::Dir(&overlay_dir),
+                "../../on_overlay",
+                false
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        jailed
+            .stat(
+                super::PathBase::Dir(&overlay_dir),
+                "../outside/secret",
+                false
+            )
+            .err(),
+        Some(FsError::NotFound)
+    );
+    assert_eq!(
+        jailed
+            .stat(
+                super::PathBase::Dir(&overlay_dir),
+                "../../outside/secret",
+                false
+            )
+            .err(),
+        Some(FsError::NotFound)
+    );
+    assert!(jailed.stat("/", "/../inside", false).is_ok());
+    assert_eq!(
+        jailed.stat("/", "/../outside/secret", false).err(),
+        Some(FsError::NotFound)
+    );
+}

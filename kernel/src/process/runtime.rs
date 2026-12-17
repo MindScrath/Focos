@@ -254,9 +254,60 @@ pub fn pid_fd_target(pid: Option<u64>, fd: usize) -> Result<String, FsError> {
         let target = scheduler
             .check_proc_ptrace_read(caller, target_tgid)
             .map_err(map_ptrace_err)?;
-        target.fds.proc_fd_target(fd).ok_or(FsError::NotFound)
+        let root = caller.fs_context.borrow().root.clone();
+        target
+            .fds
+            .proc_fd_target(fd, &caller.mount_ns, root.as_deref())
+            .ok_or(FsError::NotFound)
     })
     .unwrap_or(Err(FsError::NotFound))
+}
+
+pub fn pid_exe_target(pid: Option<u64>) -> Result<String, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        if find_live_target(scheduler, caller, target_tgid).is_some() {
+            let target = scheduler
+                .check_proc_ptrace_read(caller, target_tgid)
+                .map_err(map_ptrace_err)?;
+            let root = caller.fs_context.borrow().root.clone();
+            return Ok(target
+                .exe_file
+                .path_relative_to(&caller.mount_ns, root.as_deref()));
+        }
+        zombie_ptrace_check(scheduler, caller, target_tgid)
+            .transpose()?
+            .ok_or(FsError::NotFound)?;
+        Err(FsError::NotFound)
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
+pub fn pid_exe_magic_target(
+    pid: Option<u64>,
+) -> Result<Option<crate::fs::MagicLinkTarget>, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        if find_live_target(scheduler, caller, target_tgid).is_some() {
+            let target = scheduler
+                .check_proc_ptrace_read(caller, target_tgid)
+                .map_err(map_ptrace_err)?;
+            return Ok(Some(crate::fs::MagicLinkTarget::VfsNode(
+                target.exe_file.clone(),
+            )));
+        }
+        zombie_ptrace_check(scheduler, caller, target_tgid)
+            .transpose()?
+            .ok_or(FsError::NotFound)?;
+        Err(FsError::NotFound)
+    })
+    .unwrap_or(Ok(None))
 }
 
 pub fn pid_fdinfo(pid: Option<u64>, fd: usize) -> Result<String, FsError> {
@@ -272,7 +323,6 @@ pub fn pid_fdinfo(pid: Option<u64>, fd: usize) -> Result<String, FsError> {
     })
     .unwrap_or(Err(FsError::NotFound))
 }
-
 pub fn pid_fd_magic_target(
     pid: Option<u64>,
     fd: usize,

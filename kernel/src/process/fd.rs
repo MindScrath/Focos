@@ -1127,9 +1127,13 @@ impl OpenFile {
     }
 
     /// 返回 `/proc/<pid>/fd/<n>` 符号链接目标字符串（真实路径、`pipe:[ino]`、`socket:[ino]` 或 `anon_inode:[...]`）。
-    pub fn proc_fd_target(&self) -> alloc::string::String {
+    pub fn proc_fd_target(
+        &self,
+        ns: &crate::fs::MountNamespace,
+        root: Option<&OpenFileDescription>,
+    ) -> alloc::string::String {
         match &self.kind {
-            Kind::Node(f) | Kind::PathOnly(f) => alloc::string::String::from(f.path_hint()),
+            Kind::Node(f) | Kind::PathOnly(f) => f.path_relative_to(ns, root),
             Kind::ReadPipe(p)
             | Kind::WritePipe(p)
             | Kind::NonVfsPath(NonVfsObj::ReadPipe(p) | NonVfsObj::WritePipe(p)) => {
@@ -1855,12 +1859,17 @@ impl Fds {
         self.table.borrow().open_fds()
     }
 
-    pub fn proc_fd_target(&self, fd: usize) -> Option<alloc::string::String> {
+    pub fn proc_fd_target(
+        &self,
+        fd: usize,
+        ns: &crate::fs::MountNamespace,
+        root: Option<&OpenFileDescription>,
+    ) -> Option<alloc::string::String> {
         self.table
             .borrow()
             .get_ref(fd)
             .ok()
-            .map(|f| f.proc_fd_target())
+            .map(|f| f.proc_fd_target(ns, root))
     }
 
     pub fn proc_fdinfo(&self, fd: usize) -> Option<alloc::string::String> {
@@ -2215,21 +2224,7 @@ impl Fds {
             }
         }
     }
-    /// 供 `OPENAT` 区分 `FsError::ExternalFd` 以接管非 VFS 的 `/proc/<pid>/fd/<n>` 魔法链接。
-    pub fn open_as_fs_err(
-        &self,
-        fs: &BootVolume,
-        base: PathBase<'_>,
-        path: &str,
-        flags: usize,
-        mode: usize,
-        creds: &FsCreds,
-    ) -> core::result::Result<usize, core::result::Result<FsError, isize>> {
-        let fd = self
-            .table
-            .borrow()
-            .free_from(0, self.soft_limit())
-            .ok_or(Err(EMFILE))?;
+    fn parse_open_flags(flags: usize) -> Result<(OpenFlags, bool, usize)> {
         const CREAT: usize = 0x40;
         const EXCL: usize = 0x80;
         const TRUNC: usize = 0x200;
@@ -2252,7 +2247,7 @@ impl Fds {
                 | O_PATH)
             != 0
         {
-            return Err(Err(EOPNOTSUPP));
+            return Err(EOPNOTSUPP);
         }
         let path_only = flags & O_PATH != 0;
         let mut options = if path_only {
@@ -2262,34 +2257,61 @@ impl Fds {
                 0 => OpenFlags::RDONLY,
                 1 => OpenFlags::WRONLY,
                 2 => OpenFlags::RDWR,
-                _ => return Err(Err(EINVAL)),
+                _ => return Err(EINVAL),
             }
         };
-        for (bit, opt) in [
-            (CREAT, OpenFlags::CREAT),
-            (EXCL, OpenFlags::EXCL),
-            (TRUNC, OpenFlags::TRUNC),
-            (APPEND, OpenFlags::APPEND),
-            (DIRECTORY, OpenFlags::DIRECTORY),
-            (NOFOLLOW, OpenFlags::NOFOLLOW),
-        ] {
-            if flags & bit != 0 {
-                options |= opt;
+        if path_only {
+            if flags & DIRECTORY != 0 {
+                options |= OpenFlags::DIRECTORY;
+            }
+            if flags & NOFOLLOW != 0 {
+                options |= OpenFlags::NOFOLLOW;
+            }
+        } else {
+            for (bit, opt) in [
+                (CREAT, OpenFlags::CREAT),
+                (EXCL, OpenFlags::EXCL),
+                (TRUNC, OpenFlags::TRUNC),
+                (APPEND, OpenFlags::APPEND),
+                (DIRECTORY, OpenFlags::DIRECTORY),
+                (NOFOLLOW, OpenFlags::NOFOLLOW),
+            ] {
+                if flags & bit != 0 {
+                    options |= opt;
+                }
             }
         }
+        let keep = if path_only {
+            flags & (O_PATH | DIRECTORY | NOFOLLOW)
+        } else {
+            flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY)
+        };
+        Ok((options, path_only, keep))
+    }
+
+    /// 供 `OPENAT` 区分 `FsError::ExternalFd` 以接管非 VFS 的 `/proc/<pid>/fd/<n>` 魔法链接。
+    pub fn open_as_fs_err(
+        &self,
+        fs: &BootVolume,
+        base: PathBase<'_>,
+        path: &str,
+        flags: usize,
+        mode: usize,
+        creds: &FsCreds,
+    ) -> core::result::Result<usize, core::result::Result<FsError, isize>> {
+        let fd = self
+            .table
+            .borrow()
+            .free_from(0, self.soft_limit())
+            .ok_or(Err(EMFILE))?;
+        let (options, path_only, keep) = Self::parse_open_flags(flags).map_err(Err)?;
         let node = fs
             .open_at_as_fs_err(base, path, options, mode as u16 & 0o7777, creds)
             .map_err(Ok)?;
-        let (kind, keep) = if path_only {
-            (
-                Kind::PathOnly(node),
-                flags & (O_PATH | DIRECTORY | NOFOLLOW),
-            )
+        let kind = if path_only {
+            Kind::PathOnly(node)
         } else {
-            (
-                Kind::Node(node),
-                flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY),
-            )
+            Kind::Node(node)
         };
         self.table
             .borrow_mut()

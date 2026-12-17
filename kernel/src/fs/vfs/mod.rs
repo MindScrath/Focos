@@ -845,6 +845,13 @@ impl SharedVfsCore {
         }
     }
 
+    pub(super) fn is_pending_reap(&self, fs_key: FsKey, ino: u64) -> bool {
+        self.open_inodes
+            .lock()
+            .get(&(fs_key, ino))
+            .is_some_and(|state| state.pending_reap)
+    }
+
     fn acquire_open_inode(&self, fs_key: FsKey, ino: u64) {
         let mut map = self.open_inodes.lock();
         let state = map.entry((fs_key, ino)).or_default();
@@ -1045,6 +1052,26 @@ impl MountNamespace {
 
     pub fn core(&self) -> &Arc<SharedVfsCore> {
         &self.core
+    }
+
+    fn topmost_root_node(&self) -> Result<ResolvedNode, FsError> {
+        let mount = self.mounts.read()[0].clone();
+        let meta = mount.fs.stat(mount.root_ino)?;
+        let mut root = ResolvedNode {
+            mount,
+            meta,
+            parent_ino: None,
+            parent_meta: None,
+            abs_path: "/".into(),
+        };
+        self.enter_topmost_mount(&mut root)?;
+        Ok(root)
+    }
+
+    /// 返回当前挂载命名空间顶层根节点 `/` 的 `(MountId, ino)`（穿透 `/` 上的覆盖挂载）。
+    pub fn topmost_root_identity(&self) -> Result<(MountId, u64), FsError> {
+        let root = self.topmost_root_node()?;
+        Ok((root.mount.id, root.meta.ino))
     }
 
     pub fn clone_namespace(&self) -> Arc<Self> {
@@ -1296,6 +1323,7 @@ enum WalkOutcome {
 #[derive(Clone)]
 pub struct Vfs {
     ns: Arc<MountNamespace>,
+    root: Option<Arc<OpenFileDescription>>,
 }
 
 impl Vfs {
@@ -1346,7 +1374,14 @@ impl Vfs {
     }
 
     pub fn from_namespace(ns: Arc<MountNamespace>) -> Self {
-        Self { ns }
+        Self { ns, root: None }
+    }
+
+    pub fn from_namespace_and_root(
+        ns: Arc<MountNamespace>,
+        root: Option<Arc<OpenFileDescription>>,
+    ) -> Self {
+        Self { ns, root }
     }
 
     pub fn namespace(&self) -> &Arc<MountNamespace> {
@@ -3202,22 +3237,33 @@ impl Vfs {
     }
 
     fn root_node(&self) -> Result<ResolvedNode, FsError> {
-        let mount = self.ns.mounts.read()[0].clone();
-        let meta = mount.fs.stat(mount.root_ino)?;
-        let mut root = ResolvedNode {
-            mount,
-            meta,
-            parent_ino: None,
-            parent_meta: None,
-            abs_path: "/".into(),
-        };
-        self.ns.enter_topmost_mount(&mut root)?;
-        Ok(root)
+        if let Some(root) = &self.root {
+            if root.kind() != NodeKind::Directory {
+                return Err(FsError::NotADirectory);
+            }
+            return Ok(ResolvedNode {
+                mount: root.mount.clone(),
+                meta: root.stat()?,
+                parent_ino: None,
+                parent_meta: None,
+                abs_path: root.path_hint_in(&self.ns),
+            });
+        }
+        self.ns.topmost_root_node()
+    }
+
+    fn is_chroot_root(&self, cur: &ResolvedNode) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|root| Arc::ptr_eq(&cur.mount, &root.mount) && cur.meta.ino == root.ino())
     }
 
     fn step_dotdot(&self, cur: &mut ResolvedNode) -> Result<(), FsError> {
         cur.parent_ino = None;
         cur.parent_meta = None;
+        if self.is_chroot_root(cur) {
+            return Ok(());
+        }
         while cur.meta.ino == cur.mount.root_ino {
             let Some(ns) = cur.mount.active_namespace() else {
                 return Ok(());
@@ -3230,6 +3276,10 @@ impl Vfs {
                 } => {
                     cur.mount = ns.mount_by_id(parent_mount_id)?;
                     cur.meta = cur.mount.fs.stat(host_ino)?;
+                    if self.is_chroot_root(cur) {
+                        ns.enter_topmost_mount(cur)?;
+                        return Ok(());
+                    }
                 }
                 MountAttachment::VirtualChild {
                     parent_mount_id, ..

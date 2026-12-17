@@ -141,7 +141,7 @@ impl OpenFileDescription {
     pub fn directory_path(&self, ns: &MountNamespace) -> Result<String, FsError> {
         let _origin = self.mount.namespace.upgrade();
         let _op = self.core.op_lock.lock();
-        let path = self.directory_path_locked(ns)?;
+        let path = self.directory_path_locked(ns, None)?;
         if self.belongs_to(ns) {
             Ok(path)
         } else {
@@ -149,9 +149,68 @@ impl OpenFileDescription {
         }
     }
 
-    fn directory_path_locked(&self, ns: &MountNamespace) -> Result<String, FsError> {
+    /// 相对于可选 `chroot` 根目录重建当前目录路径；若当前目录不在 `root` 子树内则返回 `(unreachable)` 前缀路径。
+    pub fn directory_path_relative_to(
+        &self,
+        ns: &MountNamespace,
+        root: Option<&OpenFileDescription>,
+    ) -> Result<String, FsError> {
+        let Some(root) = root else {
+            return self.directory_path(ns);
+        };
+        let _origin = self.mount.namespace.upgrade();
+        let _root_origin = root.mount.namespace.upgrade();
+        let _op = self.core.op_lock.lock();
+        self.directory_path_locked(ns, Some(root))
+    }
+
+    /// 相对于可选 `chroot` 根目录重建文件或目录的可显示路径（供 `/proc/*/{exe,fd/*}` 使用，不附加 `(unreachable)` 前缀）。
+    pub fn path_relative_to(
+        &self,
+        ns: &MountNamespace,
+        root: Option<&OpenFileDescription>,
+    ) -> String {
+        if !self.belongs_to(ns) {
+            return self.path_hint().into();
+        }
+        // `ProcFs::read_symlink` 在 `Vfs::readlink_as` 持锁期间重入此路径，用 `try_lock` 避免自死锁。
+        let _origin = self.mount.namespace.upgrade();
+        let _root_origin = root.and_then(|r| r.mount.namespace.upgrade());
+        let _op = self.core.op_lock.try_lock();
+        if self.kind == NodeKind::Directory
+            && let Ok(path) = self.directory_path_locked(ns, root)
+        {
+            return path.strip_prefix("(unreachable)").unwrap_or(&path).into();
+        }
+        let full = self.path_hint();
+        if let Some(root) = root
+            && root.belongs_to(ns)
+            && let Ok(root_path) = root.directory_path_locked(ns, None)
+            && root_path != "/"
+            && !root_path.starts_with("(unreachable)")
+        {
+            if full == root_path {
+                return "/".into();
+            }
+            if let Some(rest) = full.strip_prefix(&root_path)
+                && rest.starts_with('/')
+            {
+                return rest.into();
+            }
+        }
+        full.into()
+    }
+
+    fn directory_path_locked(
+        &self,
+        ns: &MountNamespace,
+        stop_root: Option<&OpenFileDescription>,
+    ) -> Result<String, FsError> {
         if self.kind != NodeKind::Directory {
             return Err(FsError::NotADirectory);
+        }
+        if self.core.is_pending_reap(self.mount.fs_key, self.ino) {
+            return Err(FsError::NotFound);
         }
         let origin = self.mount.active_namespace();
         let ns = if self.belongs_to(ns) {
@@ -172,8 +231,23 @@ impl OpenFileDescription {
             Ok(())
         };
         let mut hints = self.path_hint.rsplit('/').filter(|name| !name.is_empty());
+        let mut reached_stop = false;
         loop {
+            if let Some(root) = stop_root
+                && Arc::ptr_eq(&mount, &root.mount)
+                && ino == root.ino
+            {
+                reached_stop = true;
+                break;
+            }
             while ino != mount.root_ino {
+                if let Some(root) = stop_root
+                    && Arc::ptr_eq(&mount, &root.mount)
+                    && ino == root.ino
+                {
+                    reached_stop = true;
+                    break;
+                }
                 let parent = parent_inode(&mount, ino)?;
                 let name = mount
                     .fs
@@ -197,6 +271,16 @@ impl OpenFileDescription {
                 push(name)?;
                 ino = parent;
             }
+            if reached_stop {
+                break;
+            }
+            if let Some(root) = stop_root
+                && Arc::ptr_eq(&mount, &root.mount)
+                && ino == root.ino
+            {
+                reached_stop = true;
+                break;
+            }
             let Some(ns) = ns else { break };
             match &mount.attachment {
                 MountAttachment::Root => break,
@@ -219,10 +303,17 @@ impl OpenFileDescription {
                 }
             }
         }
+        let unreachable = stop_root.is_some() && !reached_stop;
         if components.is_empty() {
-            return Ok("/".into());
+            return Ok(if unreachable {
+                "(unreachable)/".into()
+            } else {
+                "/".into()
+            });
         }
-        let mut path = String::with_capacity(length);
+        let prefix = if unreachable { "(unreachable)" } else { "" };
+        let mut path = String::with_capacity(prefix.len() + length);
+        path.push_str(prefix);
         for name in components.into_iter().rev() {
             path.push('/');
             path.push_str(&name);
@@ -240,7 +331,7 @@ impl OpenFileDescription {
 
     // 路径提示用于显示。目录已删除时，仍可从打开的 inode 开始查找。
     pub(super) fn path_hint_in(&self, ns: &MountNamespace) -> String {
-        self.directory_path_locked(ns)
+        self.directory_path_locked(ns, None)
             .unwrap_or_else(|_| self.path_hint.clone())
     }
 

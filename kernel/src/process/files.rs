@@ -232,18 +232,6 @@ impl BootVolume {
         }
     }
 
-    pub(super) fn info_at_as(
-        &self,
-        base: PathBase<'_>,
-        path: &str,
-        follow: bool,
-        creds: &FsCreds,
-    ) -> Result<Metadata> {
-        self.vfs
-            .stat_as(base, path, follow, creds)
-            .map_err(FsError::to_errno)
-    }
-
     pub(super) fn open(
         &self,
         path: &str,
@@ -313,12 +301,12 @@ pub(super) struct Executable {
 }
 
 impl Executable {
-    pub fn is_nosuid(&self) -> bool {
-        self.node.is_nosuid()
+    pub fn description(&self) -> Arc<OpenFileDescription> {
+        self.node.clone()
     }
 
-    pub fn path_hint(&self) -> &str {
-        self.node.path_hint()
+    pub fn is_nosuid(&self) -> bool {
+        self.node.is_nosuid()
     }
 
     pub fn check_range(&self, offset: u64, size: usize) -> Result<()> {
