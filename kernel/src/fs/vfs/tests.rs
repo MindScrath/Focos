@@ -2122,6 +2122,135 @@ fn inotify_tracks_create_modify_rename_delete_oneshot_and_unmount() {
 }
 
 #[test]
+fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
+    use crate::fs::{CGROUP2_SUPER_MAGIC, CgroupFs, CgroupHierarchy};
+    use alloc::string::String;
+
+    let hierarchy = Arc::new(CgroupHierarchy::default());
+    hierarchy.try_register_process(1, None).unwrap();
+
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mkdir("/", "/cgroup", 0o755).unwrap();
+    vfs.mount("/cgroup", CgroupFs::new(hierarchy.clone()))
+        .unwrap();
+
+    let st = vfs.stats("/", "/cgroup").unwrap();
+    assert_eq!(st.magic, CGROUP2_SUPER_MAGIC);
+
+    let read_str = |path: &str| {
+        let f = vfs.open("/", path, OpenFlags::RDONLY, 0).unwrap();
+        let mut buf = vec![0u8; 512];
+        let n = f.read(&mut buf).unwrap();
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    };
+    let write_str = |path: &str, text: &str| {
+        let f = vfs.open("/", path, OpenFlags::WRONLY, 0).unwrap();
+        f.write(text.as_bytes()).unwrap()
+    };
+
+    assert_eq!(read_str("/cgroup/cgroup.controllers"), "pids memory cpu\n");
+    write_str("/cgroup/cgroup.subtree_control", "+pids +memory +cpu");
+    assert_eq!(
+        read_str("/cgroup/cgroup.subtree_control"),
+        "pids memory cpu\n"
+    );
+
+    vfs.mkdir("/", "/cgroup/child", 0o755).unwrap();
+    write_str("/cgroup/child/cgroup.procs", "1\n");
+    assert_eq!(hierarchy.path_of_process(1), "/child");
+    assert_eq!(read_str("/cgroup/child/pids.current"), "1\n");
+
+    // pids.max = 1 拦截第二次进程登记与同组线程创建
+    write_str("/cgroup/child/pids.max", "1\n");
+    assert_eq!(
+        hierarchy.try_register_process(2, Some(1)),
+        Err(FsError::WouldBlock)
+    );
+    assert_eq!(hierarchy.try_register_thread(1), Err(FsError::WouldBlock));
+    write_str("/cgroup/child/pids.max", "max\n");
+    hierarchy.try_register_process(2, Some(1)).unwrap();
+    hierarchy.try_register_thread(2).unwrap();
+    assert_eq!(read_str("/cgroup/child/pids.current"), "3\n");
+    hierarchy.unregister_thread(2);
+    assert_eq!(read_str("/cgroup/child/pids.current"), "2\n");
+
+    // 写入未登记/僵尸 PID 返回 ESRCH；未知控制器返回 EINVAL；cpu.max < 1000 返回 EINVAL
+    {
+        let procs_f = vfs
+            .open("/", "/cgroup/child/cgroup.procs", OpenFlags::WRONLY, 0)
+            .unwrap();
+        assert_eq!(procs_f.write(b"9999\n"), Err(FsError::NoSuchProcess));
+        let sc_f = vfs
+            .open("/", "/cgroup/cgroup.subtree_control", OpenFlags::WRONLY, 0)
+            .unwrap();
+        assert_eq!(sc_f.write(b"+bogus"), Err(FsError::InvalidInput));
+        let cpu_f = vfs
+            .open("/", "/cgroup/child/cpu.max", OpenFlags::WRONLY, 0)
+            .unwrap();
+        assert_eq!(cpu_f.write(b"500 100000\n"), Err(FsError::InvalidInput));
+
+        // 无内部进程约束：非根 cgroup 有进程时启用 subtree_control 返 Busy
+        let child_sc = vfs
+            .open(
+                "/",
+                "/cgroup/child/cgroup.subtree_control",
+                OpenFlags::WRONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(child_sc.write(b"+pids"), Err(FsError::Busy));
+    }
+
+    // memory.max 拦截超额内存扣减，进程退出自动退还
+    write_str("/cgroup/child/memory.max", "8192\n");
+    hierarchy.try_charge_memory(2, 4096).unwrap();
+    assert_eq!(read_str("/cgroup/child/memory.current"), "4096\n");
+    assert_eq!(hierarchy.try_charge_memory(2, 8192), Err(FsError::NoMemory));
+
+    // 有存活进程或子目录时 rmdir 均必须返回 Busy
+    assert_eq!(vfs.rmdir("/", "/cgroup/child"), Err(FsError::Busy));
+    vfs.mkdir("/", "/cgroup/child/leaf", 0o755).unwrap();
+    assert_eq!(vfs.rmdir("/", "/cgroup/child"), Err(FsError::Busy));
+    vfs.rmdir("/", "/cgroup/child/leaf").unwrap();
+
+    // 禁用 -pids 后撤销旧 pids.max 限制；同时存在 >= 260 个目录不与控制文件 ino 冲突，
+    // 且已删除目录的旧句柄不会误指到新建目录。
+    write_str("/cgroup/child/pids.max", "2\n");
+    write_str("/cgroup/cgroup.subtree_control", "-pids");
+    hierarchy.try_register_process(3, Some(1)).unwrap();
+    hierarchy.unregister_process(3);
+    write_str("/cgroup/cgroup.subtree_control", "+pids");
+
+    vfs.mkdir("/", "/cgroup/stale", 0o755).unwrap();
+    let stale_fd = vfs
+        .open("/", "/cgroup/stale/cgroup.procs", OpenFlags::WRONLY, 0)
+        .unwrap();
+    vfs.rmdir("/", "/cgroup/stale").unwrap();
+    for i in 0..260u32 {
+        let path = alloc::format!("/cgroup/tmp_{i}");
+        vfs.mkdir("/", &path, 0o755).unwrap();
+    }
+    assert_eq!(stale_fd.write(b"1\n"), Err(FsError::NotFound));
+    drop(stale_fd);
+    assert_eq!(read_str("/cgroup/child/cgroup.procs"), "1\n2\n");
+    assert_eq!(
+        read_str("/cgroup/tmp_259/cgroup.controllers"),
+        "pids memory cpu\n"
+    );
+    for i in 0..260u32 {
+        let path = alloc::format!("/cgroup/tmp_{i}");
+        vfs.rmdir("/", &path).unwrap();
+    }
+
+    hierarchy.unregister_process(2);
+    assert_eq!(read_str("/cgroup/child/memory.current"), "0\n");
+    write_str("/cgroup/cgroup.procs", "1\n");
+    assert_eq!(hierarchy.path_of_process(1), "/");
+    vfs.rmdir("/", "/cgroup/child").unwrap();
+    vfs.umount("/cgroup").unwrap();
+}
+
+#[test]
 fn chroot_bounds_absolute_paths_symlinks_dotdot_and_getcwd() {
     let vfs = Vfs::new(tmpfs(1));
     vfs.mkdir("/", "/outside", 0o755).unwrap();

@@ -1,7 +1,9 @@
 //! ELF 启动随机数、时钟与活跃进程表。平台未提供种子或 RTC 时向调用者报告缺失。
 use super::{Scheduler, Task};
-use crate::fs::{FsError, MountNamespace, ProcTaskStatus, TtyConsole};
-use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use crate::fs::{
+    CgroupHierarchy, CgroupTaskBridge, FsError, MountNamespace, ProcTaskStatus, TtyConsole,
+};
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use rand_chacha::{
     ChaCha20Rng,
@@ -704,4 +706,72 @@ pub(super) fn poll_tty() -> (usize, Vec<usize>) {
     } else {
         (0, Vec::new())
     }
+}
+
+struct RuntimeCgroupBridge;
+
+impl CgroupTaskBridge for RuntimeCgroupBridge {
+    fn current_tgid(&self) -> Option<usize> {
+        current_tgid().and_then(|p| usize::try_from(p).ok())
+    }
+
+    fn tgid_exists(&self, tgid: usize) -> bool {
+        tgid_exists(tgid)
+    }
+
+    fn current_fs_creds(&self) -> Option<(crate::fs::FsCreds, bool)> {
+        with_active_proc_view(|_, caller| {
+            (
+                caller.fs_creds(),
+                caller.has_init_cap(super::abi::CAP_SYS_ADMIN),
+            )
+        })
+    }
+
+    fn can_move_target(&self, tgid: usize) -> Result<(), FsError> {
+        with_active_proc_view(|scheduler, caller| {
+            if caller.has_init_cap(super::abi::CAP_SYS_ADMIN) {
+                return Ok(());
+            }
+            let target = find_live_target(scheduler, caller, tgid).ok_or(FsError::NoSuchProcess)?;
+            if caller.creds.euid == target.creds.uid || caller.creds.euid == target.creds.suid {
+                Ok(())
+            } else {
+                Err(FsError::PermissionDenied)
+            }
+        })
+        .unwrap_or(Ok(()))
+    }
+}
+
+static CGROUP_HIERARCHY: spin::Once<Arc<CgroupHierarchy>> = spin::Once::new();
+
+pub fn cgroup_hierarchy() -> Arc<CgroupHierarchy> {
+    CGROUP_HIERARCHY
+        .call_once(|| Arc::new(CgroupHierarchy::new(Arc::new(RuntimeCgroupBridge))))
+        .clone()
+}
+
+pub fn cgroups_text() -> String {
+    let count = cgroup_hierarchy().cgroup_count();
+    format!(
+        "#subsys_name\thierarchy\tnum_cgroups\tenabled\npids\t0\t{count}\t1\nmemory\t0\t{count}\t1\ncpu\t0\t{count}\t1\n"
+    )
+}
+
+pub fn pid_cgroup_path(pid: Option<u64>) -> Result<String, FsError> {
+    let tgid = match pid {
+        None => match current_tgid() {
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+            None => return Ok(String::from("/")),
+        },
+        Some(p) => {
+            let tgid = usize::try_from(p).map_err(|_| FsError::NotFound)?;
+            if !tgid_exists(tgid) {
+                return Err(FsError::NotFound);
+            }
+            tgid
+        }
+    };
+    Ok(cgroup_hierarchy().path_of_process(tgid))
 }
