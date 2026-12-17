@@ -532,13 +532,12 @@ extern "C" fn fhs_main() -> ! {
     assert_eq!(sc(56, CWD, c"/proc/passwd".as_ptr() as usize, 0, 0), -2);
     assert_eq!(sc(56, CWD, c"/musl".as_ptr() as usize, 0, 0), -2);
     assert_eq!(sc(56, CWD, c"/glibc".as_ptr() as usize, 0, 0), -2);
-    // FocOS 显式拒绝尚未实现的挂载传播与命名空间标志（NEWCGROUP）。
+    // 拒绝尚未实现的挂载传播与无效的 unshare 标志。
     for bad_mount_flag in [1usize << 20, 1usize << 19, 1usize << 17] {
         assert_eq!(sc(40, 0, c"/".as_ptr() as usize, 0, bad_mount_flag), -22);
     }
-    for bad_ns_flag in [0x0200_0000usize] {
-        assert_eq!(sc(97, bad_ns_flag, 0, 0, 0), -22);
-    }
+    assert_eq!(sc(97, 1usize << 62, 0, 0, 0), -22);
+    assert_eq!(sc(97, 0x0200_0000, 0, 0, 0), 0); // CLONE_NEWCGROUP
     let msg = b"FHS_PLAIN_ROOTFS_AND_BOUNDARIES_OK\n";
     assert_eq!(sc(64, 1, msg.as_ptr() as usize, msg.len(), 0), msg.len() as isize);
     let _ = sc(94, 0, 0, 0, 0);

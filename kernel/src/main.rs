@@ -177,6 +177,9 @@ impl ProcStateProvider for KernelProcProvider {
         process::runtime::pid_setgroups_read(pid)
     }
 
+    fn queues_max(&self, new: Option<usize>) -> Result<usize, focos_kernel::fs::FsError> {
+        process::runtime::queues_max(new)
+    }
     fn pid_setgroups_write(
         &self,
         pid: Option<u64>,

@@ -552,6 +552,10 @@ const PROC_SELF_FDINFO_INO: u64 = 33;
 const PROC_CGROUPS_INO: u64 = 34;
 const PROC_SELF_CGROUP_INO: u64 = 35;
 const PROC_SELF_EXE_INO: u64 = 36;
+const MQ_DIR: u64 = 37;
+const MQ_MAX: u64 = 38;
+const MQ_MSG: u64 = 39;
+const MQ_SIZE: u64 = 40;
 pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
 /// 若 `ino` 是 `ProcFs` 中的 `/proc/<pid>` 目录 inode，返回对应的 TGID。
@@ -581,6 +585,15 @@ const PROC_FD_LINK_TAG: u64 = 1u64 << 48;
 const PROC_FDINFO_TAG: u64 = 2u64 << 48;
 const PROC_FD_LINK_MAX_FD: usize = 0x00ff_ffff;
 const PROC_PID_LIMIT: u64 = 32768;
+const NS_BASE: u64 = 0x100000;
+const NS_NAMES: [&str; 5] = ["uts", "ipc", "net", "pid", "mnt"];
+
+pub fn namespace_handle(ino: u64) -> Option<(Option<u64>, &'static str)> {
+    let id = ino.checked_sub(NS_BASE)?;
+    let name = *NS_NAMES.get((id >> 16) as usize)?;
+    let pid = id & 0xffff;
+    (pid <= PROC_PID_LIMIT).then_some(((pid != 0).then_some(pid), name))
+}
 const PROC_NGROUPS_LIMIT: usize = 65536;
 
 #[derive(Clone, Debug)]
@@ -712,6 +725,9 @@ pub trait ProcStateProvider: Send + Sync {
         Err(FsError::NotFound)
     }
     /// 写入 `/proc/{self,<pid>}/setgroups`（`allow` / `deny`）。
+    fn queues_max(&self, _new: Option<usize>) -> Result<usize, FsError> {
+        Err(FsError::ReadOnly)
+    }
     fn pid_setgroups_write(&self, _pid: Option<u64>, _data: &[u8]) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
@@ -775,6 +791,7 @@ impl ProcFs {
                 | PROC_SYS_INO
                 | PROC_SYS_KERNEL_INO
                 | PROC_SYS_FS_INO
+                | MQ_DIR
                 | PROC_SYS_FS_INOTIFY_INO
                 | PROC_SELF_FD_INO
                 | PROC_SELF_FDINFO_INO
@@ -894,6 +911,9 @@ impl ProcFs {
             PROC_INOTIFY_MAX_USER_INSTANCES_INO => {
                 Ok(format!("{}\n", super::INOTIFY_MAX_USER_INSTANCES))
             }
+            MQ_MAX => Ok(format!("{}\n",self.provider.queues_max(None)?)),
+            MQ_MSG => Ok(String::from("10\n")),
+            MQ_SIZE => Ok(String::from("8192\n")),
             PROC_INOTIFY_MAX_USER_WATCHES_INO => {
                 Ok(format!("{}\n", super::INOTIFY_MAX_USER_WATCHES))
             }
@@ -986,7 +1006,7 @@ impl ProcFs {
     fn is_writable_ino(ino: u64) -> bool {
         matches!(
             ino,
-            PROC_SELF_UID_MAP_INO | PROC_SELF_GID_MAP_INO | PROC_SELF_SETGROUPS_INO
+            MQ_MAX | PROC_SELF_UID_MAP_INO | PROC_SELF_GID_MAP_INO | PROC_SELF_SETGROUPS_INO
         ) || (PROC_PID_UID_MAP_BASE + 1..=PROC_PID_UID_MAP_BASE + PROC_PID_LIMIT).contains(&ino)
             || (PROC_PID_GID_MAP_BASE + 1..=PROC_PID_GID_MAP_BASE + PROC_PID_LIMIT).contains(&ino)
             || (PROC_PID_SETGROUPS_BASE + 1..=PROC_PID_SETGROUPS_BASE + PROC_PID_LIMIT)
@@ -1113,6 +1133,12 @@ impl Filesystem for ProcFs {
             meta.gid = gid;
             return Ok(meta);
         }
+        if let Some((pid, _)) = namespace_handle(ino) {
+            if pid.is_some_and(|p| !self.provider.pid_exists(p)) {
+                return Err(FsError::NotFound);
+            }
+            return Ok(Self::proc_meta(ino, NodeKind::RegularFile, 0o100444, 0));
+        }
         if ino == PROC_SELF_NS_USER_INO
             || (PROC_PID_NS_USER_BASE + 1..=PROC_PID_NS_USER_BASE + PROC_PID_LIMIT).contains(&ino)
         {
@@ -1127,6 +1153,9 @@ impl Filesystem for ProcFs {
             meta.uid = uid;
             meta.gid = gid;
             return Ok(meta);
+        }
+        if ino == MQ_MAX {
+            return Ok(Self::proc_meta(ino, NodeKind::RegularFile, 0o100644, 0));
         }
         if let Some((pid, _)) = Self::decode_userns_ino(ino) {
             if let Some(p) = pid
@@ -1234,7 +1263,7 @@ impl Filesystem for ProcFs {
             (p, ".") => p,
             (PROC_ROOT_INO | PROC_SYS_INO | PROC_SELF_INO, "..") => PROC_ROOT_INO,
             (PROC_SYS_KERNEL_INO | PROC_SYS_FS_INO, "..") => PROC_SYS_INO,
-            (PROC_SYS_FS_INOTIFY_INO, "..") => PROC_SYS_FS_INO,
+            (MQ_DIR, "..") | (PROC_SYS_FS_INOTIFY_INO, "..") => PROC_SYS_FS_INO,
             (PROC_SELF_FD_INO | PROC_SELF_FDINFO_INO, "..") => PROC_SELF_INO,
             (p, "..")
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
@@ -1278,6 +1307,10 @@ impl Filesystem for ProcFs {
             (PROC_SYS_KERNEL_INO, "shmall") => PROC_SHMALL_INO,
             (PROC_SYS_KERNEL_INO, "shmmni") => PROC_SHMMNI_INO,
             (PROC_SYS_FS_INO, "pipe-max-size") => PROC_PIPE_MAX_SIZE_INO,
+            (PROC_SYS_FS_INO, "mqueue") => MQ_DIR,
+            (MQ_DIR, "queues_max") => MQ_MAX,
+            (MQ_DIR, "msg_max") => MQ_MSG,
+            (MQ_DIR, "msgsize_max") => MQ_SIZE,
             (PROC_SYS_FS_INO, "inotify") => PROC_SYS_FS_INOTIFY_INO,
             (PROC_SYS_FS_INOTIFY_INO, "max_queued_events") => PROC_INOTIFY_MAX_QUEUED_EVENTS_INO,
             (PROC_SYS_FS_INOTIFY_INO, "max_user_instances") => PROC_INOTIFY_MAX_USER_INSTANCES_INO,
@@ -1382,6 +1415,15 @@ impl Filesystem for ProcFs {
                 if (PROC_PID_NS_BASE + 1..=PROC_PID_NS_BASE + PROC_PID_LIMIT).contains(&p) =>
             {
                 PROC_PID_NS_USER_BASE + (p - PROC_PID_NS_BASE)
+            }
+            (p, s)
+                if p == PROC_SELF_NS_INO
+                    || (PROC_PID_NS_BASE + 1..=PROC_PID_NS_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                let Some(i) = NS_NAMES.iter().position(|&name| name == s) else {
+                    return Ok(None);
+                };
+                NS_BASE + ((i as u64) << 16) + p.saturating_sub(PROC_PID_NS_BASE)
             }
             (PROC_SELF_FD_INO, s) => {
                 let Some(fd) = Self::parse_strict_fd(s) else {
@@ -1548,7 +1590,15 @@ impl Filesystem for ProcFs {
                     NodeKind::RegularFile,
                     "pipe-max-size",
                 ),
+                entry(MQ_DIR, NodeKind::Directory, "mqueue"),
                 entry(PROC_SYS_FS_INOTIFY_INO, NodeKind::Directory, "inotify"),
+            ]),
+            MQ_DIR => Ok(vec![
+                entry(MQ_DIR, NodeKind::Directory, "."),
+                entry(PROC_SYS_FS_INO, NodeKind::Directory, ".."),
+                entry(MQ_MAX, NodeKind::RegularFile, "queues_max"),
+                entry(MQ_MSG, NodeKind::RegularFile, "msg_max"),
+                entry(MQ_SIZE, NodeKind::RegularFile, "msgsize_max"),
             ]),
             PROC_SYS_FS_INOTIFY_INO => Ok(vec![
                 entry(PROC_SYS_FS_INOTIFY_INO, NodeKind::Directory, "."),
@@ -1626,21 +1676,31 @@ impl Filesystem for ProcFs {
                 }
                 Ok(entries)
             }
-            PROC_SELF_NS_INO => Ok(vec![
-                entry(PROC_SELF_NS_INO, NodeKind::Directory, "."),
-                entry(PROC_SELF_INO, NodeKind::Directory, ".."),
-                entry(PROC_SELF_NS_USER_INO, NodeKind::Symlink, "user"),
-            ]),
-            p if (PROC_PID_NS_BASE + 1..=PROC_PID_NS_BASE + PROC_PID_LIMIT).contains(&p) => {
-                let pid = p - PROC_PID_NS_BASE;
-                if !self.provider.pid_exists(pid) {
+            p if p == PROC_SELF_NS_INO
+                || (PROC_PID_NS_BASE + 1..=PROC_PID_NS_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                let pid = p.saturating_sub(PROC_PID_NS_BASE);
+                if pid != 0 && !self.provider.pid_exists(pid) {
                     return Err(FsError::NotFound);
                 }
-                Ok(vec![
+                let (parent, user) = if pid == 0 {
+                    (PROC_SELF_INO, PROC_SELF_NS_USER_INO)
+                } else {
+                    (PROC_PID_DIR_BASE + pid, PROC_PID_NS_USER_BASE + pid)
+                };
+                let mut entries = vec![
                     entry(p, NodeKind::Directory, "."),
-                    entry(PROC_PID_DIR_BASE + pid, NodeKind::Directory, ".."),
-                    entry(PROC_PID_NS_USER_BASE + pid, NodeKind::Symlink, "user"),
-                ])
+                    entry(parent, NodeKind::Directory, ".."),
+                    entry(user, NodeKind::Symlink, "user"),
+                ];
+                for (i, name) in NS_NAMES.iter().enumerate() {
+                    entries.push(entry(
+                        NS_BASE + ((i as u64) << 16) + pid,
+                        NodeKind::RegularFile,
+                        name,
+                    ));
+                }
+                Ok(entries)
             }
             PROC_SELF_FD_INO => {
                 let fds = self.provider.pid_fds(None)?;
@@ -1734,6 +1794,10 @@ impl Filesystem for ProcFs {
         if self.is_dir_ino(ino) {
             return Err(FsError::IsADirectory);
         }
+        // ns 句柄是长度为零的描述符，没有可读的文本内容。
+        if namespace_handle(ino).is_some() {
+            return Ok(0);
+        }
         if ino == PROC_SELF_PAGEMAP_INO {
             return match self.provider.pid_pagemap_read(None, offset, buf) {
                 Ok(n) => Ok(n),
@@ -1772,6 +1836,18 @@ impl Filesystem for ProcFs {
     }
 
     fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if ino == MQ_MAX {
+            if offset != 0 || data.len() > 32 {
+                return Err(FsError::InvalidInput);
+            }
+            let n = core::str::from_utf8(data)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&n| n <= i32::MAX as u32)
+                .ok_or(FsError::InvalidInput)?;
+            self.provider.queues_max(Some(n as usize))?;
+            return Ok(data.len());
+        }
         let Some((pid, kind)) = Self::decode_userns_ino(ino) else {
             return Err(FsError::ReadOnly);
         };

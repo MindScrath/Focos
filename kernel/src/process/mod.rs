@@ -7,6 +7,7 @@ mod filemap;
 mod files;
 mod futex;
 mod memory;
+mod mqueue;
 mod poll;
 mod rt_prio;
 pub mod runtime;
@@ -266,6 +267,8 @@ static NEXT_USER_NS_ID: core::sync::atomic::AtomicU64 =
 
 #[derive(Clone)]
 pub(super) struct OpenerCreds {
+    pub cgroup_root: Option<u64>,
+    pub fs: FsCreds,
     pub euid: u32,
     pub egid: u32,
     pub cap_effective: u64,
@@ -891,6 +894,8 @@ impl UtsNamespace {
 
 #[derive(Default)]
 struct IpcNamespace {
+    queues_max: Option<usize>,
+    queues: BTreeMap<alloc::string::String, mqueue::Queue>,
     sysv: sysv_ipc::SysvIpcTable,
     shm: Rc<shm::ShmTable>,
 }
@@ -940,6 +945,7 @@ struct Task {
     did_exec: bool,
     exit_signal: usize,
     files: Rc<ProcessFiles>,
+    cgroup_root: Option<u64>,
     mount_ns: Arc<MountNamespace>,
     pid_ns: Rc<PidNamespace>,
     pid_ns_for_children: Rc<PidNamespace>,
@@ -1063,6 +1069,8 @@ impl Task {
 
     pub(super) fn opener_creds(&self) -> OpenerCreds {
         OpenerCreds {
+            cgroup_root: self.cgroup_root,
+            fs: self.fs_creds(),
             euid: self.creds.euid,
             egid: self.creds.egid,
             cap_effective: self.creds.cap_effective,
@@ -1184,6 +1192,11 @@ impl TaskPath {
 }
 
 enum Wait {
+    Mq {
+        queue: mqueue::Queue,
+        send: bool,
+        deadline: Option<u64>,
+    },
     Read(usize),
     TimedRead {
         fd: usize,
@@ -1231,6 +1244,7 @@ impl Wait {
     fn external_wakeup(&self, fds: &Fds) -> bool {
         match self {
             Self::Futex(f) => f.deadline.is_some(),
+            Self::Mq { deadline, .. } => deadline.is_some(),
             Self::SemOp(s) => s.deadline.is_some(),
             Self::TimedRead { .. } | Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
             Self::TtyRead { fd, deadline, .. } => {
@@ -1314,7 +1328,17 @@ struct Zombie {
     user_ns: Rc<UserNamespace>,
 }
 
+// 打开时固定命名空间，目标退出或随后 unshare 不改变句柄。
+#[derive(Clone)]
+enum Namespace {
+    Uts(Rc<RefCell<UtsNamespace>>),
+    Ipc(Rc<RefCell<IpcNamespace>>),
+    Net(Rc<NetNamespace>),
+    Pid(Rc<PidNamespace>),
+    Mount(Arc<MountNamespace>),
+}
 struct Scheduler {
+    async_files: BTreeMap<u64, signal::AsyncFile>,
     timer: Timer,
     ready: RunQueue<Task>,
     blocked: Vec<(Task, Wait)>,
@@ -1449,6 +1473,7 @@ impl Scheduler {
     }
 
     fn wake(&mut self, mut running: Option<&mut Task>) -> bool {
+        self.notify_async_files(running.as_deref());
         let mut i = 0;
         let mut wrote = self.flush_parent_notices(running.as_deref());
         let mut timer_updates = signal::TimerUpdates::default();
@@ -1511,6 +1536,20 @@ impl Scheduler {
                 true
             } else {
                 match wait {
+                    Wait::Mq {
+                        queue,
+                        send,
+                        deadline,
+                    } => {
+                        if queue.borrow().ready(*send) {
+                            true
+                        } else if deadline.is_some_and(|d| hal::read_time() >= d) {
+                            task.finish(-ETIMEDOUT);
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     Wait::Read(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()),
                     Wait::TimedRead { fd, deadline } => {
                         // 数据和定时器同时就绪时先重试读取。超时直接结束系统调用，
@@ -1871,6 +1910,7 @@ impl Scheduler {
                 | abi::CLONE_FS
                 | abi::CLONE_FILES
                 | abi::CLONE_PIDFD
+                | abi::CLONE_NEWCGROUP
                 | abi::CLONE_NEWNS
                 | abi::CLONE_NEWPID
                 | abi::CLONE_NEWUSER
@@ -1895,7 +1935,12 @@ impl Scheduler {
         {
             return Err(EINVAL);
         }
-        if (new_mount_ns || new_pid_ns || new_uts_ns || new_ipc_ns || new_net_ns)
+        if (flags & abi::CLONE_NEWCGROUP != 0
+            || new_mount_ns
+            || new_pid_ns
+            || new_uts_ns
+            || new_ipc_ns
+            || new_net_ns)
             && !new_user_ns
             && !task.ns_capable(&task.user_ns, abi::CAP_SYS_ADMIN)
         {
@@ -2126,6 +2171,11 @@ impl Scheduler {
             child_creds.securebits = 0;
         }
         let child = Task {
+            cgroup_root: if flags & abi::CLONE_NEWCGROUP != 0 {
+                Some(runtime::cgroup_hierarchy().process_node(task.tgid))
+            } else {
+                task.cgroup_root
+            },
             pid,
             tgid: if thread { task.tgid } else { pid },
             parent: if thread { task.parent } else { task.tgid },
@@ -2960,6 +3010,7 @@ impl Scheduler {
                                 match w {
                                     Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
                                     Wait::Futex(f) => f.deadline,
+                                    Wait::Mq { deadline, .. } => *deadline,
                                     Wait::SemOp(s) => s.deadline,
                                     Wait::TimedRead { deadline, .. } => Some(*deadline),
                                     Wait::TtyRead { deadline, .. } => *deadline,
@@ -3363,6 +3414,7 @@ pub unsafe fn run(
     runtime::cgroup_hierarchy().reset();
     let _ = runtime::cgroup_hierarchy().try_register_process(1, None);
     let mut sched = Scheduler {
+        async_files: BTreeMap::new(),
         timer: Timer::start(frequency),
         ready: RunQueue::new(),
         blocked: Vec::new(),
@@ -3373,6 +3425,7 @@ pub unsafe fn run(
     };
     let root_pid_ns = PidNamespace::root();
     let init = Task {
+        cgroup_root: None,
         pid: 1,
         tgid: 1,
         parent: 0,

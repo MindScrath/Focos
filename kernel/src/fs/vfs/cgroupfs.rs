@@ -24,7 +24,8 @@ pub const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 pub const CTRL_PIDS: u8 = 1 << 0;
 pub const CTRL_MEMORY: u8 = 1 << 1;
 pub const CTRL_CPU: u8 = 1 << 2;
-pub const CTRL_ALL: u8 = CTRL_PIDS | CTRL_MEMORY | CTRL_CPU;
+const CTRL_CPUSET: u8 = 1 << 3;
+pub const CTRL_ALL: u8 = CTRL_CPUSET | CTRL_PIDS | CTRL_MEMORY | CTRL_CPU;
 
 const ROOT_DIR_INO: u64 = 1;
 const FILE_INO_FLAG: u64 = 1u64 << 63;
@@ -43,17 +44,28 @@ const TAG_MEMORY_MAX: u64 = 9;
 const TAG_CPU_MAX: u64 = 10;
 const TAG_CPU_STAT: u64 = 11;
 
+const TAG_KILL: u64 = 12;
+const TAG_CPUS: u64 = 13;
+const TAG_MEMS: u64 = 14;
+const TAG_CPUS_EFFECTIVE: u64 = 15;
+const TAG_MEMS_EFFECTIVE: u64 = 16;
 const MAX_CGROUP_NODES: usize = 512;
 
 /// 进程层回调接口，用于 `cgroup.procs` 解析 `0`（当前进程）、校验目标 TGID 存活与 LCA 写权限。
 pub trait CgroupTaskBridge: Send + Sync {
+    fn kill_processes(&self, _targets: &[usize]) -> Result<(), FsError> {
+        Err(FsError::PermissionDenied)
+    }
+    fn opener_root(&self) -> Option<u64> {
+        None
+    }
     fn current_tgid(&self) -> Option<usize>;
     fn tgid_exists(&self, tgid: usize) -> bool;
-    /// 返回当前任务的 `(FsCreds, has_cap_sys_admin)`，供 `cgroup.procs` LCA 委派权限校验。
+    /// 返回打开文件时的 `(FsCreds, has_cap_sys_admin)`，供 `cgroup.procs` LCA 委派权限校验。
     fn current_fs_creds(&self) -> Option<(super::FsCreds, bool)> {
         None
     }
-    /// 校验当前任务是否有权迁移目标进程 `tgid`（对齐 Linux `cgroup_procs_write_permission`）。
+    /// 校验打开者是否有权迁移目标进程 `tgid`（对齐 Linux `cgroup_procs_write_permission`）。
     fn can_move_target(&self, _tgid: usize) -> Result<(), FsError> {
         Ok(())
     }
@@ -81,6 +93,7 @@ struct CgroupNode {
     memory_current: u64,
     cpu_max_quota_us: Option<u64>,
     cpu_max_period_us: u64,
+    cpuset: [bool; 2],
     cpu_usage_usec: u64,
     /// `mkdir` 创建节点时的初始属主，用作未单独 `chown` 的控制文件默认属主（不随目录 `chown` 变动）。
     default_owner: (u32, u32),
@@ -102,6 +115,7 @@ impl CgroupNode {
             memory_current: 0,
             cpu_max_quota_us: None,
             cpu_max_period_us: 100_000,
+            cpuset: [false; 2],
             cpu_usage_usec: 0,
             default_owner: (0, 0),
             owner: BTreeMap::new(),
@@ -189,6 +203,7 @@ impl HierarchyInner {
                 break;
             }
         }
+
         if parts.is_empty() {
             return String::from("/");
         }
@@ -352,6 +367,13 @@ impl CgroupHierarchy {
             .copied()
             .ok_or(FsError::NoSuchProcess)?;
         // Linux `cgroup_procs_write_permission`：非特权调用者只能迁移与自身 euid 匹配的进程（uid/suid）。
+        // 打开者必须能在自己的 cgroup 命名空间中看到迁移两端。
+        if let Some(root) = self.bridge.opener_root()
+            && (!inner.ancestors(old_ino).contains(&root)
+                || !inner.ancestors(target_dir_ino).contains(&root))
+        {
+            return Err(FsError::NotFound);
+        }
         self.bridge.can_move_target(tgid)?;
         if old_ino == target_dir_ino {
             return Ok(());
@@ -461,6 +483,36 @@ impl CgroupHierarchy {
         }
     }
 
+    pub fn process_node(&self, tgid: usize) -> u64 {
+        self.inner
+            .lock()
+            .proc_to_node
+            .get(&tgid)
+            .copied()
+            .unwrap_or(ROOT_DIR_INO)
+    }
+
+    pub fn relative_path(&self, tgid: usize, root: u64) -> String {
+        let inner = self.inner.lock();
+        let target = inner
+            .proc_to_node
+            .get(&tgid)
+            .copied()
+            .unwrap_or(ROOT_DIR_INO);
+        let mut src = inner.ancestors(root);
+        let mut dst = inner.ancestors(target);
+        while !src.is_empty() && src.last() == dst.last() {
+            src.pop();
+            dst.pop();
+        }
+        let mut parts = vec![".."; src.len()];
+        for id in dst.into_iter().rev() {
+            if let Some(node) = inner.nodes.get(&id) {
+                parts.push(node.name.as_str())
+            }
+        }
+        format!("/{}", parts.join("/"))
+    }
     pub fn path_of_process(&self, tgid: usize) -> String {
         let inner = self.inner.lock();
         let ino = inner
@@ -511,6 +563,9 @@ impl CgroupFs {
         if mask & CTRL_CPU != 0 {
             parts.push("cpu");
         }
+        if mask & CTRL_CPUSET != 0 {
+            parts.push("cpuset");
+        }
         if parts.is_empty() {
             String::from("\n")
         } else {
@@ -522,9 +577,9 @@ impl CgroupFs {
         match tag {
             TAG_CONTROLLERS | TAG_EVENTS | TAG_TYPE | TAG_PIDS_CURRENT | TAG_MEMORY_CURRENT
             | TAG_CPU_STAT => 0o100444,
-            TAG_SUBTREE_CONTROL | TAG_PROCS | TAG_PIDS_MAX | TAG_MEMORY_MAX | TAG_CPU_MAX => {
-                0o100644
-            }
+            TAG_KILL => 0o100200,
+            TAG_CPUS | TAG_MEMS | TAG_SUBTREE_CONTROL | TAG_PROCS | TAG_PIDS_MAX
+            | TAG_MEMORY_MAX | TAG_CPU_MAX => 0o100644,
             _ => 0o100444,
         }
     }
@@ -538,7 +593,17 @@ impl CgroupFs {
             ("cgroup.type", TAG_TYPE),
             ("cpu.stat", TAG_CPU_STAT),
         ];
+        if available & CTRL_CPUSET != 0 {
+            files.extend([
+                ("cpuset.cpus.effective", TAG_CPUS_EFFECTIVE),
+                ("cpuset.mems.effective", TAG_MEMS_EFFECTIVE),
+            ]);
+            if !is_root {
+                files.extend([("cpuset.cpus", TAG_CPUS), ("cpuset.mems", TAG_MEMS)]);
+            }
+        }
         if !is_root {
+            files.push(("cgroup.kill", TAG_KILL));
             if available & CTRL_PIDS != 0 {
                 files.push(("pids.current", TAG_PIDS_CURRENT));
                 files.push(("pids.max", TAG_PIDS_MAX));
@@ -591,6 +656,18 @@ impl CgroupFs {
                 Ok(format!("populated {populated}\nfrozen 0\n"))
             }
             TAG_TYPE => Ok(String::from("domain\n")),
+            TAG_CPUS_EFFECTIVE | TAG_MEMS_EFFECTIVE
+                if node.controllers_available & CTRL_CPUSET != 0 =>
+            {
+                Ok(String::from("0\n"))
+            }
+            TAG_CPUS | TAG_MEMS if !is_root && node.controllers_available & CTRL_CPUSET != 0 => {
+                Ok(String::from(if node.cpuset[(tag - TAG_CPUS) as usize] {
+                    "0\n"
+                } else {
+                    "\n"
+                }))
+            }
             TAG_PIDS_CURRENT if !is_root && node.controllers_available & CTRL_PIDS != 0 => {
                 Ok(format!("{}\n", inner.subtree_pids_count(dir_ino)))
             }
@@ -764,6 +841,41 @@ impl Filesystem for CgroupFs {
             .map_err(|_| FsError::InvalidInput)?
             .trim();
         match tag {
+            TAG_KILL => {
+                if dir_ino == ROOT_DIR_INO || text != "1" {
+                    return Err(FsError::InvalidInput);
+                }
+                // 先保存子树快照，投递信号时不持有层级锁。
+                let targets: Vec<_> = {
+                    let inner = self.hierarchy.inner.lock();
+                    if !inner.nodes.contains_key(&dir_ino) {
+                        return Err(FsError::NotFound);
+                    }
+                    inner
+                        .proc_to_node
+                        .iter()
+                        .filter_map(|(&pid, &ino)| {
+                            inner.ancestors(ino).contains(&dir_ino).then_some(pid)
+                        })
+                        .collect()
+                };
+                self.hierarchy.bridge.kill_processes(&targets)?;
+                Ok(data.len())
+            }
+            TAG_CPUS | TAG_MEMS => {
+                // 单核、单内存节点。空集合继承父组。
+                let mut inner = self.hierarchy.inner.lock();
+                let node = inner.nodes.get_mut(&dir_ino).ok_or(FsError::NotFound)?;
+                if node.parent.is_none() || node.controllers_available & CTRL_CPUSET == 0 {
+                    return Err(FsError::NotFound);
+                }
+                node.cpuset[(tag - TAG_CPUS) as usize] = match text {
+                    "" => false,
+                    "0" | "0-0" => true,
+                    _ => return Err(FsError::InvalidInput),
+                };
+                Ok(data.len())
+            }
             TAG_SUBTREE_CONTROL => {
                 let mut inner = self.hierarchy.inner.lock();
                 let node = inner.nodes.get(&dir_ino).ok_or(FsError::NotFound)?;
@@ -784,6 +896,7 @@ impl Filesystem for CgroupFs {
                         "pids" => CTRL_PIDS,
                         "memory" => CTRL_MEMORY,
                         "cpu" => CTRL_CPU,
+                        "cpuset" => CTRL_CPUSET,
                         _ => return Err(FsError::InvalidInput),
                     };
                     if add {
@@ -825,6 +938,9 @@ impl Filesystem for CgroupFs {
                         }
                         if removed & CTRL_MEMORY != 0 {
                             child.memory_max = None;
+                        }
+                        if removed & CTRL_CPUSET != 0 {
+                            child.cpuset = [false; 2];
                         }
                         if removed & CTRL_CPU != 0 {
                             child.cpu_max_quota_us = None;

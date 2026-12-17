@@ -110,8 +110,31 @@ fn exit(code: usize) -> ! {
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    write(2, b"user: assertion failed\n");
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    write(2, b"user: assertion failed");
+    if let Some(location) = info.location() {
+        let mut line = location.line();
+        let mut digits = [0u8; 10];
+        let mut i = digits.len();
+        while line != 0 {
+            i -= 1;
+            digits[i] = b'0' + (line % 10) as u8;
+            line /= 10;
+        }
+        write(2, b" at ");
+        write(
+            2,
+            location
+                .file()
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("init.rs")
+                .as_bytes(),
+        );
+        write(2, b":");
+        write(2, &digits[i..]);
+    }
+    write(2, b"\n");
     exit(111)
 }
 
@@ -1387,7 +1410,8 @@ fn check_mount_namespace() {
             assert_eq!(call(147, 65534, 65534, 65534), 0);
             assert_eq!(call(220, NEWNS | CLONE_FS | 17, 0, 0), -22);
             assert_eq!(call(220, NEWNS | 17, 0, 0), -1);
-            assert_eq!(call(97, NEWNS | (1 << 25), 0, 0), -22);
+            assert_eq!(call(97, NEWNS | (1 << 62), 0, 0), -22);
+            assert_eq!(call(97, NEWNS | (1 << 25), 0, 0), -1);
             assert_eq!(call(97, NEWNS, 0, 0), -1);
             assert_eq!(umount(dst), -1);
             exit(0);
@@ -12783,7 +12807,95 @@ fn check_tmpfs_page_store() {
     );
 }
 
+fn check_posix_mq() {
+    const MQ_OPEN: usize = 180;
+    const MQ_UNLINK: usize = 181;
+    const MQ_TIMEDSEND: usize = 182;
+    const MQ_TIMEDRECEIVE: usize = 183;
+    const NEWIPC: usize = 0x0800_0000;
+
+    let ns = call(
+        56,
+        (-100isize) as usize,
+        c"/proc/self/ns/ipc".as_ptr() as usize,
+        0,
+    );
+    assert!(ns >= 0);
+    assert_eq!(read(ns as usize, &mut [0; 1]), 0);
+    let name = c"focos-test".as_ptr() as usize;
+    let attr = [0usize, 3, 8, 0, 0, 0, 0, 0];
+    let fd = syscall(MQ_OPEN, [name, 0x8c2, 0o600, attr.as_ptr() as usize, 0, 0]);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    assert_eq!(call(25, fd, 1, 0), 1);
+    assert_eq!(call(97, NEWIPC, 0, 0), 0);
+    assert_eq!(call(MQ_OPEN, name, 0, 0), -2);
+    assert_eq!(call(268, ns as usize, 0x0400_0000, 0), -22);
+    assert_eq!(call(268, ns as usize, NEWIPC, 0), 0);
+    assert_eq!(call(57, ns as usize, 0, 0), 0);
+    assert_eq!(call(MQ_UNLINK, name, 0, 0), 0);
+    assert_eq!(call(MQ_OPEN, name, 0, 0), -2);
+
+    // unlink 后 fd 仍然可用。优先级相同时先入先出。
+    let send = |byte: u8, priority: usize| {
+        syscall(
+            MQ_TIMEDSEND,
+            [fd, &byte as *const u8 as usize, 1, priority, 0, 0],
+        )
+    };
+    assert_eq!(send(1, 2), 0);
+    assert_eq!(send(2, 8), 0);
+    assert_eq!(send(3, 8), 0);
+    assert_eq!(send(4, 8), -11);
+    let mut buf = [0u8; 8];
+    let mut priority = 0u32;
+    for (expected, p) in [(2, 8), (3, 8), (1, 2)] {
+        assert_eq!(
+            syscall(
+                MQ_TIMEDRECEIVE,
+                [
+                    fd,
+                    buf.as_mut_ptr() as usize,
+                    8,
+                    &mut priority as *mut u32 as usize,
+                    0,
+                    0
+                ]
+            ),
+            1
+        );
+        assert_eq!((buf[0], priority), (expected, p));
+    }
+    assert_eq!(call(25, fd, 4, 0), 0);
+    let expired = [0u64; 2];
+    assert_eq!(
+        syscall(
+            MQ_TIMEDRECEIVE,
+            [
+                fd,
+                buf.as_mut_ptr() as usize,
+                8,
+                0,
+                expired.as_ptr() as usize,
+                0
+            ]
+        ),
+        -110
+    );
+    let pid = fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        assert_eq!(send(7, 1), 0);
+        exit(0)
+    }
+    assert_eq!(call(MQ_TIMEDRECEIVE, fd, buf.as_mut_ptr() as usize, 8), 1);
+    assert_eq!(buf[0], 7);
+    assert_eq!(wait(pid), 0);
+    assert_eq!(call(57, fd, 0, 0), 0);
+}
+
 fn check_namespaces_uts_ipc_net() {
+    check_posix_mq();
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct SockAddrIn {
@@ -14344,10 +14456,13 @@ fn check_cgroupfs() {
     assert_eq!(stfs[0], CGROUP2_SUPER_MAGIC);
 
     let n = read_text(c"/tmp/cg2/cgroup.controllers", &mut buf);
-    assert_eq!(&buf[..n], b"pids memory cpu\n");
-    write_text(c"/tmp/cg2/cgroup.subtree_control", b"+pids +memory +cpu");
+    assert_eq!(&buf[..n], b"pids memory cpu cpuset\n");
+    write_text(
+        c"/tmp/cg2/cgroup.subtree_control",
+        b"+pids +memory +cpu +cpuset",
+    );
     let n = read_text(c"/tmp/cg2/cgroup.subtree_control", &mut buf);
-    assert_eq!(&buf[..n], b"pids memory cpu\n");
+    assert_eq!(&buf[..n], b"pids memory cpu cpuset\n");
 
     assert_eq!(
         call(
@@ -14358,6 +14473,15 @@ fn check_cgroupfs() {
         ),
         0
     );
+
+    let n = read_text(c"/tmp/cg2/sub/cpuset.cpus", &mut buf);
+    assert_eq!(&buf[..n], b"\n");
+    write_text(c"/tmp/cg2/sub/cpuset.cpus", b"0");
+    write_text(c"/tmp/cg2/sub/cpuset.mems", b"0");
+    let n = read_text(c"/tmp/cg2/sub/cpuset.cpus.effective", &mut buf);
+    assert_eq!(&buf[..n], b"0\n");
+    let n = read_text(c"/tmp/cg2/sub/cpuset.mems", &mut buf);
+    assert_eq!(&buf[..n], b"0\n");
 
     let child = fork();
     assert!(child >= 0);

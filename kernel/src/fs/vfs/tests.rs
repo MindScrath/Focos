@@ -2148,14 +2148,24 @@ fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
         f.write(text.as_bytes()).unwrap()
     };
 
-    assert_eq!(read_str("/cgroup/cgroup.controllers"), "pids memory cpu\n");
-    write_str("/cgroup/cgroup.subtree_control", "+pids +memory +cpu");
+    assert_eq!(
+        read_str("/cgroup/cgroup.controllers"),
+        "pids memory cpu cpuset\n"
+    );
+    write_str(
+        "/cgroup/cgroup.subtree_control",
+        "+pids +memory +cpu +cpuset",
+    );
     assert_eq!(
         read_str("/cgroup/cgroup.subtree_control"),
-        "pids memory cpu\n"
+        "pids memory cpu cpuset\n"
     );
 
     vfs.mkdir("/", "/cgroup/child", 0o755).unwrap();
+    assert_eq!(read_str("/cgroup/child/cpuset.cpus"), "\n");
+    write_str("/cgroup/child/cpuset.cpus", "0");
+    assert_eq!(read_str("/cgroup/child/cpuset.cpus"), "0\n");
+    assert_eq!(read_str("/cgroup/child/cpuset.mems.effective"), "0\n");
     write_str("/cgroup/child/cgroup.procs", "1\n");
     assert_eq!(hierarchy.path_of_process(1), "/child");
     assert_eq!(read_str("/cgroup/child/pids.current"), "1\n");
@@ -2235,7 +2245,7 @@ fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
     assert_eq!(read_str("/cgroup/child/cgroup.procs"), "1\n2\n");
     assert_eq!(
         read_str("/cgroup/tmp_259/cgroup.controllers"),
-        "pids memory cpu\n"
+        "pids memory cpu cpuset\n"
     );
     for i in 0..260u32 {
         let path = alloc::format!("/cgroup/tmp_{i}");
