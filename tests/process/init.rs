@@ -14308,6 +14308,12 @@ fn check_cgroupfs() {
             -13
         );
         assert_eq!(call(NR_WRITE, fd as usize, b"0\n".as_ptr() as usize, 2), 2);
+        // 子 user_ns 内获得的 CAP_SYS_ADMIN 不得绕过宿主 cgroup 迁移凭据校验
+        assert_eq!(call(97, 0x1000_0000, 0, 0), 0); // unshare(CLONE_NEWUSER)
+        assert_eq!(
+            call(NR_WRITE, fd as usize, b"1\n".as_ptr() as usize, 2),
+            -13
+        );
         assert_eq!(call(NR_CLOSE, fd as usize, 0, 0), 0);
         exit(0);
     }

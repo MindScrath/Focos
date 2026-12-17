@@ -673,14 +673,14 @@ impl CgroupTaskBridge for RuntimeCgroupBridge {
         with_active_proc_view(|_, caller| {
             (
                 caller.fs_creds(),
-                caller.creds.cap_effective & super::abi::CAP_SYS_ADMIN != 0,
+                caller.has_init_cap(super::abi::CAP_SYS_ADMIN),
             )
         })
     }
 
     fn can_move_target(&self, tgid: usize) -> Result<(), FsError> {
         with_active_proc_view(|scheduler, caller| {
-            if caller.creds.cap_effective & super::abi::CAP_SYS_ADMIN != 0 {
+            if caller.has_init_cap(super::abi::CAP_SYS_ADMIN) {
                 return Ok(());
             }
             let target = find_live_target(scheduler, caller, tgid).ok_or(FsError::NoSuchProcess)?;
