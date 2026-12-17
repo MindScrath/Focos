@@ -8,6 +8,9 @@ pub mod nr {
     pub const DUP: usize = 23;
     pub const DUP3: usize = 24;
     pub const FCNTL: usize = 25;
+    pub const INOTIFY_INIT1: usize = 26;
+    pub const INOTIFY_ADD_WATCH: usize = 27;
+    pub const INOTIFY_RM_WATCH: usize = 28;
     pub const IOCTL: usize = 29;
     pub const IOPRIO_SET: usize = 30;
     pub const IOPRIO_GET: usize = 31;

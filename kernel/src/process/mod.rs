@@ -857,6 +857,14 @@ impl Task {
         )
     }
 
+    pub(super) fn is_chrooted(&self) -> bool {
+        self.fs_context.borrow().root.as_ref().is_some_and(|r| {
+            r.directory_path_relative_to(&self.mount_ns, None)
+                .as_deref()
+                != Ok("/")
+        })
+    }
+
     /// 统一 `ptrace_may_access` 门控（覆盖 `/proc`、`process_vm_rw`、`kcmp` 与僵尸目标）。
     pub(super) fn ptrace_may_access(
         &self,
@@ -1716,6 +1724,9 @@ impl Scheduler {
             return Err(EPERM);
         }
         let child_user_ns = if new_user_ns {
+            if task.is_chrooted() {
+                return Err(EPERM);
+            }
             UserNamespace::new_child(&task.user_ns, task.creds.euid, task.creds.egid)?
         } else {
             task.user_ns.clone()

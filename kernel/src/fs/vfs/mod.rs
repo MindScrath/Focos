@@ -5,6 +5,7 @@
 pub mod ext4_adapter;
 pub mod fat32_adapter;
 pub mod fd;
+pub mod inotify;
 pub mod loopdev;
 pub mod pseudo;
 pub mod tmpfs;
@@ -25,6 +26,14 @@ use crate::fs::ext4::FsClock;
 pub use ext4_adapter::Ext4Filesystem;
 pub use fat32_adapter::Fat32Filesystem;
 pub use fd::{FdTable, OpenFileDescription};
+pub use inotify::{
+    IN_ACCESS, IN_ADD_WATCH_VALID, IN_ALL_EVENTS, IN_ATTRIB, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE,
+    IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_DONT_FOLLOW, IN_EXCL_UNLINK, IN_IGNORED, IN_ISDIR,
+    IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM, IN_MOVED_TO, IN_ONESHOT,
+    IN_ONLYDIR, IN_OPEN, IN_Q_OVERFLOW, IN_UNMOUNT, INOTIFY_MAX_QUEUED_EVENTS,
+    INOTIFY_MAX_USER_INSTANCES, INOTIFY_MAX_USER_WATCHES, InotifyEventHeader, InotifyHub,
+    InotifyInstance, InotifyKey, encode_sdev,
+};
 pub use loopdev::{LoopConfig, LoopControl, LoopDevice, LoopInfo, LoopInfo64};
 pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider, ProcTaskStatus};
 pub use tmpfs::{HeapPageStore, TmpFs, TmpPageStore};
@@ -641,6 +650,7 @@ impl Drop for Mount {
                         && self.fs.unmount().is_ok()
                     {
                         // 仅在孤儿回收与后端卸载均成功后释放底层设备并入队 AUTOCLEAR。
+                        core.inotify.notify_unmount(self.fs_key);
                         core.release_backing_devices_for_fs(self.fs_key);
                     } else {
                         // 回收或卸载失败：保留底层设备占用并登记待重试卸载，避免丢失未刷盘数据或泄露占用态。
@@ -678,6 +688,7 @@ pub struct SharedVfsCore {
     pending_unmounts: Mutex<BTreeMap<FsKey, Arc<dyn Filesystem>>>,
     loop_autoclear: Mutex<BTreeMap<usize, LoopAutoclearEntry>>,
     pending_autoclear: Mutex<Vec<PendingAutoclear>>,
+    inotify: Arc<InotifyHub>,
 }
 
 impl SharedVfsCore {
@@ -729,6 +740,7 @@ impl SharedVfsCore {
                 Ok(()) => {
                     self.pending_unmounts.lock().remove(&fs_key);
                     self.release_backing_devices_for_fs(fs_key);
+                    self.inotify.notify_unmount(fs_key);
                 }
                 Err(err) => {
                     if first_err.is_none() {
@@ -883,6 +895,9 @@ impl SharedVfsCore {
             {
                 map.remove(&(fs_key, ino));
             }
+            drop(map);
+            self.inotify
+                .notify((fs_key, ino), IN_DELETE_SELF, 0, "", false);
         }
         // 若 `reap_unlinked` 因临时 I/O 失败，保留 `open_count == 0, pending_reap == true`，
         // 由后续 `sync_all()` / `umount()` 重试并向上传播错误。
@@ -914,8 +929,43 @@ impl SharedVfsCore {
             {
                 map.remove(&(fs_key, ino));
             }
+            drop(map);
+            self.inotify
+                .notify((fs_key, ino), IN_DELETE_SELF, 0, "", false);
         }
         Ok(())
+    }
+
+    pub(crate) fn is_inode_unlinked(&self, fs_key: FsKey, ino: u64) -> bool {
+        self.open_inodes
+            .lock()
+            .get(&(fs_key, ino))
+            .is_some_and(|s| s.pending_reap)
+    }
+
+    pub(crate) fn notify_inode_and_parent(
+        &self,
+        fs_key: FsKey,
+        ino: u64,
+        parent: Option<(u64, &str)>,
+        mask: u32,
+        cookie: u32,
+        is_dir: bool,
+    ) {
+        if let Some((parent_ino, name)) = parent
+            && !name.is_empty()
+        {
+            let unlinked = self.is_inode_unlinked(fs_key, ino);
+            self.inotify.notify_with_unlinked(
+                (fs_key, parent_ino),
+                mask,
+                cookie,
+                name,
+                is_dir,
+                unlinked,
+            );
+        }
+        self.inotify.notify((fs_key, ino), mask, cookie, "", is_dir);
     }
 
     /// 重试所有尚待回收且无打开引用的孤儿 inode（可按 `filter_fs_key` 限定后端）。
@@ -940,12 +990,19 @@ impl SharedVfsCore {
         for (k, ino, fs) in candidates {
             match fs.reap_unlinked(ino) {
                 Ok(()) => {
-                    let mut map = self.open_inodes.lock();
-                    if let Some(st) = map.get(&(k, ino))
-                        && st.open_count == 0
-                        && st.pending_reap
-                    {
-                        map.remove(&(k, ino));
+                    let removed = {
+                        let mut map = self.open_inodes.lock();
+                        if let Some(st) = map.get(&(k, ino))
+                            && st.open_count == 0
+                            && st.pending_reap
+                        {
+                            map.remove(&(k, ino)).is_some()
+                        } else {
+                            false
+                        }
+                    };
+                    if removed {
+                        self.inotify.notify((k, ino), IN_DELETE_SELF, 0, "", false);
                     }
                 }
                 Err(err) => {
@@ -1270,6 +1327,7 @@ impl Vfs {
             pending_unmounts: Mutex::new(BTreeMap::new()),
             loop_autoclear: Mutex::new(BTreeMap::new()),
             pending_autoclear: Mutex::new(Vec::new()),
+            inotify: Arc::new(InotifyHub::new()),
         });
         Self::from_namespace(Arc::new_cyclic(|namespace| {
             let root = Self::new_mount(
@@ -1985,6 +2043,11 @@ impl Vfs {
         self.ns.core.unregister_loop_autoclear(dev_key);
     }
 
+    /// 返回当前 VFS 共享的 `inotify` 事件分发中心。
+    pub fn inotify_hub(&self) -> &Arc<InotifyHub> {
+        &self.ns.core.inotify
+    }
+
     fn umount_by_id(&self, id: MountId) -> Result<(), FsError> {
         let core = &self.ns.core;
         let (pos, mount) = {
@@ -2004,7 +2067,8 @@ impl Vfs {
         };
 
         let mut reaped_root = false;
-        let result = if core.active_fs_mounts.lock().get(&mount.fs_key) == Some(&1) {
+        let is_last_mount = core.active_fs_mounts.lock().get(&mount.fs_key) == Some(&1);
+        let result = if is_last_mount {
             core.reap_pending_locked(Some(mount.fs_key))?;
             let key = (mount.fs_key, mount.root_ino);
             let last_orphan_ref = mount.pins_root
@@ -2017,6 +2081,7 @@ impl Vfs {
                 // Ext4 拒绝在尚有孤儿 inode 时卸载。此处仅剩绑定根本身持有引用。
                 mount.fs.reap_unlinked(mount.root_ino)?;
                 core.open_inodes.lock().remove(&key);
+                core.inotify.notify(key, IN_DELETE_SELF, 0, "", false);
                 reaped_root = true;
             }
             mount.fs.unmount()
@@ -2031,6 +2096,9 @@ impl Vfs {
             core.pending_unmounts
                 .lock()
                 .insert(mount.fs_key, mount.fs.clone());
+        }
+        if is_last_mount && result.is_ok() {
+            core.inotify.notify_unmount(mount.fs_key);
         }
         // 若根 inode 已回收，即使最后的后端卸载报错也不能保留失效的挂载点。
         self.ns.mounts.write().remove(pos);
@@ -2187,6 +2255,7 @@ impl Vfs {
         if !path_only {
             resolved.mount.fs.on_open(resolved.meta.ino, flags)?;
         }
+        let mut truncated_existing = false;
         if flags.contains(OpenFlags::TRUNC)
             && writable
             && resolved.meta.kind == NodeKind::RegularFile
@@ -2198,10 +2267,48 @@ impl Vfs {
                     resolved.meta.kind,
                     creds,
                 )?;
+                truncated_existing = true;
             }
         }
+        if created
+            && let Some(parent_ino) = resolved.parent_ino
+            && let Some(name) = leaf_name_from_path(&resolved.abs_path)
+        {
+            self.ns.core.inotify.notify(
+                (resolved.mount.fs_key, parent_ino),
+                IN_CREATE,
+                0,
+                name,
+                false,
+            );
+        }
 
-        Ok(self.finish_open(resolved, flags))
+        let desc = self.finish_open(resolved, flags);
+        if truncated_existing {
+            desc.notify_modify();
+        }
+        Ok(desc)
+    }
+
+    /// 专供 `truncate(2)` 使用：按写权限打开目标但不触发 `IN_OPEN`/`IN_CLOSE_WRITE`，
+    /// 后续 `node.truncate(...)` 仅发出 `IN_MODIFY`，与 Linux 语义一致。
+    pub fn open_for_truncate_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        creds: &FsCreds,
+    ) -> Result<Arc<OpenFileDescription>, FsError> {
+        let cwd = cwd.into();
+        let _op = self.lock_paths([cwd]);
+        let resolved = self.resolve_existing(cwd, path, true, creds)?;
+        if resolved.meta.kind == NodeKind::Directory {
+            return Err(FsError::IsADirectory);
+        }
+        if resolved.meta.kind.writes_filesystem_data() {
+            resolved.mount.check_writable()?;
+        }
+        creds.check_access(&resolved.meta, MAY_WRITE)?;
+        Ok(self.finish_open_with_silent(resolved, OpenFlags::WRONLY, true))
     }
 
     pub fn open_exec_as<'a>(
@@ -2221,15 +2328,40 @@ impl Vfs {
     }
 
     fn finish_open(&self, resolved: ResolvedNode, flags: OpenFlags) -> Arc<OpenFileDescription> {
+        self.finish_open_with_silent(resolved, flags, false)
+    }
+
+    fn finish_open_with_silent(
+        &self,
+        resolved: ResolvedNode,
+        flags: OpenFlags,
+        silent_inotify: bool,
+    ) -> Arc<OpenFileDescription> {
         self.ns
             .core
             .acquire_open_inode(resolved.mount.fs_key, resolved.meta.ino);
+        let parent_entry = resolved
+            .parent_ino
+            .and_then(|p| leaf_name_from_path(&resolved.abs_path).map(|n| (p, n.to_string())));
+        if !silent_inotify && !flags.contains(OpenFlags::PATH) {
+            let parent_ref = parent_entry.as_ref().map(|(p, n)| (*p, n.as_str()));
+            self.ns.core.notify_inode_and_parent(
+                resolved.mount.fs_key,
+                resolved.meta.ino,
+                parent_ref,
+                IN_OPEN,
+                0,
+                resolved.meta.kind == NodeKind::Directory,
+            );
+        }
         Arc::new(OpenFileDescription::new(
             resolved.mount,
             resolved.meta.ino,
             resolved.meta.kind,
             flags,
             resolved.abs_path,
+            parent_entry,
+            silent_inotify,
             &self.ns.core,
         ))
     }
@@ -2330,7 +2462,19 @@ impl Vfs {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
         let node = self.resolve_existing(cwd, path, follow, creds)?;
-        node.mount.set_times_as(node.meta.ino, times, creds)
+        node.mount.set_times_as(node.meta.ino, times, creds)?;
+        let parent = node
+            .parent_ino
+            .and_then(|p| leaf_name_from_path(&node.abs_path).map(|n| (p, n)));
+        self.ns.core.notify_inode_and_parent(
+            node.mount.fs_key,
+            node.meta.ino,
+            parent,
+            IN_ATTRIB,
+            0,
+            node.meta.kind == NodeKind::Directory,
+        );
+        Ok(())
     }
 
     pub fn set_mode<'a>(
@@ -2358,7 +2502,19 @@ impl Vfs {
         if node.meta.kind == NodeKind::Symlink {
             return Err(FsError::Unsupported);
         }
-        node.mount.fs.set_mode(node.meta.ino, mode & 0o7777)
+        node.mount.fs.set_mode(node.meta.ino, mode & 0o7777)?;
+        let parent = node
+            .parent_ino
+            .and_then(|p| leaf_name_from_path(&node.abs_path).map(|n| (p, n)));
+        self.ns.core.notify_inode_and_parent(
+            node.mount.fs_key,
+            node.meta.ino,
+            parent,
+            IN_ATTRIB,
+            0,
+            node.meta.kind == NodeKind::Directory,
+        );
+        Ok(())
     }
 
     pub fn set_owner<'a>(
@@ -2385,7 +2541,19 @@ impl Vfs {
         let _op = self.lock_paths([cwd]);
         let node = self.resolve_existing(cwd, path, follow, creds)?;
         node.mount.check_writable()?;
-        node.mount.fs.set_owner_as(node.meta.ino, uid, gid, creds)
+        node.mount.fs.set_owner_as(node.meta.ino, uid, gid, creds)?;
+        let parent = node
+            .parent_ino
+            .and_then(|p| leaf_name_from_path(&node.abs_path).map(|n| (p, n)));
+        self.ns.core.notify_inode_and_parent(
+            node.mount.fs_key,
+            node.meta.ino,
+            parent,
+            IN_ATTRIB,
+            0,
+            node.meta.kind == NodeKind::Directory,
+        );
+        Ok(())
     }
 
     pub fn init_owner<'a>(
@@ -2499,7 +2667,15 @@ impl Vfs {
                 .fs
                 .create_special(parent.meta.ino, &name, kind, child_mode)?
         };
-        init_child_owner(&parent.mount, meta, creds.uid, child_gid)
+        let meta = init_child_owner(&parent.mount, meta, creds.uid, child_gid)?;
+        self.ns.core.inotify.notify(
+            (parent.mount.fs_key, parent.meta.ino),
+            IN_CREATE,
+            0,
+            &name,
+            kind == NodeKind::Directory,
+        );
+        Ok(meta)
     }
 
     pub fn mkdir<'a>(
@@ -2532,7 +2708,15 @@ impl Vfs {
             .mount
             .fs
             .create_dir(parent.meta.ino, &name, child_mode)?;
-        init_child_owner(&parent.mount, meta, creds.uid, child_gid)
+        let meta = init_child_owner(&parent.mount, meta, creds.uid, child_gid)?;
+        self.ns.core.inotify.notify(
+            (parent.mount.fs_key, parent.meta.ino),
+            IN_CREATE,
+            0,
+            &name,
+            true,
+        );
+        Ok(meta)
     }
 
     pub fn symlink<'a>(
@@ -2568,7 +2752,15 @@ impl Vfs {
             .mount
             .fs
             .create_symlink(parent.meta.ino, &name, target)?;
-        init_child_owner(&parent.mount, meta, creds.uid, child_gid)
+        let meta = init_child_owner(&parent.mount, meta, creds.uid, child_gid)?;
+        self.ns.core.inotify.notify(
+            (parent.mount.fs_key, parent.meta.ino),
+            IN_CREATE,
+            0,
+            &name,
+            false,
+        );
+        Ok(meta)
     }
 
     pub fn readlink<'a>(
@@ -2672,10 +2864,26 @@ impl Vfs {
         }
         new_parent.mount.check_writable()?;
         creds.check_access(&new_parent.meta, MAY_WRITE | MAY_EXEC)?;
-        new_parent
-            .mount
-            .fs
-            .hard_link(target.meta.ino, new_parent.meta.ino, &new_name)
+        let meta =
+            new_parent
+                .mount
+                .fs
+                .hard_link(target.meta.ino, new_parent.meta.ino, &new_name)?;
+        self.ns.core.inotify.notify(
+            (new_parent.mount.fs_key, new_parent.meta.ino),
+            IN_CREATE,
+            0,
+            &new_name,
+            false,
+        );
+        self.ns.core.inotify.notify(
+            (target.mount.fs_key, target.meta.ino),
+            IN_ATTRIB,
+            0,
+            "",
+            false,
+        );
+        Ok(meta)
     }
 
     pub fn unlink<'a>(&self, cwd: impl Into<PathBase<'a>>, path: &str) -> Result<(), FsError> {
@@ -2726,6 +2934,17 @@ impl Vfs {
             check_sticky(&parent.meta, &victim, creds)?;
         }
         let (ino, requires_reap) = parent.mount.fs.unlink(parent.meta.ino, &name)?;
+        self.ns.core.inotify.notify(
+            (parent.mount.fs_key, parent.meta.ino),
+            IN_DELETE,
+            0,
+            &name,
+            false,
+        );
+        self.ns
+            .core
+            .inotify
+            .notify((parent.mount.fs_key, ino), IN_ATTRIB, 0, "", false);
         self.ns.core.handle_unlinked_inode(
             parent.mount.fs_key,
             ino,
@@ -2765,6 +2984,13 @@ impl Vfs {
             check_sticky(&parent.meta, &victim, creds)?;
         }
         let (ino, requires_reap) = parent.mount.fs.rmdir(parent.meta.ino, &name)?;
+        self.ns.core.inotify.notify(
+            (parent.mount.fs_key, parent.meta.ino),
+            IN_DELETE,
+            0,
+            &name,
+            true,
+        );
         self.ns.core.handle_unlinked_inode(
             parent.mount.fs_key,
             ino,
@@ -2910,13 +3136,40 @@ impl Vfs {
             new_parent.meta.ino,
             &new_name,
         )?;
+        let fs_key = old_parent.mount.fs_key;
+        let same_inode = new_meta
+            .as_ref()
+            .is_some_and(|meta| meta.ino == old_meta.ino);
+        if !same_inode {
+            let is_dir = old_meta.kind == NodeKind::Directory;
+            let cookie = self.ns.core.inotify.alloc_cookie();
+            self.ns.core.inotify.notify(
+                (fs_key, old_parent.meta.ino),
+                IN_MOVED_FROM,
+                cookie,
+                &old_name,
+                is_dir,
+            );
+            self.ns.core.inotify.notify(
+                (fs_key, new_parent.meta.ino),
+                IN_MOVED_TO,
+                cookie,
+                &new_name,
+                is_dir,
+            );
+            self.ns
+                .core
+                .inotify
+                .notify((fs_key, old_meta.ino), IN_MOVE_SELF, 0, "", is_dir);
+        }
         if let Some((ino, requires_reap)) = replaced {
-            self.ns.core.handle_unlinked_inode(
-                old_parent.mount.fs_key,
-                ino,
-                requires_reap,
-                &old_parent.mount.fs,
-            )?;
+            self.ns
+                .core
+                .inotify
+                .notify((fs_key, ino), IN_ATTRIB, 0, "", false);
+            self.ns
+                .core
+                .handle_unlinked_inode(fs_key, ino, requires_reap, &old_parent.mount.fs)?;
         }
         Ok(())
     }
@@ -3251,6 +3504,19 @@ impl Vfs {
             return Err(FsError::NotADirectory);
         }
         Ok((parent, name.to_string()))
+    }
+}
+
+fn leaf_name_from_path(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = trimmed.rsplit('/').next()?;
+    if name.is_empty() || name == "." || name == ".." {
+        None
+    } else {
+        Some(name)
     }
 }
 

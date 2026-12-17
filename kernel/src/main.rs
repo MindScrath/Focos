@@ -152,6 +152,10 @@ impl ProcStateProvider for KernelProcProvider {
         process::runtime::pid_exe_magic_target(pid)
     }
 
+    fn pid_fdinfo(&self, pid: Option<u64>, fd: usize) -> Result<String, focos_kernel::fs::FsError> {
+        process::runtime::pid_fdinfo(pid, fd)
+    }
+
     fn pid_id_map_read(
         &self,
         pid: Option<u64>,
