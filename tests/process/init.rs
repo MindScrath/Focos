@@ -14763,6 +14763,33 @@ fn check_cgroupfs() {
         ),
         0
     );
+    // 在原空间打开迁移文件。观察根删除后，fork 仍继承原来的相对路径。
+    let holder = fork();
+    if holder == 0 {
+        let dir = c"/tmp/cg2/deleted".as_ptr() as usize;
+        assert_eq!(call(NR_MKDIRAT, AT_FDCWD, dir, 0o755), 0);
+        let fd = call(
+            NR_OPENAT,
+            AT_FDCWD,
+            c"/tmp/cg2/cgroup.procs".as_ptr() as usize,
+            O_WRONLY,
+        );
+        assert!(fd >= 0);
+        write_text(c"/tmp/cg2/deleted/cgroup.procs", b"0\n");
+        assert_eq!(call(97, 0x0200_0000, 0, 0), 0);
+        assert_eq!(write(fd as usize, b"0\n"), 2);
+        assert_eq!(call(NR_CLOSE, fd as usize, 0, 0), 0);
+        assert_eq!(call(NR_UNLINKAT, AT_FDCWD, dir, AT_REMOVEDIR), 0);
+        let inherited = fork();
+        if inherited == 0 {
+            let n = read_text(c"/proc/self/cgroup", &mut buf);
+            assert_eq!(&buf[..n], b"0::/..\n");
+            exit(0);
+        }
+        assert_eq!(wait(inherited), 0);
+        exit(0);
+    }
+    assert_eq!(wait(holder), 0);
     assert_eq!(call(NR_UMOUNT2, c"/tmp/cg2".as_ptr() as usize, 0, 0), 0);
     assert_eq!(
         call(

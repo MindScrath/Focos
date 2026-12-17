@@ -2122,6 +2122,48 @@ fn inotify_tracks_create_modify_rename_delete_oneshot_and_unmount() {
 }
 
 #[test]
+fn cgroup_namespace_root_survives_removal_and_releases_last_reference() {
+    use crate::fs::{CgroupFs, CgroupHierarchy};
+    let hierarchy = Arc::new(CgroupHierarchy::default());
+    hierarchy.try_register_process(1, None).unwrap();
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mkdir("/", "/cg", 0o755).unwrap();
+    vfs.mount("/cg", CgroupFs::new(hierarchy.clone())).unwrap();
+    let move_to = |path: &str| {
+        let file = vfs.open("/", path, OpenFlags::WRONLY, 0).unwrap();
+        assert_eq!(file.write(b"1").unwrap(), 1);
+    };
+    vfs.mkdir("/", "/cg/a", 0o755).unwrap();
+    vfs.mkdir("/", "/cg/a/b", 0o755).unwrap();
+    move_to("/cg/a/b/cgroup.procs");
+    let root = hierarchy.namespace_root(1);
+    let inherited = root.clone();
+    let weak = Arc::downgrade(&root);
+    drop(root);
+    move_to("/cg/cgroup.procs");
+    vfs.rmdir("/", "/cg/a/b").unwrap();
+    vfs.rmdir("/", "/cg/a").unwrap();
+    assert_eq!(hierarchy.relative_path(1, &inherited), "/../..");
+    // 删除次数超过存活节点上限，同名目录不能与旧观察根混淆。
+    for _ in 0..1024 {
+        vfs.mkdir("/", "/cg/a", 0o755).unwrap();
+        move_to("/cg/a/cgroup.procs");
+        let temporary = hierarchy.namespace_root(1);
+        let probe = Arc::downgrade(&temporary);
+        assert_eq!(hierarchy.relative_path(1, &inherited), "/../../a");
+        move_to("/cg/cgroup.procs");
+        vfs.rmdir("/", "/cg/a").unwrap();
+        assert_eq!(hierarchy.relative_path(1, &temporary), "/..");
+        drop(temporary);
+        assert!(probe.upgrade().is_none());
+        assert_eq!(hierarchy.cgroup_count(), 1);
+    }
+    drop(inherited);
+    assert!(weak.upgrade().is_none());
+    vfs.umount("/cg").unwrap();
+}
+
+#[test]
 fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
     use crate::fs::{CGROUP2_SUPER_MAGIC, CgroupFs, CgroupHierarchy};
     use alloc::string::String;
@@ -2254,15 +2296,15 @@ fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
 
     hierarchy.unregister_process(2);
     assert_eq!(read_str("/cgroup/child/memory.current"), "0\n");
-    let removed_root = hierarchy.process_node(1);
+    let removed_root = hierarchy.namespace_root(1);
     write_str("/cgroup/cgroup.procs", "1\n");
     assert_eq!(hierarchy.path_of_process(1), "/");
     vfs.rmdir("/", "/cgroup/child").unwrap();
     // 命名空间根子组被 rmdir 后，relative_path 仍应回溯为 /.. 而不是拼出 //other。
-    assert_eq!(hierarchy.relative_path(1, removed_root), "/..");
+    assert_eq!(hierarchy.relative_path(1, &removed_root), "/..");
     vfs.mkdir("/", "/cgroup/other", 0o755).unwrap();
     write_str("/cgroup/other/cgroup.procs", "1\n");
-    assert_eq!(hierarchy.relative_path(1, removed_root), "/../other");
+    assert_eq!(hierarchy.relative_path(1, &removed_root), "/../other");
     write_str("/cgroup/cgroup.procs", "1\n");
     vfs.rmdir("/", "/cgroup/other").unwrap();
     vfs.umount("/cgroup").unwrap();

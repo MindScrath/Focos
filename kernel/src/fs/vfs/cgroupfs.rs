@@ -135,8 +135,6 @@ impl CgroupNode {
 struct HierarchyInner {
     next_ino: u64,
     nodes: BTreeMap<u64, CgroupNode>,
-    /// 记录已被 `rmdir` 删除的节点的父节点，以便被用作 `cgroup_root` 的已删节点仍可回溯至根。
-    removed_parents: BTreeMap<u64, u64>,
     proc_to_node: BTreeMap<usize, u64>,
     proc_threads: BTreeMap<usize, usize>,
     proc_memory: BTreeMap<usize, u64>,
@@ -149,7 +147,6 @@ impl HierarchyInner {
         Self {
             next_ino: ROOT_DIR_INO + 1,
             nodes,
-            removed_parents: BTreeMap::new(),
             proc_to_node: BTreeMap::new(),
             proc_threads: BTreeMap::new(),
             proc_memory: BTreeMap::new(),
@@ -162,28 +159,6 @@ impl HierarchyInner {
             out.push(dir_ino);
             let Some(p) = node.parent else { break };
             dir_ino = p;
-        }
-        out
-    }
-
-    fn ancestors_with_removed(&self, mut dir_ino: u64) -> Vec<u64> {
-        let mut out = Vec::new();
-        let mut guard = 0usize;
-        while guard <= MAX_CGROUP_NODES + 2 {
-            guard += 1;
-            if let Some(node) = self.nodes.get(&dir_ino) {
-                out.push(dir_ino);
-                let Some(p) = node.parent else { break };
-                dir_ino = p;
-            } else if let Some(&p) = self.removed_parents.get(&dir_ino) {
-                out.push(dir_ino);
-                dir_ino = p;
-            } else {
-                break;
-            }
-        }
-        if out.is_empty() {
-            out.push(ROOT_DIR_INO);
         }
         out
     }
@@ -516,16 +491,19 @@ impl CgroupHierarchy {
         }
     }
 
-    pub fn process_node(&self, tgid: usize) -> u64 {
-        self.inner
-            .lock()
+    /// 控制组不能改挂父节点，inode 不复用。创建命名空间时保存从观察根到层级根的
+    /// inode 链，继承者共享快照，最后一个持有者退出后释放。删除目录无需保留全局记录。
+    pub fn namespace_root(&self, tgid: usize) -> Arc<[u64]> {
+        let inner = self.inner.lock();
+        let root = inner
             .proc_to_node
             .get(&tgid)
             .copied()
-            .unwrap_or(ROOT_DIR_INO)
+            .unwrap_or(ROOT_DIR_INO);
+        inner.ancestors(root).into()
     }
 
-    pub fn relative_path(&self, tgid: usize, root: u64) -> String {
+    pub fn relative_path(&self, tgid: usize, root: &[u64]) -> String {
         let inner = self.inner.lock();
         let target = inner
             .proc_to_node
@@ -533,13 +511,15 @@ impl CgroupHierarchy {
             .copied()
             .filter(|ino| inner.nodes.contains_key(ino))
             .unwrap_or(ROOT_DIR_INO);
-        let mut src = inner.ancestors_with_removed(root);
-        let mut dst = inner.ancestors_with_removed(target);
-        while !src.is_empty() && src.last() == dst.last() {
-            src.pop();
-            dst.pop();
-        }
-        let mut parts = vec![".."; src.len()];
+        let mut dst = inner.ancestors(target);
+        let common = root
+            .iter()
+            .rev()
+            .zip(dst.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        dst.truncate(dst.len() - common);
+        let mut parts = vec![".."; root.len() - common];
         for id in dst.into_iter().rev() {
             if id != ROOT_DIR_INO
                 && let Some(node) = inner.nodes.get(&id)
@@ -1169,7 +1149,6 @@ impl Filesystem for CgroupFs {
             return Err(FsError::Busy);
         }
         let removed = inner.nodes.remove(&child_ino).ok_or(FsError::NotFound)?;
-        inner.removed_parents.insert(child_ino, parent_ino);
         if let Some(p) = inner.nodes.get_mut(&parent_ino) {
             p.children.remove(name);
             // 将已删除空子组的历史 CPU 用量归并到父组，防止父组与根组 cpu.stat 倒退。

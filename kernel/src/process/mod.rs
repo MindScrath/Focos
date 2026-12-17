@@ -989,7 +989,7 @@ struct Task {
     did_exec: bool,
     exit_signal: usize,
     files: Rc<ProcessFiles>,
-    cgroup_root: Option<u64>,
+    cgroup_root: Option<Arc<[u64]>>,
     mount_ns: Arc<MountNamespace>,
     pid_ns: Rc<PidNamespace>,
     pid_ns_for_children: Rc<PidNamespace>,
@@ -1111,9 +1111,13 @@ impl Task {
         target_uid_triple == [my_uid; 3] && target_gid_triple == [my_gid; 3]
     }
 
+    fn cgroup_root_id(&self) -> Option<u64> {
+        self.cgroup_root.as_deref()?.first().copied()
+    }
+
     pub(super) fn opener_creds(&self) -> OpenerCreds {
         OpenerCreds {
-            cgroup_root: self.cgroup_root,
+            cgroup_root: self.cgroup_root_id(),
             fs: self.fs_creds(),
             euid: self.creds.euid,
             egid: self.creds.egid,
@@ -2228,9 +2232,9 @@ impl Scheduler {
         }
         let child = Task {
             cgroup_root: if flags & abi::CLONE_NEWCGROUP != 0 {
-                Some(runtime::cgroup_hierarchy().process_node(task.tgid))
+                Some(runtime::cgroup_hierarchy().namespace_root(task.tgid))
             } else {
-                task.cgroup_root
+                task.cgroup_root.clone()
             },
             pid,
             tgid: if thread { task.tgid } else { pid },

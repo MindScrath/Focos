@@ -766,8 +766,10 @@ impl CgroupTaskBridge for RuntimeCgroupBridge {
     }
 
     fn opener_root(&self) -> Option<u64> {
-        with_active_proc_view_opener(|_, caller, o| o.map_or(caller.cgroup_root, |c| c.cgroup_root))
-            .flatten()
+        with_active_proc_view_opener(|_, caller, o| {
+            o.map_or_else(|| caller.cgroup_root_id(), |c| c.cgroup_root)
+        })
+        .flatten()
     }
     fn current_fs_creds(&self) -> Option<(crate::fs::FsCreds, bool)> {
         with_active_proc_view_opener(|_, caller, opener| match opener {
@@ -830,8 +832,8 @@ pub fn pid_cgroup_path(pid: Option<u64>) -> Result<String, FsError> {
     };
     let h = cgroup_hierarchy();
     Ok(
-        match with_active_proc_view(|_, caller| caller.cgroup_root).flatten() {
-            Some(root) => h.relative_path(tgid, root),
+        match with_active_proc_view(|_, caller| caller.cgroup_root.clone()).flatten() {
+            Some(root) => h.relative_path(tgid, &root),
             None => h.path_of_process(tgid),
         },
     )

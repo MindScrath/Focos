@@ -528,7 +528,7 @@ impl Scheduler {
                     task.creds.securebits = 0;
                 }
                 if a & abi::CLONE_NEWCGROUP != 0 {
-                    task.cgroup_root = Some(runtime::cgroup_hierarchy().process_node(task.tgid));
+                    task.cgroup_root = Some(runtime::cgroup_hierarchy().namespace_root(task.tgid));
                 }
                 if let Some(pid_ns) = next_pid_ns {
                     task.pid_ns_for_children = pid_ns;
