@@ -14111,12 +14111,26 @@ fn check_pidns() {
     const CLONE_NEWPID: usize = 0x2000_0000;
     const SIGCHLD: usize = 17;
 
-    // 1. 参数与权限边界：CLONE_NEWPID | CLONE_THREAD -> -EINVAL(-22)；非 root -> -EPERM(-1)。
+    // 1. 参数与权限边界：CLONE_NEWPID | CLONE_THREAD / CLONE_SIGHAND -> -EINVAL(-22)；非 root -> -EPERM(-1)。
     assert_eq!(
         syscall(
             NR_CLONE,
             [
                 CLONE_NEWPID | CLONE_VM | CLONE_SIGHAND | CLONE_THREAD,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+        ),
+        -22
+    );
+    assert_eq!(
+        syscall(
+            NR_CLONE,
+            [
+                CLONE_NEWPID | CLONE_VM | CLONE_SIGHAND | SIGCHLD,
                 0,
                 0,
                 0,

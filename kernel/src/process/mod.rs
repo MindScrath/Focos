@@ -1904,7 +1904,7 @@ impl Scheduler {
                 | DETACHED)
             != 0
             || (new_mount_ns || new_user_ns) && flags & abi::CLONE_FS != 0
-            || new_pid_ns && thread
+            || new_pid_ns && (thread || sighand)
             || new_user_ns && (thread || sighand)
             || new_ipc_ns && flags & SYSVSEM != 0
             || sighand && !vm
@@ -1921,7 +1921,7 @@ impl Scheduler {
         {
             return Err(EPERM);
         }
-        if unshared_pid_ns && (new_pid_ns || thread) {
+        if unshared_pid_ns && (new_pid_ns || thread || sighand) {
             return Err(EINVAL);
         }
         let child_pid_ns = if new_pid_ns {
@@ -2582,6 +2582,13 @@ impl Scheduler {
         for id in [pid, group, session] {
             if id != 0 && !self.is_pid_referenced(id, active) {
                 ns.unregister_global(id);
+                for t in self.live() {
+                    t.pid_ns.unregister_global(id);
+                    t.pid_ns_for_children.unregister_global(id);
+                }
+                for z in &self.zombies {
+                    z.pid_ns.unregister_global(id);
+                }
             }
         }
     }
