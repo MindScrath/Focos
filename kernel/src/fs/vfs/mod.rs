@@ -2,6 +2,7 @@
 //!
 //! 架构无关，不依赖具体硬件、页表或架构条件编译。
 
+pub mod cgroupfs;
 pub mod ext4_adapter;
 pub mod fat32_adapter;
 pub mod fd;
@@ -23,6 +24,10 @@ use spin::{Mutex, MutexGuard, RwLock};
 use crate::block::SharedBlockDevice;
 use crate::fs::error::FsError;
 use crate::fs::ext4::FsClock;
+pub use cgroupfs::{
+    CGROUP2_SUPER_MAGIC, CTRL_ALL, CTRL_CPU, CTRL_MEMORY, CTRL_PIDS, CgroupFs, CgroupHierarchy,
+    CgroupTaskBridge,
+};
 pub use ext4_adapter::Ext4Filesystem;
 pub use fat32_adapter::Fat32Filesystem;
 pub use fd::{FdTable, OpenFileDescription};

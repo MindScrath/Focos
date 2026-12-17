@@ -2742,7 +2742,47 @@ impl Scheduler {
             nr::BRK => {
                 let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
+                    let cg_owner = mem.cgroup_owner_tgid();
+                    let old_brk = mem.brk(0, task.creds.euid == 0);
+                    let old_end = old_brk.saturating_add(4095) & !4095;
+                    let new_end = a.saturating_add(4095) & !4095;
+                    let charge = if a > old_brk && new_end > old_end {
+                        new_end - old_end
+                    } else {
+                        0
+                    };
+                    if charge > i64::MAX as usize {
+                        return Ok(Action::Return(old_brk));
+                    }
+                    if charge > 0
+                        && super::runtime::cgroup_hierarchy()
+                            .try_charge_memory(cg_owner, charge as i64)
+                            .is_err()
+                    {
+                        return Ok(Action::Return(old_brk));
+                    }
                     let res = mem.brk(a, task.creds.euid == 0);
+                    if charge > 0 && res <= old_brk {
+                        let _ = super::runtime::cgroup_hierarchy()
+                            .try_charge_memory(cg_owner, -(charge as i64));
+                    } else if res > old_brk {
+                        let res_end = res.saturating_add(4095) & !4095;
+                        if res_end > old_end {
+                            mem.record_cgroup_charged(old_end..res_end);
+                        }
+                        if charge > 0 && new_end > res_end {
+                            let excess = new_end - res_end;
+                            let _ = super::runtime::cgroup_hierarchy()
+                                .try_charge_memory(cg_owner, -(excess as i64));
+                        }
+                    } else if res < old_brk {
+                        let res_end = res.saturating_add(4095) & !4095;
+                        let freed = mem.take_cgroup_charged_in(res_end..old_end);
+                        if freed > 0 {
+                            let _ = super::runtime::cgroup_hierarchy()
+                                .try_charge_memory(cg_owner, -(freed as i64));
+                        }
+                    }
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
@@ -2750,11 +2790,23 @@ impl Scheduler {
                 result
             }
             nr::MUNMAP => {
-                let detached = {
+                let (detached, uncharge, cg_owner) = {
                     let mut mem = task.memory.borrow_mut();
+                    let cg_owner = mem.cgroup_owner_tgid();
                     mem.munmap(a, b)?;
-                    mem.take_detached_shm()
+                    let uncharge = if b > 0 {
+                        let start = a & !4095;
+                        let len = b.saturating_add(4095) & !4095;
+                        mem.take_cgroup_charged_in(start..start.saturating_add(len))
+                    } else {
+                        0
+                    };
+                    (mem.take_detached_shm(), uncharge, cg_owner)
                 };
+                if uncharge > 0 && cg_owner != 0 {
+                    let _ = super::runtime::cgroup_hierarchy()
+                        .try_charge_memory(cg_owner, -(uncharge as i64));
+                }
                 super::shm::ShmTable::release_detached(&detached, task.tgid);
                 let _ = task.files.mappings.reap();
                 0
@@ -2762,8 +2814,17 @@ impl Scheduler {
             nr::MREMAP => {
                 let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
-                    let res =
-                        mem.mremap(&task.files.mappings, [a, b, c, d, e], task.creds.euid == 0);
+                    let cg_owner = mem.cgroup_owner_tgid();
+                    let res = mem.mremap(
+                        &task.files.mappings,
+                        [a, b, c, d, e],
+                        task.creds.euid == 0,
+                        |delta| {
+                            super::runtime::cgroup_hierarchy()
+                                .try_charge_memory(cg_owner, delta)
+                                .map_err(|_| ENOMEM)
+                        },
+                    );
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
@@ -3005,7 +3066,9 @@ impl Scheduler {
                 program.memory.set_stack_limit(task.stack_limit.clone());
                 program.memory.set_rlimits(task.rlimits.clone());
                 program.memory.set_privileged(program.creds.euid == 0);
+                program.memory.set_cgroup_owner_tgid(task.tgid);
                 self.end_peers(task.tgid);
+                super::runtime::cgroup_hierarchy().reset_process_threads(task.tgid);
                 self.release_thread_words(task);
                 if task.pid != task.tgid {
                     task.pid_ns.unregister_global(task.pid);
@@ -3019,6 +3082,15 @@ impl Scheduler {
                         &mut task.memory.borrow_mut(),
                         task.tgid,
                     );
+                } else if task.memory.borrow().cgroup_owner_tgid() == task.tgid
+                    && let Some(other) = self
+                        .live()
+                        .find(|t| t.tgid != task.tgid && Rc::ptr_eq(&t.memory, &task.memory))
+                {
+                    let other_tgid = other.tgid;
+                    task.memory.borrow().set_cgroup_owner_tgid(other_tgid);
+                    super::runtime::cgroup_hierarchy()
+                        .transfer_process_memory(task.tgid, other_tgid);
                 }
                 task.memory = Rc::new(RefCell::new(program.memory));
                 let _ = task.files.mappings.reap();
@@ -3062,11 +3134,17 @@ impl Scheduler {
                 };
                 let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
+                    let cg_owner = mem.cgroup_owner_tgid();
                     let res = mem.mmap(
                         &task.files.mappings,
                         file.as_ref(),
                         args,
                         task.creds.euid == 0,
+                        |delta| {
+                            super::runtime::cgroup_hierarchy()
+                                .try_charge_memory(cg_owner, delta)
+                                .map_err(FsError::to_errno)
+                        },
                     );
                     let detached = mem.take_detached_shm();
                     (res, detached)
@@ -5779,13 +5857,20 @@ fn mount_fs(
         .map_err(FsError::to_errno);
     }
 
-    if source_ptr == 0 || fstype_ptr == 0 {
+    if fstype_ptr == 0 {
         return Err(EINVAL);
     }
     let (source_raw, fstype, data) = {
         let mem = task.memory.borrow();
         let fstype = mem.string(fstype_ptr, 256)?;
-        let source = mem.string(source_ptr, 4096)?;
+        if source_ptr == 0 && fstype != "cgroup2" {
+            return Err(EINVAL);
+        }
+        let source = if source_ptr == 0 {
+            alloc::string::String::new()
+        } else {
+            mem.string(source_ptr, 4096)?
+        };
         let data = if data_ptr == 0 {
             alloc::string::String::new()
         } else {
@@ -5799,15 +5884,26 @@ fn mount_fs(
     }
     if !matches!(
         fstype.as_str(),
-        "vfat" | "fat32" | "msdos" | "ext4" | "tmpfs"
+        "vfat" | "fat32" | "msdos" | "ext4" | "tmpfs" | "cgroup2"
     ) {
         return Err(ENODEV);
     }
-    if fstype != "tmpfs" && source_raw.is_empty() {
+    if !matches!(fstype.as_str(), "tmpfs" | "cgroup2") && source_raw.is_empty() {
         return Err(ENOENT);
     }
     let target = task.path(-100isize as usize, &target_raw)?;
     let clock = vfs.clock();
+    if fstype == "cgroup2" {
+        return vfs.mount_existing_with_flags_as(
+            target.base(),
+            &target.name,
+            None,
+            want_ro,
+            nosuid,
+            || Ok(crate::fs::CgroupFs::new(super::runtime::cgroup_hierarchy())),
+            &creds,
+        );
+    }
     if fstype == "tmpfs" {
         static NEXT_TMPFS_DEV: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(20);

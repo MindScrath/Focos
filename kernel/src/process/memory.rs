@@ -234,6 +234,19 @@ pub struct Memory {
     membarrier_state: Cell<u32>,
     shm_attachments: Vec<ShmAttachment>,
     detached_shm: Vec<(Rc<super::shm::ShmTable>, i32)>,
+    cgroup_owner_tgid: Cell<usize>,
+    cgroup_charged: RefCell<Vec<Range<usize>>>,
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        let owner = self.cgroup_owner_tgid.get();
+        let total = self.take_all_cgroup_charged();
+        if owner != 0 && total > 0 {
+            let _ = super::runtime::cgroup_hierarchy()
+                .try_charge_memory(owner, -(total.min(i64::MAX as usize) as i64));
+        }
+    }
 }
 
 impl Memory {
@@ -259,7 +272,30 @@ impl Memory {
             stack_limit: Rc::new(Cell::new([STACK_CAPACITY; 2])),
             shm_attachments: Vec::new(),
             detached_shm: Vec::new(),
+            cgroup_owner_tgid: Cell::new(0),
+            cgroup_charged: RefCell::new(Vec::new()),
         })
+    }
+
+    pub fn set_cgroup_owner_tgid(&self, tgid: usize) {
+        self.cgroup_owner_tgid.set(tgid);
+    }
+
+    pub fn cgroup_owner_tgid(&self) -> usize {
+        self.cgroup_owner_tgid.get()
+    }
+
+    pub fn clear_cgroup_charged(&self) {
+        self.cgroup_charged.borrow_mut().clear();
+    }
+
+    fn take_all_cgroup_charged(&self) -> usize {
+        self.cgroup_charged
+            .borrow_mut()
+            .drain(..)
+            .fold(0usize, |acc, r| {
+                acc.saturating_add(r.end.saturating_sub(r.start))
+            })
     }
 
     pub fn set_stack_limit(&mut self, limit: Rc<Cell<[usize; 2]>>) {
@@ -1516,7 +1552,20 @@ impl Memory {
             if tail_start < old_start && self.lazy_anon.borrow_mut().try_reserve(1).is_err() {
                 return false;
             }
+            let cg_owner = self.cgroup_owner_tgid.get();
+            if cg_owner != 0
+                && grow_bytes > 0
+                && super::runtime::cgroup_hierarchy()
+                    .try_charge_memory(cg_owner, grow_bytes as i64)
+                    .is_err()
+            {
+                return false;
+            }
             let Ok(frame) = PageFrame::zeroed() else {
+                if cg_owner != 0 && grow_bytes > 0 {
+                    let _ = super::runtime::cgroup_hierarchy()
+                        .try_charge_memory(cg_owner, -(grow_bytes as i64));
+                }
                 return false;
             };
             if !self
@@ -1525,6 +1574,10 @@ impl Memory {
                 .map(vpn, frame.ppn(), frame.pte_flags(flags) | Flags::U)
             {
                 self.table.borrow_mut().prune_user_path(vpn);
+                if cg_owner != 0 && grow_bytes > 0 {
+                    let _ = super::runtime::cgroup_hierarchy()
+                        .try_charge_memory(cg_owner, -(grow_bytes as i64));
+                }
                 return false;
             }
             self.pages.borrow_mut().insert(
@@ -1553,6 +1606,7 @@ impl Memory {
                 Self::coalesce_anon_areas(&mut areas);
             }
             self.growsdown.borrow_mut()[idx].range.start = address;
+            self.record_cgroup_charged(address..old_start);
             self.apply_accounting_delta((0, 0, 0), (grow_bytes, data_delta, lock_delta));
             return true;
         }
@@ -1896,6 +1950,82 @@ impl Memory {
         core::mem::take(&mut self.detached_shm)
     }
 
+    pub fn cgroup_charged_in(&self, range: Range<usize>) -> usize {
+        let charged = self.cgroup_charged.borrow();
+        if range.start >= range.end || charged.is_empty() {
+            return 0;
+        }
+        let mut total = 0usize;
+        for r in charged.iter() {
+            let ov_start = r.start.max(range.start);
+            let ov_end = r.end.min(range.end);
+            if ov_start < ov_end {
+                total = total.saturating_add(ov_end - ov_start);
+            }
+        }
+        total
+    }
+
+    pub fn move_cgroup_charged(&self, old_range: Range<usize>, dst_start: usize) {
+        let mut charged = self.cgroup_charged.borrow_mut();
+        if old_range.start >= old_range.end || charged.is_empty() {
+            return;
+        }
+        let mut next = Vec::with_capacity(charged.len());
+        for r in charged.drain(..) {
+            let ov_start = r.start.max(old_range.start);
+            let ov_end = r.end.min(old_range.end);
+            if ov_start >= ov_end {
+                next.push(r);
+            } else {
+                if r.start < ov_start {
+                    next.push(r.start..ov_start);
+                }
+                let shifted_start = dst_start + (ov_start - old_range.start);
+                let shifted_end = dst_start + (ov_end - old_range.start);
+                next.push(shifted_start..shifted_end);
+                if ov_end < r.end {
+                    next.push(ov_end..r.end);
+                }
+            }
+        }
+        *charged = next;
+    }
+
+    pub fn record_cgroup_charged(&self, range: Range<usize>) {
+        if range.start >= range.end {
+            return;
+        }
+        let _ = self.take_cgroup_charged_in(range.clone());
+        self.cgroup_charged.borrow_mut().push(range);
+    }
+
+    pub fn take_cgroup_charged_in(&self, range: Range<usize>) -> usize {
+        let mut charged = self.cgroup_charged.borrow_mut();
+        if range.start >= range.end || charged.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        let mut next = Vec::with_capacity(charged.len());
+        for r in charged.drain(..) {
+            let ov_start = r.start.max(range.start);
+            let ov_end = r.end.min(range.end);
+            if ov_start >= ov_end {
+                next.push(r);
+            } else {
+                removed = removed.saturating_add(ov_end - ov_start);
+                if r.start < ov_start {
+                    next.push(r.start..ov_start);
+                }
+                if ov_end < r.end {
+                    next.push(ov_end..r.end);
+                }
+            }
+        }
+        *charged = next;
+        removed
+    }
+
     pub fn record_shm_attach(
         &mut self,
         start: usize,
@@ -2229,6 +2359,7 @@ impl Memory {
         file: Option<&Arc<OpenFileDescription>>,
         args: [usize; 6],
         privileged: bool,
+        mut try_charge_cgroup: impl FnMut(i64) -> Result<()>,
     ) -> Result<usize> {
         use super::abi::*;
         let [hint, len, prot, options, _, offset] = args;
@@ -2303,6 +2434,9 @@ impl Memory {
             }
         }
         let start = range.start;
+        let replaced_cg = self.cgroup_charged_in(range.clone());
+        let add_cg = if file.is_none() { range.len() } else { 0 };
+        let net_cg = (add_cg as i64).saturating_sub(replaced_cg as i64);
         let populate = options & MAP_POPULATE != 0 && options & MAP_NONBLOCK == 0;
         let eager = self.eager_lock(self.def_locked, flags)
             || (map_locked && !flags.is_empty())
@@ -2318,8 +2452,18 @@ impl Memory {
                 .try_reserve(2)
                 .map_err(|_| ENOMEM)?;
             self.sync_range(start, range.len(), true, false)?;
+            if net_cg > 0 {
+                try_charge_cgroup(net_cg)?;
+            }
             self.release(range.clone());
             self.prune_range(range.clone());
+            let _ = self.take_cgroup_charged_in(range.clone());
+            if add_cg > 0 {
+                self.record_cgroup_charged(range.clone());
+            }
+            if net_cg < 0 {
+                let _ = try_charge_cgroup(net_cg);
+            }
             self.insert_anon_area_reserved(AnonArea {
                 range: range.clone(),
                 flags,
@@ -2393,7 +2537,20 @@ impl Memory {
                 return Err(ENOMEM);
             }
         }
+        if net_cg > 0
+            && let Err(e) = try_charge_cgroup(net_cg)
+        {
+            self.prune_range(range);
+            return Err(e);
+        }
         self.release(range.clone());
+        let _ = self.take_cgroup_charged_in(range.clone());
+        if add_cg > 0 {
+            self.record_cgroup_charged(range.clone());
+        }
+        if net_cg < 0 {
+            let _ = try_charge_cgroup(net_cg);
+        }
         for (vpn, p) in staged {
             if !flags.is_empty() && p.frame.present() {
                 assert!(self.table.get_mut().map(
@@ -2916,6 +3073,7 @@ impl Memory {
         maps: &FileMappings,
         [old_addr, old_size, new_size, flags, new_addr]: [usize; 5],
         privileged: bool,
+        mut try_charge_cgroup: impl FnMut(i64) -> Result<()>,
     ) -> Result<usize> {
         const MREMAP_MAYMOVE: usize = 1;
         const MREMAP_FIXED: usize = 2;
@@ -2978,6 +3136,14 @@ impl Memory {
             is_stack: tail_is_stack,
         };
         let extra_bytes = new_len.saturating_sub(old_len);
+        let extra_charge = if matches!(tail_kind, TailKind::SharedFile { .. }) {
+            0
+        } else {
+            extra_bytes
+        };
+        if extra_charge > i64::MAX as usize {
+            return Err(ENOMEM);
+        }
         let fixed = flags & MREMAP_FIXED != 0;
         if !fixed && new_len <= old_len {
             if new_len < old_len {
@@ -2988,6 +3154,10 @@ impl Memory {
                 self.sync_range(old_addr + new_len, old_len - new_len, true, false)?;
                 self.release(old_addr + new_len..old_end);
                 self.prune_range(old_addr + new_len..old_end);
+                let freed = self.take_cgroup_charged_in(old_addr + new_len..old_end);
+                if freed > 0 {
+                    let _ = try_charge_cgroup(-(freed as i64));
+                }
             }
             return Ok(old_addr);
         }
@@ -3018,21 +3188,38 @@ impl Memory {
                 }
                 let range = old_end..old_addr + new_len;
                 let tail = tail_area(range.clone());
-                let frames = Self::prepare_remap_tail(maps, &tail, tail_kind)?;
-                if frames.is_empty() {
-                    self.lazy_anon
-                        .get_mut()
-                        .try_reserve(1)
-                        .map_err(|_| ENOMEM)?;
+                if extra_charge > 0 {
+                    try_charge_cgroup(extra_charge as i64)?;
+                }
+                let frames = match Self::prepare_remap_tail(maps, &tail, tail_kind) {
+                    Ok(frames) => frames,
+                    Err(e) => {
+                        if extra_charge > 0 {
+                            let _ = try_charge_cgroup(-(extra_charge as i64));
+                        }
+                        return Err(e);
+                    }
+                };
+                if frames.is_empty() && self.lazy_anon.get_mut().try_reserve(1).is_err() {
+                    if extra_charge > 0 {
+                        let _ = try_charge_cgroup(-(extra_charge as i64));
+                    }
+                    return Err(ENOMEM);
                 }
                 for &(vpn, _) in &frames {
                     if !self.table.get_mut().prepare_user_leaf(vpn) {
                         self.prune_range(old_end..vpn.start_addr().0 + PAGE_SIZE);
+                        if extra_charge > 0 {
+                            let _ = try_charge_cgroup(-(extra_charge as i64));
+                        }
                         return Err(ENOMEM);
                     }
                 }
                 if self.insert_remap_tail(tail, frames) {
                     crate::hal::sync_instruction_cache();
+                }
+                if extra_charge > 0 {
+                    self.record_cgroup_charged(range.clone());
                 }
                 if let Some(area) = self
                     .growsdown
@@ -3096,8 +3283,35 @@ impl Memory {
                 }
             }
         }
+        let lost_tail_charged = if keep_end < old_end {
+            self.cgroup_charged_in(keep_end..old_end)
+        } else {
+            0
+        };
+        let replaced_charged = if fixed {
+            self.cgroup_charged_in(dst_range.clone())
+        } else {
+            0
+        };
+        let net_cgroup_delta = (extra_charge as i64)
+            .saturating_sub(lost_tail_charged as i64)
+            .saturating_sub(replaced_charged as i64);
+        if net_cgroup_delta > 0 {
+            try_charge_cgroup(net_cgroup_delta)?;
+        }
+        let rollback_cgroup = |try_charge: &mut dyn FnMut(i64) -> Result<()>| {
+            if net_cgroup_delta > 0 {
+                let _ = try_charge(-net_cgroup_delta);
+            }
+        };
         let dst_tail = tail_area(dst_start + keep * PAGE_SIZE..dst_range.end);
-        let extra_frames = Self::prepare_remap_tail(maps, &dst_tail, tail_kind)?;
+        let extra_frames = match Self::prepare_remap_tail(maps, &dst_tail, tail_kind) {
+            Ok(f) => f,
+            Err(e) => {
+                rollback_cgroup(&mut try_charge_cgroup);
+                return Err(e);
+            }
+        };
         // 预先收集需平移的懒匿名子区间与实体页目标 VPN，确保所有分配先于任何破坏性修改。
         let mut moved_anon = Vec::new();
         {
@@ -3106,7 +3320,10 @@ impl Memory {
             while ai < areas.len() && areas[ai].range.start < keep_end {
                 let lo = areas[ai].range.start.max(old_addr);
                 let hi = areas[ai].range.end.min(keep_end);
-                moved_anon.try_reserve(1).map_err(|_| ENOMEM)?;
+                if moved_anon.try_reserve(1).is_err() {
+                    rollback_cgroup(&mut try_charge_cgroup);
+                    return Err(ENOMEM);
+                }
                 moved_anon.push(AnonArea {
                     range: dst_start + (lo - old_addr)..dst_start + (hi - old_addr),
                     flags: areas[ai].flags,
@@ -3127,7 +3344,10 @@ impl Memory {
                 if gds[gi].range.end == old_end && new_len > old_len {
                     new_hi = dst_range.end;
                 }
-                moved_gd.try_reserve(1).map_err(|_| ENOMEM)?;
+                if moved_gd.try_reserve(1).is_err() {
+                    rollback_cgroup(&mut try_charge_cgroup);
+                    return Err(ENOMEM);
+                }
                 moved_gd.push(GrowsDownArea {
                     range: dst_start + (lo - old_addr)..new_hi,
                     flags: gds[gi].flags,
@@ -3141,33 +3361,47 @@ impl Memory {
         {
             let pages = self.pages.borrow();
             for (&vpn, _) in pages.range(VirtPageNum(old_first)..VirtPageNum(old_last)) {
-                old_vpns.try_reserve(1).map_err(|_| ENOMEM)?;
+                if old_vpns.try_reserve(1).is_err() {
+                    rollback_cgroup(&mut try_charge_cgroup);
+                    return Err(ENOMEM);
+                }
                 old_vpns.push(vpn);
                 let va = vpn.start_addr().0;
                 if va < keep_end {
-                    moved_vpns.try_reserve(1).map_err(|_| ENOMEM)?;
+                    if moved_vpns.try_reserve(1).is_err() {
+                        rollback_cgroup(&mut try_charge_cgroup);
+                        return Err(ENOMEM);
+                    }
                     moved_vpns.push(VirtAddr(dst_start + (va - old_addr)).floor());
                 }
             }
         }
         let mut moved = Vec::new();
-        moved
-            .try_reserve_exact(moved_vpns.len())
-            .map_err(|_| ENOMEM)?;
-        self.lazy_anon
-            .get_mut()
-            .try_reserve(moved_anon.len() + 3)
-            .map_err(|_| ENOMEM)?;
-        self.growsdown
-            .get_mut()
-            .try_reserve(moved_gd.len() + 3)
-            .map_err(|_| ENOMEM)?;
-        // 参照 mmap 顺序：先完成旧尾部与固定目标区间的共享页写回，再为实体页分配目标叶表。
-        if keep_end < old_end {
-            self.sync_range(keep_end, old_end - keep_end, true, false)?;
+        if moved.try_reserve_exact(moved_vpns.len()).is_err()
+            || self
+                .lazy_anon
+                .get_mut()
+                .try_reserve(moved_anon.len() + 3)
+                .is_err()
+            || self
+                .growsdown
+                .get_mut()
+                .try_reserve(moved_gd.len() + 3)
+                .is_err()
+        {
+            rollback_cgroup(&mut try_charge_cgroup);
+            return Err(ENOMEM);
         }
-        if fixed {
-            self.sync_range(dst_start, new_len, true, false)?;
+        // 参照 mmap 顺序：先完成旧尾部与固定目标区间的共享页写回，再为实体页分配目标叶表。
+        if keep_end < old_end
+            && let Err(e) = self.sync_range(keep_end, old_end - keep_end, true, false)
+        {
+            rollback_cgroup(&mut try_charge_cgroup);
+            return Err(e);
+        }
+        if fixed && let Err(e) = self.sync_range(dst_start, new_len, true, false) {
+            rollback_cgroup(&mut try_charge_cgroup);
+            return Err(e);
         }
         let leaves = moved_vpns
             .iter()
@@ -3179,11 +3413,23 @@ impl Memory {
                     let va = prev.start_addr().0;
                     self.prune_range(va..va + PAGE_SIZE);
                 }
+                rollback_cgroup(&mut try_charge_cgroup);
                 return Err(ENOMEM);
             }
         }
         if fixed {
             self.release(dst_start..dst_start + new_len);
+            let _ = self.take_cgroup_charged_in(dst_range.clone());
+        }
+        if keep_end < old_end {
+            let _ = self.take_cgroup_charged_in(keep_end..old_end);
+        }
+        self.move_cgroup_charged(old_addr..keep_end, dst_start);
+        if extra_charge > 0 {
+            self.record_cgroup_charged(dst_start + keep * PAGE_SIZE..dst_range.end);
+        }
+        if net_cgroup_delta < 0 {
+            let _ = try_charge_cgroup(net_cgroup_delta);
         }
         // 仅裁剪被截断的旧尾部，保留区间内的 SHM 附着记录平移至 dst_start。
         if keep_end < old_end {
@@ -3453,6 +3699,7 @@ pub(super) fn check_user_memory() -> Result<()> {
                 0,
             ],
             true,
+            |_| Ok(()),
         )?;
         check_accounting(&parent);
         assert_eq!(mm::available_frames(), empty);

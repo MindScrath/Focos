@@ -201,6 +201,14 @@ impl ProcStateProvider for KernelProcProvider {
     fn pipe_max_size(&self) -> usize {
         process::runtime::pipe_max_size()
     }
+
+    fn cgroups_text(&self) -> String {
+        process::runtime::cgroups_text()
+    }
+
+    fn pid_cgroup_path(&self, pid: Option<u64>) -> Result<String, focos_kernel::fs::FsError> {
+        process::runtime::pid_cgroup_path(pid)
+    }
 }
 
 #[cfg(not(target_arch = "riscv64"))]

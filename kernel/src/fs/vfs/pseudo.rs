@@ -549,6 +549,8 @@ const PROC_INOTIFY_MAX_QUEUED_EVENTS_INO: u64 = 30;
 const PROC_INOTIFY_MAX_USER_INSTANCES_INO: u64 = 31;
 const PROC_INOTIFY_MAX_USER_WATCHES_INO: u64 = 32;
 const PROC_SELF_FDINFO_INO: u64 = 33;
+const PROC_CGROUPS_INO: u64 = 34;
+const PROC_SELF_CGROUP_INO: u64 = 35;
 pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
 /// 若 `ino` 是 `ProcFs` 中的 `/proc/<pid>` 目录 inode，返回对应的 TGID。
@@ -572,6 +574,7 @@ const PROC_PID_SETGROUPS_BASE: u64 = 0xa0000;
 const PROC_PID_NS_BASE: u64 = 0xb0000;
 const PROC_PID_NS_USER_BASE: u64 = 0xc0000;
 const PROC_PID_FDINFO_BASE: u64 = 0xd0000;
+const PROC_PID_CGROUP_BASE: u64 = 0xe0000;
 const PROC_FD_LINK_TAG: u64 = 1u64 << 48;
 const PROC_FDINFO_TAG: u64 = 2u64 << 48;
 const PROC_FD_LINK_MAX_FD: usize = 0x00ff_ffff;
@@ -729,6 +732,16 @@ pub trait ProcStateProvider: Send + Sync {
     fn pipe_max_size(&self) -> usize {
         1024 * 1024
     }
+    /// 返回 `/proc/cgroups` 文本。
+    fn cgroups_text(&self) -> String {
+        String::from(
+            "#subsys_name\thierarchy\tnum_cgroups\tenabled\npids\t0\t1\t1\nmemory\t0\t1\t1\ncpu\t0\t1\t1\n",
+        )
+    }
+    /// 返回 `/proc/{self,<pid>}/cgroup` 对应的 cgroup v2 路径（如 `"/"` 或 `"/child"`）。
+    fn pid_cgroup_path(&self, _pid: Option<u64>) -> Result<String, FsError> {
+        Ok(String::from("/"))
+    }
 }
 
 /// `/proc` 伪文件系统：提供 `mounts`、`meminfo`、`version`、`cpuinfo`、`sys/*` 及 `self`/`<pid>` 统一视图。
@@ -853,6 +866,17 @@ impl ProcFs {
             PROC_SHMALL_INO => Ok(format!("{}\n", self.provider.shm_limits().1)),
             PROC_SHMMNI_INO => Ok(format!("{}\n", self.provider.shm_limits().2)),
             PROC_PIPE_MAX_SIZE_INO => Ok(format!("{}\n", self.provider.pipe_max_size())),
+            PROC_CGROUPS_INO => Ok(self.provider.cgroups_text()),
+            PROC_SELF_CGROUP_INO => Ok(format!("0::{}\n", self.provider.pid_cgroup_path(None)?)),
+            ino if (PROC_PID_CGROUP_BASE + 1..=PROC_PID_CGROUP_BASE + PROC_PID_LIMIT)
+                .contains(&ino) =>
+            {
+                let pid = ino - PROC_PID_CGROUP_BASE;
+                if !self.provider.pid_exists(pid) {
+                    return Err(FsError::NotFound);
+                }
+                Ok(format!("0::{}\n", self.provider.pid_cgroup_path(Some(pid))?))
+            }
             PROC_INOTIFY_MAX_QUEUED_EVENTS_INO => {
                 Ok(format!("{}\n", super::INOTIFY_MAX_QUEUED_EVENTS))
             }
@@ -1198,6 +1222,7 @@ impl Filesystem for ProcFs {
                 PROC_PID_DIR_BASE + (p - PROC_PID_FDINFO_BASE)
             }
             (PROC_ROOT_INO, "mounts") => PROC_MOUNTS_INO,
+            (PROC_ROOT_INO, "cgroups") => PROC_CGROUPS_INO,
             (PROC_ROOT_INO, "cmdline") => PROC_CMDLINE_INO,
             (PROC_ROOT_INO, "meminfo") => PROC_MEMINFO_INO,
             (PROC_ROOT_INO, "version") => PROC_VERSION_INO,
@@ -1229,6 +1254,7 @@ impl Filesystem for ProcFs {
             (PROC_SELF_INO, "stat") => PROC_SELF_STAT_INO,
             (PROC_SELF_INO, "mounts") => PROC_SELF_MOUNTS_INO,
             (PROC_SELF_INO, "status") => PROC_SELF_STATUS_INO,
+            (PROC_SELF_INO, "cgroup") => PROC_SELF_CGROUP_INO,
             (PROC_SELF_INO, "maps") => {
                 let ino = self
                     .provider
@@ -1370,6 +1396,11 @@ impl Filesystem for ProcFs {
             {
                 PROC_PID_STATUS_BASE + (p - PROC_PID_DIR_BASE)
             }
+            (p, "cgroup")
+                if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
+            {
+                PROC_PID_CGROUP_BASE + (p - PROC_PID_DIR_BASE)
+            }
             (p, "maps")
                 if (PROC_PID_DIR_BASE + 1..=PROC_PID_DIR_BASE + PROC_PID_LIMIT).contains(&p) =>
             {
@@ -1436,6 +1467,7 @@ impl Filesystem for ProcFs {
                 entry(PROC_ROOT_INO, NodeKind::Directory, "."),
                 entry(PROC_ROOT_INO, NodeKind::Directory, ".."),
                 entry(PROC_MOUNTS_INO, NodeKind::RegularFile, "mounts"),
+                entry(PROC_CGROUPS_INO, NodeKind::RegularFile, "cgroups"),
                 entry(PROC_CMDLINE_INO, NodeKind::RegularFile, "cmdline"),
                 entry(PROC_MEMINFO_INO, NodeKind::RegularFile, "meminfo"),
                 entry(PROC_VERSION_INO, NodeKind::RegularFile, "version"),
@@ -1502,6 +1534,7 @@ impl Filesystem for ProcFs {
                 entry(PROC_SELF_STAT_INO, NodeKind::RegularFile, "stat"),
                 entry(PROC_SELF_MOUNTS_INO, NodeKind::RegularFile, "mounts"),
                 entry(PROC_SELF_STATUS_INO, NodeKind::RegularFile, "status"),
+                entry(PROC_SELF_CGROUP_INO, NodeKind::RegularFile, "cgroup"),
                 entry(PROC_SELF_MAPS_INO, NodeKind::RegularFile, "maps"),
                 entry(PROC_SELF_PAGEMAP_INO, NodeKind::RegularFile, "pagemap"),
                 entry(PROC_SELF_FD_INO, NodeKind::Directory, "fd"),
@@ -1615,6 +1648,7 @@ impl Filesystem for ProcFs {
                     entry(PROC_ROOT_INO, NodeKind::Directory, ".."),
                     entry(PROC_PID_STAT_BASE + pid, NodeKind::RegularFile, "stat"),
                     entry(PROC_PID_STATUS_BASE + pid, NodeKind::RegularFile, "status"),
+                    entry(PROC_PID_CGROUP_BASE + pid, NodeKind::RegularFile, "cgroup"),
                     entry(PROC_PID_MAPS_BASE + pid, NodeKind::RegularFile, "maps"),
                     entry(
                         PROC_PID_PAGEMAP_BASE + pid,
