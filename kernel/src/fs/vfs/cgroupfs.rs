@@ -61,6 +61,14 @@ pub trait CgroupTaskBridge: Send + Sync {
     }
     fn current_tgid(&self) -> Option<usize>;
     fn tgid_exists(&self, tgid: usize) -> bool;
+    /// 将调用者 PID 命名空间内的局部 PID 翻译为全局 TGID。
+    fn resolve_pid(&self, pid: usize) -> Option<usize> {
+        Some(pid)
+    }
+    /// 将全局 TGID 翻译为调用者 PID 命名空间内的局部 PID（不可见时返 `None`）。
+    fn format_pid(&self, global_tgid: usize) -> Option<usize> {
+        Some(global_tgid)
+    }
     /// 返回打开文件时的 `(FsCreds, has_cap_sys_admin)`，供 `cgroup.procs` LCA 委派权限校验。
     fn current_fs_creds(&self) -> Option<(super::FsCreds, bool)> {
         None
@@ -127,6 +135,8 @@ impl CgroupNode {
 struct HierarchyInner {
     next_ino: u64,
     nodes: BTreeMap<u64, CgroupNode>,
+    /// 记录已被 `rmdir` 删除的节点的父节点，以便被用作 `cgroup_root` 的已删节点仍可回溯至根。
+    removed_parents: BTreeMap<u64, u64>,
     proc_to_node: BTreeMap<usize, u64>,
     proc_threads: BTreeMap<usize, usize>,
     proc_memory: BTreeMap<usize, u64>,
@@ -139,6 +149,7 @@ impl HierarchyInner {
         Self {
             next_ino: ROOT_DIR_INO + 1,
             nodes,
+            removed_parents: BTreeMap::new(),
             proc_to_node: BTreeMap::new(),
             proc_threads: BTreeMap::new(),
             proc_memory: BTreeMap::new(),
@@ -151,6 +162,28 @@ impl HierarchyInner {
             out.push(dir_ino);
             let Some(p) = node.parent else { break };
             dir_ino = p;
+        }
+        out
+    }
+
+    fn ancestors_with_removed(&self, mut dir_ino: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut guard = 0usize;
+        while guard <= MAX_CGROUP_NODES + 2 {
+            guard += 1;
+            if let Some(node) = self.nodes.get(&dir_ino) {
+                out.push(dir_ino);
+                let Some(p) = node.parent else { break };
+                dir_ino = p;
+            } else if let Some(&p) = self.removed_parents.get(&dir_ino) {
+                out.push(dir_ino);
+                dir_ino = p;
+            } else {
+                break;
+            }
+        }
+        if out.is_empty() {
+            out.push(ROOT_DIR_INO);
         }
         out
     }
@@ -498,16 +531,19 @@ impl CgroupHierarchy {
             .proc_to_node
             .get(&tgid)
             .copied()
+            .filter(|ino| inner.nodes.contains_key(ino))
             .unwrap_or(ROOT_DIR_INO);
-        let mut src = inner.ancestors(root);
-        let mut dst = inner.ancestors(target);
+        let mut src = inner.ancestors_with_removed(root);
+        let mut dst = inner.ancestors_with_removed(target);
         while !src.is_empty() && src.last() == dst.last() {
             src.pop();
             dst.pop();
         }
         let mut parts = vec![".."; src.len()];
         for id in dst.into_iter().rev() {
-            if let Some(node) = inner.nodes.get(&id) {
+            if id != ROOT_DIR_INO
+                && let Some(node) = inner.nodes.get(&id)
+            {
                 parts.push(node.name.as_str())
             }
         }
@@ -647,7 +683,9 @@ impl CgroupFs {
             TAG_PROCS => {
                 let mut out = String::new();
                 for &pid in &node.procs {
-                    let _ = writeln!(out, "{pid}");
+                    if let Some(vpid) = self.hierarchy.bridge.format_pid(pid) {
+                        let _ = writeln!(out, "{vpid}");
+                    }
                 }
                 Ok(out)
             }
@@ -957,7 +995,10 @@ impl Filesystem for CgroupFs {
                         .current_tgid()
                         .ok_or(FsError::InvalidInput)?
                 } else {
-                    raw
+                    self.hierarchy
+                        .bridge
+                        .resolve_pid(raw)
+                        .ok_or(FsError::NoSuchProcess)?
                 };
                 self.hierarchy.move_process(tgid, dir_ino)?;
                 Ok(data.len())
@@ -1128,6 +1169,7 @@ impl Filesystem for CgroupFs {
             return Err(FsError::Busy);
         }
         let removed = inner.nodes.remove(&child_ino).ok_or(FsError::NotFound)?;
+        inner.removed_parents.insert(child_ino, parent_ino);
         if let Some(p) = inner.nodes.get_mut(&parent_ino) {
             p.children.remove(name);
             // 将已删除空子组的历史 CPU 用量归并到父组，防止父组与根组 cpu.stat 倒退。

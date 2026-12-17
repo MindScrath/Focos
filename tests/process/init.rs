@@ -12891,7 +12891,145 @@ fn check_posix_mq() {
     assert_eq!(call(MQ_TIMEDRECEIVE, fd, buf.as_mut_ptr() as usize, 8), 1);
     assert_eq!(buf[0], 7);
     assert_eq!(wait(pid), 0);
-    assert_eq!(call(57, fd, 0, 0), 0);
+
+    // mq_notify：SIGEV_SIGNAL 搭配 signo=0 返回 -EINVAL(-22)；close_range 关闭队列 fd 时自动注销通知。
+    const MQ_NOTIFY: usize = 184;
+    const NR_CLOSE_RANGE: usize = 436;
+    let bad_sigev = [0u8; 64]; // sigev_notify=0 (SIGEV_SIGNAL), sigev_signo=0
+    assert_eq!(call(MQ_NOTIFY, fd, bad_sigev.as_ptr() as usize, 0), -22);
+    let mut ok_sigev = [0u8; 64];
+    ok_sigev[8..12].copy_from_slice(&10u32.to_le_bytes()); // SIGUSR1
+    assert_eq!(call(MQ_NOTIFY, fd, ok_sigev.as_ptr() as usize, 0), 0);
+    assert_eq!(call(NR_CLOSE_RANGE, fd, fd, 0), 0);
+
+    // /proc/*/ns/* st_ino 为实例唯一 ID，unshare 后变化且旧 fd fstat 不变；O_PATH 跨进程受 ptrace 门控。
+    let mut st_self = [0u8; 128];
+    let mut st_fd = [0u8; 128];
+    let mut st_after = [0u8; 128];
+    let mut st_old_fd = [0u8; 128];
+    assert_eq!(
+        syscall(
+            79,
+            [
+                (-100isize) as usize,
+                c"/proc/self/ns/uts".as_ptr() as usize,
+                st_self.as_mut_ptr() as usize,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    let uts_fd = call(
+        56,
+        (-100isize) as usize,
+        c"/proc/self/ns/uts".as_ptr() as usize,
+        0,
+    );
+    assert!(uts_fd >= 0);
+    assert_eq!(call(80, uts_fd as usize, st_fd.as_mut_ptr() as usize, 0), 0);
+    let ino_before = u64::from_le_bytes(st_self[8..16].try_into().unwrap());
+    let ino_fd = u64::from_le_bytes(st_fd[8..16].try_into().unwrap());
+    assert_eq!(ino_before, ino_fd);
+
+    let ns_child = fork();
+    assert!(ns_child >= 0);
+    if ns_child == 0 {
+        // unshare(CLONE_NEWUTS) 后 /proc/self/ns/uts 的 st_ino 变化，旧 fd 保持原 st_ino。
+        assert_eq!(call(97, 0x0400_0000, 0, 0), 0);
+        assert_eq!(
+            syscall(
+                79,
+                [
+                    (-100isize) as usize,
+                    c"/proc/self/ns/uts".as_ptr() as usize,
+                    st_after.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            call(80, uts_fd as usize, st_old_fd.as_mut_ptr() as usize, 0),
+            0
+        );
+        let ino_after = u64::from_le_bytes(st_after[8..16].try_into().unwrap());
+        let ino_old = u64::from_le_bytes(st_old_fd[8..16].try_into().unwrap());
+        assert_ne!(ino_after, ino_before);
+        assert_eq!(ino_old, ino_before);
+        assert_eq!(call(57, uts_fd as usize, 0, 0), 0);
+
+        // setns(CLONE_NEWNS) 切回原挂载空间后 cwd 重绑至 "/"。
+        let orig_mnt = call(
+            56,
+            (-100isize) as usize,
+            c"/proc/self/ns/mnt".as_ptr() as usize,
+            0,
+        );
+        assert!(orig_mnt >= 0);
+        assert_eq!(call(97, 0x0002_0000, 0, 0), 0);
+        assert_eq!(call(268, orig_mnt as usize, 0x0002_0000, 0), 0);
+        let mut cwd = [0u8; 64];
+        assert!(call(17, cwd.as_mut_ptr() as usize, cwd.len(), 0) > 0);
+        assert_eq!(&cwd[..2], b"/\0");
+        assert_eq!(call(57, orig_mnt as usize, 0, 0), 0);
+
+        // 非特权用户 O_PATH 打开 /proc/1/ns/uts 应返 -EACCES(-13)。
+        assert_eq!(call(146, 1000, 0, 0), 0);
+        assert_eq!(
+            call(
+                56,
+                (-100isize) as usize,
+                c"/proc/1/ns/uts".as_ptr() as usize,
+                0x200000,
+            ),
+            -13
+        );
+        exit(0);
+    }
+    assert_eq!(wait(ns_child), 0);
+    assert_eq!(call(57, uts_fd as usize, 0, 0), 0);
+
+    // F_SETSIG + signalfd：验证 ssi_band 与 ssi_fd 正确填充。
+    let sfd_child = fork();
+    assert!(sfd_child >= 0);
+    if sfd_child == 0 {
+        let mut pfds = [0i32; 2];
+        assert_eq!(call(59, pfds.as_mut_ptr() as usize, 0, 0), 0);
+        let rfd = pfds[0] as usize;
+        let wfd = pfds[1] as usize;
+        let mask: u64 = 1u64 << (10 - 1); // SIGUSR1
+        assert_eq!(
+            syscall(135, [0, &mask as *const u64 as usize, 0, 8, 0, 0]),
+            0
+        );
+        let sfd = call(74, (-1isize) as usize, &mask as *const u64 as usize, 8);
+        assert!(sfd >= 0);
+        let mypid = call(172, 0, 0, 0) as usize;
+        assert_eq!(call(25, rfd, 8, mypid), 0); // F_SETOWN
+        assert_eq!(call(25, rfd, 10, 10), 0); // F_SETSIG = SIGUSR1
+        assert_eq!(call(25, rfd, 4, 0x2000), 0); // O_ASYNC
+        let byte = 0x5au8;
+        assert_eq!(call(64, wfd, &byte as *const u8 as usize, 1), 1);
+        let mut ssi = [0u8; 128];
+        assert_eq!(read(sfd as usize, &mut ssi), 128);
+        let ssi_signo = u32::from_le_bytes(ssi[0..4].try_into().unwrap());
+        let ssi_code = i32::from_le_bytes(ssi[8..12].try_into().unwrap());
+        let ssi_fd = i32::from_le_bytes(ssi[20..24].try_into().unwrap());
+        let ssi_band = u32::from_le_bytes(ssi[28..32].try_into().unwrap());
+        assert_eq!(ssi_signo, 10);
+        assert_eq!(ssi_code, 1); // POLL_IN
+        assert_eq!(ssi_fd, rfd as i32);
+        assert_eq!(ssi_band, 0x41);
+        assert_eq!(call(57, sfd as usize, 0, 0), 0);
+        assert_eq!(call(57, rfd, 0, 0), 0);
+        assert_eq!(call(57, wfd, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(sfd_child), 0);
 }
 
 fn check_namespaces_uts_ipc_net() {

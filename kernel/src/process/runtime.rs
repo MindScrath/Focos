@@ -386,6 +386,25 @@ pub fn pid_id_map_read(pid: Option<u64>, is_gid: bool) -> Result<String, FsError
     .unwrap_or(Err(FsError::NotFound))
 }
 
+pub fn pid_ns_id(pid: Option<u64>, name: &str) -> Result<u64, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = find_live_target(scheduler, caller, target_tgid).ok_or(FsError::NotFound)?;
+        match name {
+            "uts" => Ok(target.uts_ns.borrow().ns_id()),
+            "ipc" => Ok(target.ipc_ns.borrow().ns_id()),
+            "net" => Ok(target.net_ns.ns_id()),
+            "pid" => Ok(target.pid_ns.ns_id()),
+            "mnt" => Ok(0xE000_0000u64.wrapping_add(target.mount_ns.id())),
+            _ => Err(FsError::NotFound),
+        }
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
 pub fn pid_user_ns_id(pid: Option<u64>) -> Result<u64, FsError> {
     with_active_proc_view(|scheduler, caller| {
         let target_tgid = match pid {
@@ -719,14 +738,27 @@ impl CgroupTaskBridge for RuntimeCgroupBridge {
         tgid_exists(tgid)
     }
 
+    fn resolve_pid(&self, pid: usize) -> Option<usize> {
+        with_active_proc_view(|_, caller| caller.pid_ns.global_of(pid)).flatten()
+    }
+
+    fn format_pid(&self, global_tgid: usize) -> Option<usize> {
+        with_active_proc_view(|_, caller| {
+            let vpid = caller.pid_ns.vpid_of(global_tgid);
+            (vpid != 0).then_some(vpid)
+        })
+        .flatten()
+    }
+
     fn kill_processes(&self, targets: &[usize]) -> Result<(), FsError> {
         with_active_proc_view(|scheduler, caller| {
             for &id in targets {
                 if id != 1
                     && let Some(target) = find_live_target(scheduler, caller, id)
                 {
-                    let _ =
-                        target.queue_group_signal(super::signal::Info::kernel(super::abi::SIGKILL));
+                    let _ = target.queue_group_signal(
+                        super::signal::Info::kernel(super::abi::SIGKILL).with_force_init(),
+                    );
                 }
             }
         })

@@ -1781,7 +1781,31 @@ impl OpenFile {
 
     pub fn metadata(&self) -> Result<Metadata> {
         let (dev, ino, kind) = match &self.kind {
-            Kind::Node(f) | Kind::PathOnly(f) => return f.stat().map_err(FsError::to_errno),
+            Kind::Node(f) | Kind::PathOnly(f) => {
+                if let Some(ns) = self.namespace.borrow().as_ref() {
+                    let mut meta = match f.stat() {
+                        Ok(m) => m,
+                        Err(_) => Metadata {
+                            dev: 3,
+                            ino: 0,
+                            kind: NodeKind::RegularFile,
+                            mode: 0o100444,
+                            rdev: 0,
+                            uid: 0,
+                            gid: 0,
+                            nlink: 1,
+                            size: 0,
+                            blocks: 0,
+                            atime: 0,
+                            mtime: 0,
+                            ctime: 0,
+                        },
+                    };
+                    meta.ino = ns.ns_id();
+                    return Ok(meta);
+                }
+                return f.stat().map_err(FsError::to_errno);
+            }
             Kind::ReadPipe(p)
             | Kind::WritePipe(p)
             | Kind::NonVfsPath(NonVfsObj::ReadPipe(p) | NonVfsObj::WritePipe(p)) => {
@@ -1945,7 +1969,7 @@ impl Fds {
         first: usize,
         last: usize,
         flags: usize,
-    ) -> Result<alloc::vec::Vec<(usize, u64)>> {
+    ) -> Result<alloc::vec::Vec<Rc<OpenFile>>> {
         const CLOSE_RANGE_CLOEXEC: usize = 4;
         if flags & !CLOSE_RANGE_CLOEXEC != 0 || first > last {
             return Err(EINVAL);
@@ -1960,23 +1984,16 @@ impl Fds {
             if flags & CLOSE_RANGE_CLOEXEC != 0 {
                 let _ = table.set_cloexec(fd, true);
             } else {
-                if let Ok(file) = table.get(fd)
-                    && let Ok(node) = file.node()
-                {
-                    closed.push(node.identity());
+                if let Ok(file) = table.get(fd) {
+                    closed.push(file);
                 }
                 let _ = table.close(fd);
             }
         }
         Ok(closed)
     }
-    pub fn on_exec(&mut self) -> alloc::vec::Vec<(usize, u64)> {
-        self.table
-            .borrow_mut()
-            .take_cloexec()
-            .into_iter()
-            .filter_map(|file| file.node().ok().map(|n| n.identity()))
-            .collect()
+    pub fn on_exec(&mut self) -> alloc::vec::Vec<Rc<OpenFile>> {
+        self.table.borrow_mut().take_cloexec()
     }
     pub fn dup(&mut self, old: usize) -> Result<usize> {
         let file = self.get(old)?;

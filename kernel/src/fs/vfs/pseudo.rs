@@ -735,6 +735,10 @@ pub trait ProcStateProvider: Send + Sync {
     fn pid_user_ns_id(&self, _pid: Option<u64>) -> Result<u64, FsError> {
         Err(FsError::NotFound)
     }
+    /// 返回 `/proc/{self,<pid>}/ns/{uts,ipc,net,pid,mnt}` 对应命名空间实例的唯一 ID。
+    fn pid_ns_id(&self, _pid: Option<u64>, _name: &str) -> Result<Option<u64>, FsError> {
+        Ok(None)
+    }
     /// 跟随 `/proc/{self,<pid>}/fd/<fd>` 魔法链接时返回底层 VFS 打开文件描述或非 VFS 对象标记。
     fn pid_fd_magic_target(
         &self,
@@ -1133,11 +1137,12 @@ impl Filesystem for ProcFs {
             meta.gid = gid;
             return Ok(meta);
         }
-        if let Some((pid, _)) = namespace_handle(ino) {
+        if let Some((pid, name)) = namespace_handle(ino) {
             if pid.is_some_and(|p| !self.provider.pid_exists(p)) {
                 return Err(FsError::NotFound);
             }
-            return Ok(Self::proc_meta(ino, NodeKind::RegularFile, 0o100444, 0));
+            let ns_ino = self.provider.pid_ns_id(pid, name)?.unwrap_or(ino);
+            return Ok(Self::proc_meta(ns_ino, NodeKind::RegularFile, 0o100444, 0));
         }
         if ino == PROC_SELF_NS_USER_INO
             || (PROC_PID_NS_USER_BASE + 1..=PROC_PID_NS_USER_BASE + PROC_PID_LIMIT).contains(&ino)
@@ -1423,7 +1428,17 @@ impl Filesystem for ProcFs {
                 let Some(i) = NS_NAMES.iter().position(|&name| name == s) else {
                     return Ok(None);
                 };
-                NS_BASE + ((i as u64) << 16) + p.saturating_sub(PROC_PID_NS_BASE)
+                let pid = p.saturating_sub(PROC_PID_NS_BASE);
+                if pid != 0 && !self.provider.pid_exists(pid) {
+                    return Err(FsError::NotFound);
+                }
+                let handle_ino = NS_BASE + ((i as u64) << 16) + pid;
+                return Ok(Some(Self::proc_meta(
+                    handle_ino,
+                    NodeKind::RegularFile,
+                    0o100444,
+                    0,
+                )));
             }
             (PROC_SELF_FD_INO, s) => {
                 let Some(fd) = Self::parse_strict_fd(s) else {
@@ -1694,11 +1709,14 @@ impl Filesystem for ProcFs {
                     entry(user, NodeKind::Symlink, "user"),
                 ];
                 for (i, name) in NS_NAMES.iter().enumerate() {
-                    entries.push(entry(
-                        NS_BASE + ((i as u64) << 16) + pid,
-                        NodeKind::RegularFile,
-                        name,
-                    ));
+                    let handle_ino = NS_BASE + ((i as u64) << 16) + pid;
+                    let d_ino = self
+                        .provider
+                        .pid_ns_id((pid != 0).then_some(pid), name)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(handle_ino);
+                    entries.push(entry(d_ino, NodeKind::RegularFile, name));
                 }
                 Ok(entries)
             }
@@ -1929,6 +1947,20 @@ impl Filesystem for ProcFs {
     }
 
     fn on_open(&self, ino: u64, flags: super::OpenFlags) -> Result<(), FsError> {
+        let path_only = flags.contains(super::OpenFlags::PATH);
+        if let Some((pid, _)) = namespace_handle(ino) {
+            if !path_only
+                && flags.intersects(
+                    super::OpenFlags::WRONLY | super::OpenFlags::RDWR | super::OpenFlags::TRUNC,
+                )
+            {
+                return Err(FsError::ReadOnly);
+            }
+            return self.provider.check_pid_ptrace_read(pid);
+        }
+        if path_only {
+            return Ok(());
+        }
         if flags
             .intersects(super::OpenFlags::WRONLY | super::OpenFlags::RDWR | super::OpenFlags::TRUNC)
             && !Self::is_writable_ino(ino)

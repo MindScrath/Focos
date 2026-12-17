@@ -192,6 +192,14 @@ impl ProcStateProvider for KernelProcProvider {
         process::runtime::pid_user_ns_id(pid)
     }
 
+    fn pid_ns_id(
+        &self,
+        pid: Option<u64>,
+        name: &str,
+    ) -> Result<Option<u64>, focos_kernel::fs::FsError> {
+        process::runtime::pid_ns_id(pid, name).map(Some)
+    }
+
     fn pid_fd_magic_target(
         &self,
         pid: Option<u64>,

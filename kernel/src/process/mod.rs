@@ -262,8 +262,11 @@ pub(super) struct IdMapExtent {
     pub count: u32,
 }
 
-static NEXT_USER_NS_ID: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0xF000_0001);
+static NEXT_NS_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0xF000_0001);
+
+pub(super) fn alloc_ns_id() -> u64 {
+    NEXT_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
 
 #[derive(Clone)]
 pub(super) struct OpenerCreds {
@@ -294,7 +297,7 @@ impl UserNamespace {
             count: u32::MAX,
         }];
         Rc::new(Self {
-            id: NEXT_USER_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            id: alloc_ns_id(),
             level: 0,
             parent: None,
             owner_uid: 0,
@@ -316,7 +319,7 @@ impl UserNamespace {
             return Err(EPERM);
         }
         Ok(Rc::new(Self {
-            id: NEXT_USER_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            id: alloc_ns_id(),
             level: parent.level + 1,
             parent: Some(parent.clone()),
             owner_uid,
@@ -702,6 +705,7 @@ struct DeadThreads {
 const MAX_PID_NS_LEVEL: usize = 32;
 
 pub(super) struct PidNamespace {
+    ns_id: u64,
     level: usize,
     parent: Option<Rc<PidNamespace>>,
     next_vpid: Cell<usize>,
@@ -714,6 +718,7 @@ pub(super) struct PidNamespace {
 impl PidNamespace {
     fn root() -> Rc<Self> {
         Rc::new(Self {
+            ns_id: alloc_ns_id(),
             level: 0,
             parent: None,
             next_vpid: Cell::new(2),
@@ -729,6 +734,7 @@ impl PidNamespace {
             return Err(ENOSPC);
         }
         Ok(Rc::new(Self {
+            ns_id: alloc_ns_id(),
             level: parent.level + 1,
             parent: Some(parent.clone()),
             next_vpid: Cell::new(1),
@@ -737,6 +743,10 @@ impl PidNamespace {
             child_reaper_tgid: Cell::new(None),
             dead: Cell::new(false),
         }))
+    }
+
+    pub(super) fn ns_id(&self) -> u64 {
+        self.ns_id
     }
 
     pub(super) fn is_root(&self) -> bool {
@@ -867,6 +877,7 @@ impl PidNamespace {
 
 #[derive(Clone)]
 struct UtsNamespace {
+    ns_id: u64,
     nodename: [u8; 65],
     domainname: [u8; 65],
     user_ns: Rc<UserNamespace>,
@@ -877,6 +888,7 @@ impl UtsNamespace {
         let mut nodename = [0u8; 65];
         nodename[..5].copy_from_slice(b"focos");
         Self {
+            ns_id: alloc_ns_id(),
             nodename,
             domainname: [0u8; 65],
             user_ns,
@@ -885,19 +897,42 @@ impl UtsNamespace {
 
     fn clone_in(&self, user_ns: Rc<UserNamespace>) -> Self {
         Self {
+            ns_id: alloc_ns_id(),
             nodename: self.nodename,
             domainname: self.domainname,
             user_ns,
         }
     }
+
+    fn ns_id(&self) -> u64 {
+        self.ns_id
+    }
 }
 
-#[derive(Default)]
 struct IpcNamespace {
+    ns_id: u64,
     queues_max: Option<usize>,
     queues: BTreeMap<alloc::string::String, mqueue::Queue>,
     sysv: sysv_ipc::SysvIpcTable,
     shm: Rc<shm::ShmTable>,
+}
+
+impl Default for IpcNamespace {
+    fn default() -> Self {
+        Self {
+            ns_id: alloc_ns_id(),
+            queues_max: None,
+            queues: BTreeMap::new(),
+            sysv: sysv_ipc::SysvIpcTable::default(),
+            shm: Rc::new(shm::ShmTable::default()),
+        }
+    }
+}
+
+impl IpcNamespace {
+    fn ns_id(&self) -> u64 {
+        self.ns_id
+    }
 }
 
 impl Drop for IpcNamespace {
@@ -909,21 +944,30 @@ impl Drop for IpcNamespace {
 
 struct NetNamespace {
     id: u64,
+    ns_id: u64,
 }
 
 impl NetNamespace {
     fn root() -> Self {
-        Self { id: 0 }
+        Self {
+            id: 0,
+            ns_id: alloc_ns_id(),
+        }
     }
 
     fn new_isolated() -> Self {
         Self {
             id: crate::net::alloc_namespace_id(),
+            ns_id: alloc_ns_id(),
         }
     }
 
     fn id(&self) -> u64 {
         self.id
+    }
+
+    fn ns_id(&self) -> u64 {
+        self.ns_id
     }
 }
 
@@ -1336,6 +1380,18 @@ enum Namespace {
     Net(Rc<NetNamespace>),
     Pid(Rc<PidNamespace>),
     Mount(Arc<MountNamespace>),
+}
+
+impl Namespace {
+    fn ns_id(&self) -> u64 {
+        match self {
+            Self::Uts(n) => n.borrow().ns_id(),
+            Self::Ipc(n) => n.borrow().ns_id(),
+            Self::Net(n) => n.ns_id(),
+            Self::Pid(n) => n.ns_id(),
+            Self::Mount(n) => 0xE000_0000u64.wrapping_add(n.id()),
+        }
+    }
 }
 struct Scheduler {
     async_files: BTreeMap<u64, signal::AsyncFile>,

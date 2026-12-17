@@ -21,6 +21,7 @@ pub(super) struct Info {
     overrun: i32,
     value: usize,
     force_init: bool,
+    is_poll: bool,
 }
 
 impl Info {
@@ -33,6 +34,19 @@ impl Info {
             ..Self::kernel(sig)
         }
     }
+    pub(super) fn poll(sig: usize, read: bool, fd: usize) -> Self {
+        Self {
+            code: if read { 1 } else { 2 },
+            sender: if read { 0x41 } else { 0x104 },
+            value: fd,
+            is_poll: true,
+            ..Self::kernel(sig)
+        }
+    }
+    pub fn with_force_init(mut self) -> Self {
+        self.force_init = true;
+        self
+    }
     pub fn kernel(sig: usize) -> Self {
         Self {
             sig,
@@ -43,6 +57,7 @@ impl Info {
             overrun: 0,
             value: 0,
             force_init: false,
+            is_poll: false,
         }
     }
     pub fn timer(sig: usize, timer_id: i32, overrun: i32, value: usize) -> Self {
@@ -55,6 +70,7 @@ impl Info {
             overrun,
             value,
             force_init: false,
+            is_poll: false,
         }
     }
     pub fn child(sig: usize, pid: usize, uid: u32, status: i32) -> Self {
@@ -76,6 +92,7 @@ impl Info {
             overrun: 0,
             value: value as usize,
             force_init: false,
+            is_poll: false,
         }
     }
     pub fn fault(sig: usize, address: usize) -> Self {
@@ -88,6 +105,7 @@ impl Info {
             overrun: 0,
             value: address,
             force_init: false,
+            is_poll: false,
         }
     }
     pub fn to_signalfd_siginfo(self) -> abi::SignalfdSiginfo {
@@ -101,6 +119,9 @@ impl Info {
             out.ssi_overrun = self.overrun as u32;
             out.ssi_int = self.value as i32;
             out.ssi_ptr = self.value as u64;
+        } else if self.is_poll {
+            out.ssi_band = self.sender as u32;
+            out.ssi_fd = self.value as i32;
         } else if matches!(self.sig, 4 | 5 | 7 | 8 | 11) && self.code > 0 {
             out.ssi_addr = self.value as u64;
         } else if self.sig == super::SIGCHLD {
@@ -124,6 +145,10 @@ impl Info {
             buf[16..20].copy_from_slice(&tid.to_le_bytes());
             buf[20..24].copy_from_slice(&self.overrun.to_le_bytes());
             buf[24..32].copy_from_slice(&self.value.to_le_bytes());
+        } else if self.is_poll {
+            // POLL_IN/POLL_OUT: si_band (16..24, long), si_fd (24..28, int)
+            buf[16..24].copy_from_slice(&(self.sender as i64).to_le_bytes());
+            buf[24..28].copy_from_slice(&(self.value as i32).to_le_bytes());
         } else if matches!(self.sig, 4 | 5 | 7 | 8 | 11) && self.code > 0 {
             buf[16..24].copy_from_slice(&self.value.to_le_bytes());
         } else {
@@ -1156,6 +1181,7 @@ impl Scheduler {
             overrun: 0,
             value,
             force_init: false,
+            is_poll: false,
         };
         let mut found = false;
         let mut sent = BTreeSet::new();
@@ -1631,7 +1657,7 @@ impl Scheduler {
                 if pid < 0 {
                     t.group == global
                 } else {
-                    t.pid == global
+                    t.tgid == global || t.pid == global
                 }
             }) {
                 return Err(ESRCH);
@@ -1703,22 +1729,26 @@ impl Scheduler {
             let Some((id, group, uid, euid)) = w.owner else {
                 return true;
             };
-            let mut info = Info::kernel(if w.sig == 0 { 29 } else { w.sig });
-            if w.sig != 0 {
-                info.code = if read { 1 } else { 2 };
-                info.sender = if read { 0x41 } else { 0x104 };
-                info.value = w.fd;
-            }
+            let info = if w.sig == 0 {
+                Info::kernel(29)
+            } else {
+                Info::poll(w.sig, read, w.fd)
+            };
+            let mut sent = BTreeSet::new();
             for t in self.live().chain(running) {
-                if (if group {
-                    t.group == id && t.pid == t.tgid
+                let matched = if group {
+                    t.group == id
                 } else {
-                    t.pid == id
-                }) && (euid == 0
-                    || [uid, euid]
-                        .iter()
-                        .any(|u| *u == t.creds.uid || *u == t.creds.suid))
+                    t.tgid == id || t.pid == id
+                };
+                if matched
+                    && !sent.contains(&t.tgid)
+                    && (euid == 0
+                        || [uid, euid]
+                            .iter()
+                            .any(|u| *u == t.creds.uid || *u == t.creds.suid))
                 {
+                    sent.insert(t.tgid);
                     let _ = t.queue_group_signal(info);
                 }
             }

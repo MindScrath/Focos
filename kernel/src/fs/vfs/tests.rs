@@ -2254,9 +2254,17 @@ fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
 
     hierarchy.unregister_process(2);
     assert_eq!(read_str("/cgroup/child/memory.current"), "0\n");
+    let removed_root = hierarchy.process_node(1);
     write_str("/cgroup/cgroup.procs", "1\n");
     assert_eq!(hierarchy.path_of_process(1), "/");
     vfs.rmdir("/", "/cgroup/child").unwrap();
+    // 命名空间根子组被 rmdir 后，relative_path 仍应回溯为 /.. 而不是拼出 //other。
+    assert_eq!(hierarchy.relative_path(1, removed_root), "/..");
+    vfs.mkdir("/", "/cgroup/other", 0o755).unwrap();
+    write_str("/cgroup/other/cgroup.procs", "1\n");
+    assert_eq!(hierarchy.relative_path(1, removed_root), "/../other");
+    write_str("/cgroup/cgroup.procs", "1\n");
+    vfs.rmdir("/", "/cgroup/other").unwrap();
     vfs.umount("/cgroup").unwrap();
 }
 

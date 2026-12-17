@@ -201,7 +201,7 @@ impl State {
         let value = usize::from_le_bytes(raw[..8].try_into().unwrap());
         let sig = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
         let sig = match u32::from_le_bytes(raw[12..16].try_into().unwrap()) {
-            0 if sig <= 64 => sig,
+            0 if (1..=64).contains(&sig) => sig,
             1 => 0,
             2 => return Err(EOPNOTSUPP),
             _ => return Err(EINVAL),

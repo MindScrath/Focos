@@ -72,6 +72,9 @@ impl Scheduler {
             Uts(n) => task.uts_ns = n,
             Net(n) => task.net_ns = n,
             Ipc(n) => {
+                if Rc::strong_count(&task.sem_undo_id) > 1 {
+                    return Err(EINVAL);
+                }
                 Self::detach_undo(task);
                 task.ipc_ns = n;
             }
@@ -88,13 +91,31 @@ impl Scheduler {
                 if Rc::strong_count(&task.fs_context) > 1 {
                     return Err(EINVAL);
                 }
+                let new_cwd = crate::fs::Vfs::from_namespace(n.clone())
+                    .open_as(
+                        PathBase::Root,
+                        "/",
+                        crate::fs::OpenFlags::RDONLY | crate::fs::OpenFlags::DIRECTORY,
+                        0,
+                        &FsCreds::root(),
+                    )
+                    .map_err(FsError::to_errno)?;
                 let mut ctx = task.fs_context.borrow_mut();
-                ctx.cwd = n.rebind_cwd(&task.mount_ns, &ctx.cwd);
-                ctx.root = ctx.root.as_ref().map(|r| n.rebind_cwd(&task.mount_ns, r));
+                ctx.cwd = new_cwd;
+                ctx.root = None;
                 task.mount_ns = n;
             }
         }
         Ok(0)
+    }
+
+    fn on_closed_file(task: &Task, file: &super::fd::OpenFile) {
+        if let Ok(q) = file.mq() {
+            q.borrow_mut().cancel(task);
+        }
+        if let Ok(node) = file.node() {
+            task.files.locks.release_inode(task.tgid, node.identity());
+        }
     }
 
     pub(super) fn syscall(
@@ -230,13 +251,10 @@ impl Scheduler {
             }
             nr::DUP => task.fds.dup(a)?,
             nr::DUP3 => {
-                let replaced = (a != b)
-                    .then(|| task.fds.get(b).ok())
-                    .flatten()
-                    .and_then(|f| f.node().ok().map(|n| n.identity()));
+                let replaced = (a != b).then(|| task.fds.get(b).ok()).flatten();
                 let fd = task.fds.dup3(a, b, c)?;
-                if let Some(key) = replaced {
-                    task.files.locks.release_inode(task.tgid, key);
+                if let Some(file) = replaced {
+                    Self::on_closed_file(task, &file);
                 }
                 fd
             }
@@ -1246,19 +1264,14 @@ impl Scheduler {
                 }) {
                     Ok(new_fd) => {
                         if let Ok(opened) = task.fds.get(new_fd)
-                            && opened.node().is_ok_and(|n| {
-                                n.stats().is_ok_and(|st| {
-                                    matches!(st.magic, 0x9fa0 | crate::fs::CGROUP2_SUPER_MAGIC)
-                                })
-                            })
+                            && let Ok(desc) = opened.any_node()
+                            && let Ok(st) = desc.stats()
+                            && matches!(st.magic, 0x9fa0 | crate::fs::CGROUP2_SUPER_MAGIC)
                         {
                             opened.set_opener(task.opener_creds());
-                            if opened
-                                .node()
-                                .is_ok_and(|n| n.stats().is_ok_and(|st| st.magic == 0x9fa0))
-                                && let Ok(meta) = opened.metadata()
+                            if st.magic == 0x9fa0
                                 && let Some((pid, name)) =
-                                    crate::fs::vfs::pseudo::namespace_handle(meta.ino)
+                                    crate::fs::vfs::pseudo::namespace_handle(desc.identity().1)
                             {
                                 use super::Namespace::*;
                                 let target = match self.check_proc_ptrace_read(
@@ -1295,21 +1308,15 @@ impl Scheduler {
                 }
             }
             nr::CLOSE => {
-                if let Ok(q) = task.fds.get(a)?.mq() {
-                    q.borrow_mut().cancel(task)
-                }
-                if let Ok(file) = task.fds.get(a)
-                    && let Ok(node) = file.node()
-                {
-                    task.files.locks.release_inode(task.tgid, node.identity());
-                }
+                let file = task.fds.get(a)?;
                 task.fds.close(a)?;
+                Self::on_closed_file(task, &file);
                 let _ = task.files.mappings.reap();
                 0
             }
             nr::CLOSE_RANGE => {
-                for key in task.fds.close_range(a, b, c)? {
-                    task.files.locks.release_inode(task.tgid, key);
+                for file in task.fds.close_range(a, b, c)? {
+                    Self::on_closed_file(task, &file);
                 }
                 let _ = task.files.mappings.reap();
                 0
@@ -3228,8 +3235,8 @@ impl Scheduler {
                     action.handler == 1
                 });
                 task.fds = task.fds.fork_copy();
-                for key in task.fds.on_exec() {
-                    task.files.locks.release_inode(task.tgid, key);
+                for file in task.fds.on_exec() {
+                    Self::on_closed_file(task, &file);
                 }
                 return Ok(Action::Exec);
             }

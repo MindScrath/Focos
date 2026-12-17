@@ -2277,9 +2277,7 @@ impl Vfs {
             }
             creds.check_access(&resolved.meta, mask)?;
         }
-        if !path_only {
-            resolved.mount.fs.on_open(resolved.meta.ino, flags)?;
-        }
+        resolved.mount.fs.on_open(resolved.meta.ino, flags)?;
         let mut truncated_existing = false;
         if flags.contains(OpenFlags::TRUNC)
             && writable
@@ -2626,7 +2624,8 @@ impl Vfs {
     ) -> Result<Metadata, FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        Ok(self.resolve_existing(cwd, path, follow_last, creds)?.meta)
+        let resolved = self.resolve_existing(cwd, path, follow_last, creds)?;
+        resolved.mount.fs.stat(resolved.meta.ino)
     }
 
     pub fn read_dir<'a>(
