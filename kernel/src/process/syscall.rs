@@ -68,6 +68,68 @@ impl Scheduler {
                 len
             }
             nr::EVENTFD2 => task.fds.eventfd(a as u32, b)?,
+            nr::INOTIFY_INIT1 => task
+                .fds
+                .inotify(volume.vfs.inotify_hub(), task.creds.euid, a)?,
+            nr::INOTIFY_ADD_WATCH => {
+                use crate::fs::{
+                    IN_ADD_WATCH_VALID, IN_DONT_FOLLOW, IN_MASK_ADD, IN_MASK_CREATE, IN_ONLYDIR,
+                    MAY_READ, OpenFlags, encode_sdev,
+                };
+                let file = task.fds.get(a)?;
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let inst = file.inotify()?.clone();
+                let mask = c as u32;
+                // Linux 仅要求 mask 含任一已知 ALL_INOTIFY_BITS 位（含控制标志位），未知位忽略。
+                if (mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0)
+                    || (mask & IN_ADD_WATCH_VALID == 0)
+                {
+                    return Err(EINVAL);
+                }
+                let clean_mask = mask & IN_ADD_WATCH_VALID;
+                let raw = task.memory.borrow().string(b, 4096)?;
+                let path = task.path(-100isize as usize, &raw)?;
+                let mut open_flags = OpenFlags::PATH;
+                if clean_mask & IN_DONT_FOLLOW != 0 {
+                    open_flags |= OpenFlags::NOFOLLOW;
+                }
+                if clean_mask & IN_ONLYDIR != 0 {
+                    open_flags |= OpenFlags::DIRECTORY;
+                }
+                let creds = task.fs_creds();
+                let desc = self.with_proc_view(task, || {
+                    volume
+                        .vfs
+                        .open_as(path.base(), &path.name, open_flags, 0, &creds)
+                        .map_err(FsError::to_errno)
+                })?;
+                let meta = desc.stat().map_err(FsError::to_errno)?;
+                creds
+                    .check_access(&meta, MAY_READ)
+                    .map_err(FsError::to_errno)?;
+                let key = desc.identity();
+                let sdev = encode_sdev(meta.dev);
+                volume
+                    .vfs
+                    .inotify_hub()
+                    .add_watch(&inst, key, sdev, clean_mask)
+                    .map_err(FsError::to_errno)? as usize
+            }
+            nr::INOTIFY_RM_WATCH => {
+                let file = task.fds.get(a)?;
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let inst = file.inotify()?.clone();
+                volume
+                    .vfs
+                    .inotify_hub()
+                    .remove_watch(&inst, b as i32)
+                    .map_err(FsError::to_errno)?;
+                0
+            }
             nr::EPOLL_CREATE1 => task.fds.epoll_create(a)?,
             nr::EPOLL_CTL => {
                 const EPOLL_CTL_DEL: usize = 2;
@@ -484,13 +546,9 @@ impl Scheduler {
                 }
                 let path = task.path(-100isize as usize, &task.memory.borrow().string(a, 4096)?)?;
                 let node = match self.with_proc_view(task, || {
-                    volume.open_at_as_fs_err(
-                        path.base(),
-                        &path.name,
-                        OpenFlags::WRONLY,
-                        0,
-                        &task.fs_creds(),
-                    )
+                    volume
+                        .vfs
+                        .open_for_truncate_as(path.base(), &path.name, &task.fs_creds())
                 }) {
                     Ok(node) => node,
                     Err(FsError::ExternalFd(pid, target_fd)) => {
@@ -580,6 +638,7 @@ impl Scheduler {
                     }
                     modified = true;
                 }
+                node.notify_modify();
                 if modified {
                     node.clear_suid_sgid_if_unprivileged(&task.fs_creds())
                         .map_err(FsError::to_errno)?;
@@ -1077,7 +1136,7 @@ impl Scheduler {
                 task.fs_creds()
                     .check_access(&meta, MAY_EXEC)
                     .map_err(FsError::to_errno)?;
-                task.fs_context.borrow_mut().cwd = dir.clone();
+                task.fs_context.borrow_mut().cwd = dir.clone_anchor();
                 0
             }
             nr::OPENAT => {
@@ -2049,7 +2108,7 @@ impl Scheduler {
                             0,
                             old_id,
                             0,
-                            Some([task.pid, task.tgid, task.group, task.session]),
+                            &[[task.pid, task.tgid, task.group, task.session]],
                         );
                     }
                 }
@@ -3369,7 +3428,7 @@ impl Scheduler {
                 0,
                 old_group,
                 0,
-                Some([task.pid, task.tgid, task.group, task.session]),
+                &[[task.pid, task.tgid, task.group, task.session]],
             );
         }
         Ok(())
@@ -4412,7 +4471,14 @@ fn pio(
             })();
             let got = match op {
                 Ok(n) => n,
-                Err(_) if done > 0 => return Ok(Action::Return(done)),
+                Err(_) if done > 0 => {
+                    if write {
+                        node.notify_modify();
+                    } else {
+                        node.notify_access();
+                    }
+                    return Ok(Action::Return(done));
+                }
                 Err(e) => return Err(e),
             };
             if write && done == 0 && got != 0 {
@@ -4422,9 +4488,23 @@ fn pio(
             done += got;
             offset = offset.saturating_add(got as u64);
             if got < n {
+                if done > 0 {
+                    if write {
+                        node.notify_modify();
+                    } else {
+                        node.notify_access();
+                    }
+                }
                 return Ok(Action::Return(done));
             }
             pos += got;
+        }
+    }
+    if done > 0 {
+        if write {
+            node.notify_modify();
+        } else {
+            node.notify_access();
         }
     }
     Ok(Action::Return(done))
@@ -4556,12 +4636,12 @@ fn io(
         };
         return Pending::Write(op).start(task, frequency);
     }
-    if file.is_eventfd() || file.is_timerfd() || file.is_signalfd() {
+    if file.is_eventfd() || file.is_timerfd() || file.is_signalfd() || file.is_inotify() {
         if file.is_eventfd() && ((write && !file.can_write()) || (!write && !file.can_read())) {
             return Err(EBADF);
         }
         if write {
-            if file.is_timerfd() || file.is_signalfd() {
+            if file.is_timerfd() || file.is_signalfd() || file.is_inotify() {
                 return Err(EINVAL);
             }
             let op = EventFdWrite {
@@ -4733,6 +4813,9 @@ impl FdRead {
         if self.file.is_signalfd() {
             return self.advance_signalfd(task, nonblocking);
         }
+        if self.file.is_inotify() {
+            return self.advance_inotify(task, nonblocking);
+        }
         if self.total < 8 {
             return Err(EINVAL);
         }
@@ -4802,6 +4885,45 @@ impl FdRead {
             write_iovecs_slice(&task.memory.borrow(), &self.vectors, done, &raw)?;
             done += ENTRY;
             self.progress += ENTRY;
+        }
+        if done > 0 {
+            Ok(Some(done))
+        } else if nonblocking {
+            Err(EAGAIN)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn advance_inotify(&mut self, task: &mut Task, nonblocking: bool) -> Result<Option<usize>> {
+        let inst = self.file.inotify()?;
+        let mut done = 0usize;
+        while let Some(need) = inst.next_event_len() {
+            if need > self.total - done {
+                return if done > 0 {
+                    Ok(Some(done))
+                } else {
+                    Err(EINVAL)
+                };
+            }
+            if let Err(e) = check_iovecs_slice(&task.memory.borrow(), &self.vectors, done, need) {
+                return if done > 0 { Ok(Some(done)) } else { Err(e) };
+            }
+            let mut buf = io_buffer(need)?;
+            let n = match inst.pop_event(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => {
+                    return if done > 0 {
+                        Ok(Some(done))
+                    } else {
+                        Err(err.to_errno())
+                    };
+                }
+            };
+            write_iovecs_slice(&task.memory.borrow(), &self.vectors, done, &buf[..n])?;
+            done += n;
+            self.progress += n;
         }
         if done > 0 {
             Ok(Some(done))
@@ -5391,11 +5513,11 @@ fn getdents(task: &Task, fd: usize, address: usize, count: usize) -> Result<usiz
         // linux_dirent64 头长 19，名字含 NUL，整个记录按 8 字节对齐。
         let len = (20 + entry.name.len()).next_multiple_of(8);
         if len > count - written {
-            return if written == 0 {
-                Err(EINVAL)
-            } else {
-                Ok(written)
-            };
+            if written == 0 {
+                return Err(EINVAL);
+            }
+            open.notify_access();
+            return Ok(written);
         }
         let mut bytes = io_buffer(len)?;
         bytes[..8].copy_from_slice(&entry.ino.to_le_bytes());
@@ -5421,6 +5543,9 @@ fn getdents(task: &Task, fd: usize, address: usize, count: usize) -> Result<usiz
         open.seek(SeekFrom::Start((index + 1) as u64))
             .map_err(FsError::to_errno)?;
         written += len;
+    }
+    if written > 0 {
+        open.notify_access();
     }
     Ok(written)
 }
@@ -5816,6 +5941,13 @@ impl Scheduler {
         let file = task.fds.get(fd)?;
         if file.is_path_only() {
             return Err(EBADF);
+        }
+        if req == FIONREAD
+            && let Ok(inst) = file.inotify()
+        {
+            let bytes = inst.queued_bytes().min(i32::MAX as usize) as i32;
+            task.memory.borrow().write(arg, &bytes.to_le_bytes())?;
+            return Ok(0);
         }
         if req == RTC_RD_TIME {
             let meta = file.metadata()?;
@@ -6546,6 +6678,14 @@ fn copy_between_fds(
             break;
         }
     }
+    if total > 0 {
+        src_node.notify_access();
+        if off_out.is_some()
+            && let Ok(dst_node) = dst.node()
+        {
+            dst_node.notify_modify();
+        }
+    }
     if let Some(off) = off_in {
         mem.write(off_in_ptr, &(off as i64).to_le_bytes())?;
     }
@@ -6958,13 +7098,24 @@ fn handle_splice(
             break;
         }
     }
-    if total > 0
-        && let Ok(dst_node) = dst.node()
-        && dst_node.kind() == NodeKind::RegularFile
-    {
-        dst_node
-            .clear_suid_sgid_if_unprivileged(&task.fs_creds())
-            .map_err(FsError::to_errno)?;
+    if total > 0 {
+        if off_in.is_some()
+            && let Ok(src_node) = src.node()
+        {
+            src_node.notify_access();
+        }
+        if off_out.is_some()
+            && let Ok(dst_node) = dst.node()
+        {
+            dst_node.notify_modify();
+        }
+        if let Ok(dst_node) = dst.node()
+            && dst_node.kind() == NodeKind::RegularFile
+        {
+            dst_node
+                .clear_suid_sgid_if_unprivileged(&task.fs_creds())
+                .map_err(FsError::to_errno)?;
+        }
     }
     if let Some(off) = off_in {
         task.memory

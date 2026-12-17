@@ -16,6 +16,7 @@ pub enum FsError {
     NotPermitted,
     ReadOnly,
     NoSpace,
+    TooManyOpenFiles,
     NoMemory,
     BadFd,
     Io,
@@ -58,6 +59,7 @@ impl FsError {
             Self::InvalidInput => 22,     // EINVAL
             Self::FileTooLarge => 27,     // EFBIG
             Self::NoSpace => 28,          // ENOSPC
+            Self::TooManyOpenFiles => 24, // EMFILE
             Self::IllegalSeek => 29,      // ESPIPE
             Self::ReadOnly => 30,         // EROFS
             Self::TooManyLinks => 31,     // EMLINK

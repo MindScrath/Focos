@@ -331,6 +331,7 @@ impl Executable {
 
     pub fn read_exact_at(&self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
         self.check_range(offset, buf.len())?;
+        let non_empty = !buf.is_empty();
         while !buf.is_empty() {
             let n = self.node.read_at(offset, buf).map_err(FsError::to_errno)?;
             if n == 0 {
@@ -340,6 +341,9 @@ impl Executable {
                 .overlay_read(&self.node, offset, &mut buf[..n]);
             offset += n as u64;
             buf = &mut buf[n..];
+        }
+        if non_empty {
+            self.node.notify_access();
         }
         Ok(())
     }

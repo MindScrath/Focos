@@ -13,8 +13,9 @@ use core::sync::atomic::Ordering;
 use spin::Mutex;
 
 use super::{
-    DirEntry, FileTime, FsCreds, Metadata, Mount, MountAttachment, MountId, MountNamespace,
-    NodeKind, OpenFlags, SeekFrom, SharedVfsCore, parent_inode,
+    DirEntry, FileTime, FsCreds, IN_ACCESS, IN_ATTRIB, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_MODIFY,
+    Metadata, Mount, MountAttachment, MountId, MountNamespace, NodeKind, OpenFlags, SeekFrom,
+    SharedVfsCore, parent_inode,
 };
 use crate::fs::error::FsError;
 
@@ -46,17 +47,22 @@ pub struct OpenFileDescription {
     flags: OpenFlags,
     offset: Mutex<u64>,
     path_hint: String,
+    parent_entry: Option<(u64, String)>,
+    silent_inotify: bool,
     // 历史 fd 让核心活到 mount 完成注销和 inode 回收。
     pub(super) core: Arc<SharedVfsCore>,
 }
 
 impl OpenFileDescription {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mount: Arc<Mount>,
         ino: u64,
         kind: NodeKind,
         flags: OpenFlags,
         path_hint: String,
+        parent_entry: Option<(u64, String)>,
+        silent_inotify: bool,
         core: &Arc<SharedVfsCore>,
     ) -> Self {
         if !flags.contains(OpenFlags::PATH)
@@ -72,8 +78,30 @@ impl OpenFileDescription {
             flags,
             offset: Mutex::new(0),
             path_hint,
+            parent_entry,
+            silent_inotify,
             core: core.clone(),
         }
+    }
+
+    pub fn notify_access(&self) {
+        self.notify_self_and_parent(IN_ACCESS);
+    }
+
+    pub fn notify_modify(&self) {
+        self.notify_self_and_parent(IN_MODIFY);
+    }
+
+    fn notify_self_and_parent(&self, mask: u32) {
+        let parent = self.parent_entry.as_ref().map(|(p, n)| (*p, n.as_str()));
+        self.core.notify_inode_and_parent(
+            self.mount.fs_key,
+            self.ino,
+            parent,
+            mask,
+            0,
+            self.kind == NodeKind::Directory,
+        );
     }
 
     /// 标识同一个后端 inode，多个挂载别名共享映射页和文件锁。
@@ -85,6 +113,12 @@ impl OpenFileDescription {
         (self.mount.id, self.ino)
     }
 
+    /// 创建专供 `cwd`/`root` 锚定使用的静默目录描述符副本（固定 `OpenFlags::PATH`、`silent_inotify: true`），
+    /// 避免拖延原 fd 关闭时的 `IN_CLOSE_NOWRITE` 或在销毁时多发未配对关闭事件。
+    pub fn clone_anchor(&self) -> Arc<Self> {
+        self.rebind_mount(self.mount.clone())
+    }
+
     pub(crate) fn rebind_mount(&self, new_mount: Arc<Mount>) -> Arc<Self> {
         debug_assert_eq!(self.kind, NodeKind::Directory);
         // self 保证原 inode 的打开引用在登记新句柄期间仍然存在。
@@ -94,9 +128,11 @@ impl OpenFileDescription {
             mount: new_mount,
             ino: self.ino,
             kind: self.kind,
-            flags: self.flags,
-            offset: Mutex::new(self.offset()),
+            flags: OpenFlags::PATH,
+            offset: Mutex::new(0),
             path_hint: self.path_hint.clone(),
+            parent_entry: self.parent_entry.clone(),
+            silent_inotify: true,
             core: self.core.clone(),
         })
     }
@@ -307,6 +343,10 @@ impl OpenFileDescription {
         let mut off = self.offset.lock();
         let n = self.mount.fs.read_at(self.ino, *off, buf)?;
         *off = off.saturating_add(n as u64);
+        drop(off);
+        if n > 0 {
+            self.notify_self_and_parent(IN_ACCESS);
+        }
         Ok(n)
     }
 
@@ -325,13 +365,19 @@ impl OpenFileDescription {
             self.mount.check_inode_writable(self.ino)?;
         }
         let mut off = self.offset.lock();
-        if append && self.kind == NodeKind::RegularFile {
+        let n = if append && self.kind == NodeKind::RegularFile {
             let (new_end, n) = self.mount.fs.append_at(self.ino, data)?;
             *off = new_end;
-            return Ok(n);
+            n
+        } else {
+            let n = self.mount.fs.write_at(self.ino, *off, data)?;
+            *off = off.saturating_add(n as u64);
+            n
+        };
+        drop(off);
+        if n > 0 {
+            self.notify_self_and_parent(IN_MODIFY);
         }
-        let n = self.mount.fs.write_at(self.ino, *off, data)?;
-        *off = off.saturating_add(n as u64);
         Ok(n)
     }
 
@@ -373,12 +419,16 @@ impl OpenFileDescription {
 
     pub fn set_times_as(&self, times: [FileTime; 2], creds: &FsCreds) -> Result<(), FsError> {
         let _op = self.core.op_lock.lock();
-        self.mount.set_times_as(self.ino, times, creds)
+        self.mount.set_times_as(self.ino, times, creds)?;
+        self.notify_self_and_parent(IN_ATTRIB);
+        Ok(())
     }
 
     pub fn set_mode(&self, mode: u16) -> Result<(), FsError> {
         self.mount.check_writable()?;
-        self.mount.fs.set_mode(self.ino, mode & 0o7777)
+        self.mount.fs.set_mode(self.ino, mode & 0o7777)?;
+        self.notify_self_and_parent(IN_ATTRIB);
+        Ok(())
     }
 
     pub fn clear_suid_sgid_if_unprivileged(&self, creds: &FsCreds) -> Result<(), FsError> {
@@ -397,7 +447,9 @@ impl OpenFileDescription {
         creds: &FsCreds,
     ) -> Result<(), FsError> {
         self.mount.check_writable()?;
-        self.mount.fs.set_owner_as(self.ino, uid, gid, creds)
+        self.mount.fs.set_owner_as(self.ino, uid, gid, creds)?;
+        self.notify_self_and_parent(IN_ATTRIB);
+        Ok(())
     }
 
     pub fn init_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
@@ -439,7 +491,9 @@ impl OpenFileDescription {
         if self.kind != NodeKind::RegularFile || !self.writable() {
             return Err(FsError::InvalidInput);
         }
-        self.mount.fs.truncate(self.ino, size)
+        self.mount.fs.truncate(self.ino, size)?;
+        self.notify_self_and_parent(IN_MODIFY);
+        Ok(())
     }
 
     pub fn sync(&self) -> Result<(), FsError> {
@@ -464,6 +518,14 @@ impl OpenFileDescription {
 
 impl Drop for OpenFileDescription {
     fn drop(&mut self) {
+        if !self.silent_inotify && !self.flags.contains(OpenFlags::PATH) {
+            let mask = if self.writable() {
+                IN_CLOSE_WRITE
+            } else {
+                IN_CLOSE_NOWRITE
+            };
+            self.notify_self_and_parent(mask);
+        }
         self.core
             .release_open_inode(self.mount.fs_key, self.ino, &self.mount.fs);
         if self.writable() && matches!(self.kind, NodeKind::RegularFile | NodeKind::Symlink) {

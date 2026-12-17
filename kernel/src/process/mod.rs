@@ -2262,7 +2262,7 @@ impl Scheduler {
                 child.pid,
                 child.group,
                 child.session,
-                Some([task.pid, task.tgid, task.group, task.session]),
+                &[[task.pid, task.tgid, task.group, task.session]],
             );
             child.pidfd_state.mark_reaped();
             runtime::unregister_tgid(child.pid);
@@ -2402,7 +2402,7 @@ impl Scheduler {
                     child.pid,
                     child.group,
                     child.session,
-                    Some([task.pid, task.tgid, task.group, task.session]),
+                    &[[task.pid, task.tgid, task.group, task.session]],
                 );
                 child.pidfd_state.mark_reaped();
                 runtime::unregister_tgid(child.pid);
@@ -2557,8 +2557,8 @@ impl Scheduler {
         }
     }
 
-    fn is_pid_referenced(&self, global_id: usize, active: Option<[usize; 4]>) -> bool {
-        active.is_some_and(|ids| ids.contains(&global_id))
+    fn is_pid_referenced(&self, global_id: usize, active: &[[usize; 4]]) -> bool {
+        active.iter().any(|ids| ids.contains(&global_id))
             || self.live().any(|t| {
                 t.pid == global_id
                     || t.tgid == global_id
@@ -2577,7 +2577,7 @@ impl Scheduler {
         pid: usize,
         group: usize,
         session: usize,
-        active: Option<[usize; 4]>,
+        active: &[[usize; 4]],
     ) {
         for id in [pid, group, session] {
             if id != 0 && !self.is_pid_referenced(id, active) {
@@ -2625,7 +2625,7 @@ impl Scheduler {
 
     /// 非根 PID 命名空间的 PID 1 退出时，标记命名空间死亡并对残留成员走正常 SIGKILL 退出路径，
     /// 保留父进程在命名空间之外的僵尸供外部 `wait` 观察 `WIFSIGNALED(SIGKILL)`。
-    fn zap_pid_ns(&mut self, ns: &Rc<PidNamespace>, active: Option<[usize; 4]>) {
+    fn zap_pid_ns(&mut self, ns: &Rc<PidNamespace>, active: &[[usize; 4]]) {
         ns.mark_dead();
         loop {
             let member = if let Some(t) = self
@@ -2640,7 +2640,7 @@ impl Scheduler {
                     .map(|i| self.blocked.swap_remove(i).0)
             };
             let Some(member) = member else { break };
-            let _ = self.exit_task(member, 9, true);
+            let _ = self.exit_task_with_outer(member, 9, true, active);
         }
         let parent_outside_ns = |parent_tgid: usize| {
             self.ready
@@ -2665,6 +2665,16 @@ impl Scheduler {
     }
 
     fn exit_task(&mut self, task: Task, status: i32, whole_group: bool) -> Option<i32> {
+        self.exit_task_with_outer(task, status, whole_group, &[])
+    }
+
+    fn exit_task_with_outer(
+        &mut self,
+        task: Task,
+        status: i32,
+        whole_group: bool,
+        outer_active: &[[usize; 4]],
+    ) -> Option<i32> {
         if whole_group {
             self.end_peers(task.tgid);
         }
@@ -2712,12 +2722,13 @@ impl Scheduler {
             runtime::unregister_tgid(1);
             return Some(status);
         }
-        let active_refs = [task.pid, task.tgid, task.group, task.session];
+        let mut active_chain = outer_active.to_vec();
+        active_chain.push([task.pid, task.tgid, task.group, task.session]);
         if !task.pid_ns.is_root()
             && task.pid_ns.child_reaper_tgid() == Some(task.tgid)
             && !task.pid_ns.is_dead()
         {
-            self.zap_pid_ns(&task.pid_ns, Some(active_refs));
+            self.zap_pid_ns(&task.pid_ns, &active_chain);
         }
         // 按每个子进程/僵尸自己的 PID 命名空间选取收养者；仅当子进程本身是其命名空间的
         // `child_reaper` 时，才回退到退出父进程所在命名空间。
@@ -2782,7 +2793,7 @@ impl Scheduler {
             true
         });
         for (z_ns, z_pid, z_group, z_session) in auto_reaped {
-            self.reap_pid_refs(&z_ns, z_pid, z_group, z_session, Some(active_refs));
+            self.reap_pid_refs(&z_ns, z_pid, z_group, z_session, &active_chain);
         }
         for (zpid, zuid, zstatus, reaper) in reparented_zombies {
             if let Some(r) = self.live().find(|t| t.tgid == reaper) {
@@ -2810,7 +2821,13 @@ impl Scheduler {
                 .live()
                 .any(|t| t.tgid == task.parent && t.auto_reap_children())
         {
-            self.reap_pid_refs(&task.pid_ns, task.tgid, task.group, task.session, None);
+            self.reap_pid_refs(
+                &task.pid_ns,
+                task.tgid,
+                task.group,
+                task.session,
+                outer_active,
+            );
             task.pidfd_state.mark_reaped();
             runtime::unregister_tgid(task.tgid);
             return None;
