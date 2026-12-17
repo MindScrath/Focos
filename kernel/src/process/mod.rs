@@ -858,11 +858,11 @@ impl Task {
     }
 
     pub(super) fn is_chrooted(&self) -> bool {
-        self.fs_context.borrow().root.as_ref().is_some_and(|r| {
-            r.directory_path_relative_to(&self.mount_ns, None)
-                .as_deref()
-                != Ok("/")
-        })
+        self.fs_context
+            .borrow()
+            .root
+            .as_ref()
+            .is_some_and(|r| self.mount_ns.topmost_root_identity().ok() != Some(r.mount_identity()))
     }
 
     /// 统一 `ptrace_may_access` 门控（覆盖 `/proc`、`process_vm_rw`、`kcmp` 与僵尸目标）。

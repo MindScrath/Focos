@@ -14307,6 +14307,8 @@ fn check_chroot() {
         );
         assert!(pfd >= 0);
         assert_eq!(call(NR_CLOSE, pfd as usize, 0, 0), 0);
+        // chroot("/") 等于当前命名空间顶层根，不视为 chroot 监牢，仍可创建 userns
+        assert_eq!(call(97, 0x1000_0000, 0, 0), 0);
         exit(0);
     }
     assert_eq!(wait(root_chroot), 0);

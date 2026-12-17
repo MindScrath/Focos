@@ -1049,6 +1049,26 @@ impl MountNamespace {
         &self.core
     }
 
+    fn topmost_root_node(&self) -> Result<ResolvedNode, FsError> {
+        let mount = self.mounts.read()[0].clone();
+        let meta = mount.fs.stat(mount.root_ino)?;
+        let mut root = ResolvedNode {
+            mount,
+            meta,
+            parent_ino: None,
+            parent_meta: None,
+            abs_path: "/".into(),
+        };
+        self.enter_topmost_mount(&mut root)?;
+        Ok(root)
+    }
+
+    /// 返回当前挂载命名空间顶层根节点 `/` 的 `(MountId, ino)`（穿透 `/` 上的覆盖挂载）。
+    pub fn topmost_root_identity(&self) -> Result<(MountId, u64), FsError> {
+        let root = self.topmost_root_node()?;
+        Ok((root.mount.id, root.meta.ino))
+    }
+
     pub fn clone_namespace(&self) -> Arc<Self> {
         let _op = self.core.op_lock.lock();
         let mounts = self.mounts.read();
@@ -3224,17 +3244,7 @@ impl Vfs {
                 abs_path: root.path_hint_in(&self.ns),
             });
         }
-        let mount = self.ns.mounts.read()[0].clone();
-        let meta = mount.fs.stat(mount.root_ino)?;
-        let mut root = ResolvedNode {
-            mount,
-            meta,
-            parent_ino: None,
-            parent_meta: None,
-            abs_path: "/".into(),
-        };
-        self.ns.enter_topmost_mount(&mut root)?;
-        Ok(root)
+        self.ns.topmost_root_node()
     }
 
     fn is_chroot_root(&self, cur: &ResolvedNode) -> bool {
