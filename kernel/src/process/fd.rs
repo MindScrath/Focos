@@ -866,6 +866,25 @@ impl OpenFile {
             | Kind::Inotify(_) => false,
         }
     }
+    pub fn is_socket_pair(&self) -> bool {
+        matches!(self.kind, Kind::SocketPair { .. })
+    }
+
+    pub fn peek_pair(&self, dst: &mut [u8]) -> Result<usize> {
+        let Kind::SocketPair { rx, .. } = &self.kind else {
+            return Err(ENOTSOCK);
+        };
+        let p = rx.borrow();
+        if p.bytes.is_empty() && p.writers > 0 && !dst.is_empty() {
+            return Err(EAGAIN);
+        }
+        let n = dst.len().min(p.bytes.len());
+        for (to, from) in dst.iter_mut().zip(&p.bytes) {
+            *to = *from;
+        }
+        Ok(n)
+    }
+
     pub fn socket(&self) -> Result<&Rc<crate::net::Socket>> {
         match &self.kind {
             Kind::Socket { socket, .. } => Ok(socket),
@@ -2041,6 +2060,15 @@ impl Fds {
             4 => {
                 if file.is_path_only() {
                     return Err(EBADF);
+                }
+                if file.flags() & APPEND != 0
+                    && arg & APPEND == 0
+                    && let Ok(node) = file.node()
+                    && node.inode_flags().map_err(FsError::to_errno)?.unwrap_or(0)
+                        & crate::fs::vfs::FS_APPEND_FL
+                        != 0
+                {
+                    return Err(EPERM);
                 }
                 file.set_flags(arg);
                 Ok(0)

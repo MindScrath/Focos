@@ -577,6 +577,18 @@ impl OpenFileDescription {
         self.mount.fs.init_owner(self.ino, uid, gid)
     }
 
+    pub fn inode_flags(&self) -> Result<Option<u32>, FsError> {
+        self.mount.fs.inode_flags(self.ino)
+    }
+
+    pub fn set_inode_flags(&self, flags: u32) -> Result<(), FsError> {
+        let _guard = self.core.op_lock.lock();
+        self.mount.check_writable()?;
+        self.mount.fs.set_inode_flags(self.ino, flags)?;
+        self.notify_self_and_parent(IN_ATTRIB);
+        Ok(())
+    }
+
     pub fn stat(&self) -> Result<Metadata, FsError> {
         self.mount.fs.stat(self.ino)
     }
@@ -777,5 +789,24 @@ impl<F: Clone> FdTable<F> {
 
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+}
+
+impl OpenFileDescription {
+    pub fn xattr(
+        &self,
+        op: super::Xattr,
+        creds: &FsCreds,
+        admin: bool,
+    ) -> Result<Vec<u8>, FsError> {
+        let _guard = self.core.op_lock.lock();
+        let write = op.writes();
+        let result = self
+            .mount
+            .xattr(&self.mount.fs.stat(self.ino)?, op, creds, admin)?;
+        if write {
+            self.notify_self_and_parent(IN_ATTRIB);
+        }
+        Ok(result)
     }
 }

@@ -23,6 +23,8 @@ pub enum FsError {
     Io,
     Corrupted,
     Unsupported,
+    NoData,
+    NotSupported,
     TooManySymlinks,
     NameTooLong,
     FileTooLarge,
@@ -67,6 +69,8 @@ impl FsError {
             Self::TooManyLinks => 31,     // EMLINK
             Self::BrokenPipe => 32,       // EPIPE
             Self::NameTooLong => 36,      // ENAMETOOLONG
+            Self::NoData => 61,           // ENODATA
+            Self::NotSupported => 95,     // EOPNOTSUPP
             Self::Unsupported => 38,      // ENOSYS
             Self::NotEmpty => 39,         // ENOTEMPTY
             Self::TooManySymlinks => 40,  // ELOOP

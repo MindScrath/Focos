@@ -11,6 +11,8 @@ pub mod loopdev;
 pub mod pseudo;
 pub mod tmpfs;
 pub mod tty;
+mod xattr;
+pub use xattr::Xattr;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
@@ -46,6 +48,8 @@ pub use tty::{SerialBackend, Termios, Termios2, TtyConsole, TtyReadWait, Winsize
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 
+pub const FS_IMMUTABLE_FL: u32 = 0x10;
+pub const FS_APPEND_FL: u32 = 0x20;
 pub const MAY_EXEC: u8 = 1;
 pub const MAY_WRITE: u8 = 2;
 pub const MAY_READ: u8 = 4;
@@ -325,6 +329,12 @@ pub trait Filesystem: Send + Sync {
     }
 
     /// 伪文件系统可为少数控制文件（如 `/proc/<pid>/{uid_map,gid_map,setgroups}`）开放写入。
+    fn inode_flags(&self, _ino: u64) -> Result<Option<u32>, FsError> {
+        Ok(None)
+    }
+    fn set_inode_flags(&self, _ino: u64, _flags: u32) -> Result<(), FsError> {
+        Err(FsError::NotSupported)
+    }
     fn allows_inode_write(&self, _ino: u64) -> bool {
         false
     }
@@ -338,6 +348,10 @@ pub trait Filesystem: Send + Sync {
             FsError::Unsupported
         })
     }
+    fn xattr(&self, _ino: u64, _op: Xattr, _admin: bool) -> Result<Vec<u8>, FsError> {
+        Err(FsError::NotSupported)
+    }
+
     fn set_mode(&self, _ino: u64, _mode: u16) -> Result<(), FsError> {
         Err(if self.is_read_only() {
             FsError::ReadOnly
@@ -2253,6 +2267,17 @@ impl Vfs {
             && resolved.meta.kind.writes_filesystem_data()
         {
             resolved.mount.check_inode_writable(resolved.meta.ino)?;
+            let bits = resolved
+                .mount
+                .fs
+                .inode_flags(resolved.meta.ino)?
+                .unwrap_or(0);
+            if bits & FS_IMMUTABLE_FL != 0
+                || (bits & FS_APPEND_FL != 0
+                    && (!flags.contains(OpenFlags::APPEND) || flags.contains(OpenFlags::TRUNC)))
+            {
+                return Err(FsError::NotPermitted);
+            }
         }
         if writable
             && resolved.meta.kind == NodeKind::BlockDevice

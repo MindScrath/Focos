@@ -15,6 +15,7 @@ mod shm;
 mod signal;
 mod syscall;
 mod sysv_ipc;
+mod xattr;
 
 use crate::{
     fs::{
@@ -1301,6 +1302,7 @@ impl Wait {
             Self::Read(fd) | Self::Connect(fd) | Self::SocketWrite(fd) => {
                 fds.get(*fd).is_ok_and(|f| f.has_external_wakeup())
             }
+            Self::Pending(Pending::Messages(m)) => m.external_wakeup(),
             Self::Pending(Pending::FdRead(read)) => read.external_wakeup(),
             Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
             Self::Pending(Pending::Epoll(epoll)) => epoll.external_wakeup(),
@@ -1310,6 +1312,7 @@ impl Wait {
 }
 
 enum Pending {
+    Messages(syscall::messages::Messages),
     Write(syscall::PipeWrite),
     EventFdWrite(syscall::EventFdWrite),
     FdRead(syscall::FdRead),
@@ -1320,6 +1323,7 @@ enum Pending {
 impl Pending {
     fn written(&self) -> usize {
         match self {
+            Self::Messages(m) => m.done,
             Self::Write(write) => write.written(),
             Self::EventFdWrite(write) => write.written(),
             Self::FdRead(read) => read.progress(),
@@ -1334,6 +1338,7 @@ impl Pending {
     }
     fn advance(&mut self, task: &mut Task, frequency: u64) -> Result<Option<usize>> {
         match self {
+            Self::Messages(m) => m.advance(task, frequency),
             Self::Write(write) => write.advance(task),
             Self::EventFdWrite(write) => write.advance(task),
             Self::FdRead(read) => read.advance(task),
@@ -3079,6 +3084,7 @@ impl Scheduler {
                                         .get(*fd)
                                         .ok()
                                         .and_then(|f| f.timer_deadline_ticks()),
+                                    Wait::Pending(Pending::Messages(m)) => m.deadline,
                                     Wait::Pending(Pending::FdRead(r)) => r.deadline(),
                                     Wait::Pending(Pending::Poll(p)) => {
                                         p.deadline_with_fds(&task.fds)

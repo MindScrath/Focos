@@ -222,6 +222,14 @@ impl FileMappings {
         }
     }
 
+    pub fn has_live_pages(&self, file: &OpenFileDescription) -> bool {
+        let id = file.identity();
+        self.pages
+            .borrow()
+            .range((id, 0)..=(id, u64::MAX))
+            .any(|(_, page)| Rc::strong_count(page) > 1)
+    }
+
     pub fn sync_file(&self, file: &OpenFileDescription) -> Result<()> {
         let id = file.identity();
         for (_, page) in self.pages.borrow().range((id, 0)..=(id, u64::MAX)) {

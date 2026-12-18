@@ -1,4 +1,4 @@
-"""QEMU 用户进程验收，可选用固定比赛盘运行 basic、BusyBox 和 Lua。"""
+"""QEMU 用户进程验收，可选用固定比赛盘运行 basic、BusyBox、Lua 和 libctest。"""
 import argparse
 import asyncio
 from contextlib import nullcontext
@@ -17,7 +17,10 @@ from official_test import IMAGE_SHA, digest
 from smoke import ELF, EVIDENCE_DIR, ROOT, validate_result, write_log
 
 # oscomp/autotest-for-oskernel 的 d1bb3a3c，每组的两套 libc 使用相同的官方脚本。
+# libctest 的 musl 版使用 CRLF，glibc 版使用 LF。
+LIBCTEST_MUSL_SHA = "9cf17369e587eef877c154ed3f70ee6d45c5d445c407af00d72d1d2b18dbb024"
 JUDGE_SHA = {
+    "libctest": "f6d499c035ac30f688249d60a662d45e48dd233aff22b3329ba36cd531a8aaf2",
     "basic": "2fb7f8ccb5ed40f3698fbe030a37ae745b0f72b96de8832fad4c901f904bed57",
     "busybox": "307c6d0325abe22e35c3c3cc27566b41f26598e1e690d7e2a504aadab678d03d",
     "lua": "b07d38ab9bb12c67d1ef5c9adfcd9012671cdcb1c44f21498c9449f8e1b1634f",
@@ -332,22 +335,54 @@ def verify_group(lines, group, suite):
     cases = lines[begin_index + 1:end_index]
     if group == "basic":
         verify_script_ran(cases)
+    elif group == "libctest":
+        verify_libctest(cases)
     elif not any(line.startswith(f"testcase {group} ") for line in cases):
         raise ValueError(f"no cases ran in {group}-{suite}")
 
 
+def verify_libctest(lines):
+    # 固定镜像有 217 个实际入口，判分器另有三个未收录进镜像的键。
+    marker = re.compile(r"========== (START|END) entry-(static|dynamic)\.exe (\S+) ==========")
+    pending = None
+    seen = set()
+    for line in lines:
+        match = marker.fullmatch(line)
+        if not match:
+            continue
+        action, kind, name = match.groups()
+        key = (kind, name)
+        if action == "START":
+            if pending or key in seen:
+                raise ValueError(f"overlapping or duplicate libctest case: {key}")
+            pending = key
+        else:
+            if key != pending:
+                raise ValueError(f"unmatched libctest end: {key}")
+            seen.add(key)
+            pending = None
+    if pending or len(seen) != 217 or sum(k == "static" for k, _ in seen) != 107:
+        raise ValueError("expected 107 static and 110 dynamic libctest cases")
+
+
 def grade_group(output, judge_dir, group, suite):
     judge = judge_dir / f"judge_{group}-{suite}.py"
-    if digest(judge) != JUDGE_SHA[group]:
+    allowed = {JUDGE_SHA[group]}
+    if group == "libctest":
+        allowed.add(LIBCTEST_MUSL_SHA)
+        # 官方脚本按整行匹配 Pass!，只统一串口换行，保留其他字节和失败输出。
+        output = output.replace("\r\n", "\n")
+    if digest(judge) not in allowed:
         raise SystemExit(f"FAIL: unexpected official judge SHA-256: {judge}")
     result = subprocess.run([sys.executable, "-I", str(judge)], input=output, text=True,
                             capture_output=True, check=True)
     report = EVIDENCE_DIR / f"{group}-{suite}-judge.json"
     report.write_text(result.stdout, encoding="utf-8")
     cases = json.loads(result.stdout)
-    full = sum(c["pass"] == c["all"] for c in cases)
+    field = "total" if group == "libctest" else "all"
+    full = sum(c["pass"] == c[field] for c in cases)
     passed = sum(c["pass"] for c in cases)
-    total = sum(c["all"] for c in cases)
+    total = sum(c[field] for c in cases)
     print(f"Official judge {group}-{suite}: {full}/{len(cases)} full cases, "
           f"{passed}/{total} assertions; report: {report}", flush=True)
     return cases
@@ -369,7 +404,8 @@ def run_image(image, judge_dir=None, groups=("basic",)):
             entry = f"focos.suites={suite} focos.groups={group}"
             check = partial(verify_group, group=group, suite=suite)
             output = run_qemu(image, entry, "1G", f"{group}-process-{suite}.log", check,
-                              f"Captured {suite} {group} cases, image SHA256 {IMAGE_SHA}", drive_mode="snapshot=on")
+                              f"Captured {suite} {group} cases, image SHA256 {IMAGE_SHA}",
+                              drive_mode="snapshot=on", timeout=600 if group == "libctest" else 120)
             if judge_dir:
                 grade_group(output, judge_dir, group, suite)
             if group == "lua":

@@ -2078,7 +2078,7 @@ impl Memory {
         String::from_utf8(self.c_bytes(addr, limit)?).map_err(|_| EINVAL)
     }
 
-    fn c_bytes(&self, addr: usize, limit: usize) -> Result<Vec<u8>> {
+    pub(super) fn c_bytes(&self, addr: usize, limit: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut buf = [0u8; 128];
         while bytes.len() < limit {
@@ -2402,7 +2402,8 @@ impl Memory {
             if f.kind() != NodeKind::RegularFile {
                 return Err(ENODEV);
             }
-            let may_write = f.flags().contains(OpenFlags::RDWR);
+            let may_write = f.flags().contains(OpenFlags::RDWR)
+                && (!shared || f.inode_flags().map_err(FsError::to_errno)?.unwrap_or(0) == 0);
             if f.flags().contains(OpenFlags::WRONLY) || (shared && prot & 2 != 0 && !may_write) {
                 return Err(EACCES);
             }

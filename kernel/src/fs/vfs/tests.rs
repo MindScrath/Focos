@@ -2452,3 +2452,125 @@ fn chroot_bounds_absolute_paths_symlinks_dotdot_and_getcwd() {
         Some(FsError::NotFound)
     );
 }
+
+#[test]
+fn tmpfs_xattr_follows_inode_until_last_close() {
+    use super::Xattr::*;
+    let vfs = Vfs::new(tmpfs(1));
+    let root = FsCreds::root();
+    let file = vfs
+        .open("/", "/a", OpenFlags::CREAT | OpenFlags::RDWR, 0o600)
+        .unwrap();
+    let key = b"user.\xff";
+    let attr = |op| file.xattr(op, &root, true);
+    assert_eq!(attr(Set(key.to_vec(), vec![], 2)), Err(FsError::NoData));
+    attr(Set(key.to_vec(), vec![0, 255], 1)).unwrap();
+    assert_eq!(
+        attr(Set(key.to_vec(), vec![], 1)),
+        Err(FsError::AlreadyExists)
+    );
+    vfs.hard_link("/", "/a", "/b").unwrap();
+    vfs.symlink("/", "/b", "/s").unwrap();
+    let get = |follow| vfs.xattr_as("/", "/s", follow, Get(key.to_vec()), &root, true);
+    assert_eq!(get(true).unwrap(), [0, 255]);
+    assert_eq!(get(false), Err(FsError::NoData));
+    vfs.unlink("/", "/a").unwrap();
+    vfs.unlink("/", "/b").unwrap();
+    assert_eq!(attr(Get(key.to_vec())).unwrap(), [0, 255]);
+    attr(Set(key.to_vec(), vec![], 2)).unwrap();
+    assert!(attr(Get(key.to_vec())).unwrap().is_empty());
+    drop(file);
+    let fresh = vfs
+        .open("/", "/a", OpenFlags::CREAT | OpenFlags::RDWR, 0o600)
+        .unwrap();
+    assert!(fresh.xattr(List, &root, true).unwrap().is_empty());
+}
+
+#[test]
+fn tmpfs_xattr_checks_access_and_filters_trusted_names() {
+    use super::Xattr::*;
+    let vfs = Vfs::new(tmpfs(1));
+    let root = FsCreds::root();
+    let user = FsCreds {
+        uid: 42,
+        gid: 42,
+        groups: Arc::from([]),
+    };
+    let file = vfs
+        .open("/", "/a", OpenFlags::CREAT | OpenFlags::RDWR, 0o644)
+        .unwrap();
+    let key = b"trusted.secret";
+    file.xattr(Set(key.to_vec(), vec![1], 0), &root, true)
+        .unwrap();
+    let attr = |op| file.xattr(op, &user, false);
+    assert_eq!(attr(Get(key.to_vec())), Err(FsError::NoData));
+    assert_eq!(attr(Remove(key.to_vec())), Err(FsError::NotPermitted));
+    assert_eq!(
+        attr(Set(b"user.a".to_vec(), vec![0], 0)),
+        Err(FsError::PermissionDenied)
+    );
+    assert!(attr(List).unwrap().is_empty());
+    assert_eq!(file.xattr(List, &root, true).unwrap(), b"trusted.secret\0");
+    file.xattr(Remove(key.to_vec()), &root, true).unwrap();
+    assert!(file.xattr(List, &root, true).unwrap().is_empty());
+}
+
+#[test]
+fn tmpfs_inode_flags_cover_open_handles_links_and_rename() {
+    use super::{FS_APPEND_FL, FS_IMMUTABLE_FL, Xattr};
+    let v = Vfs::new(tmpfs(1));
+    let make = |name| {
+        v.open("/", name, OpenFlags::CREAT | OpenFlags::RDWR, 0o644)
+            .unwrap()
+    };
+    let a = make("/a");
+    let b = make("/b");
+    v.hard_link("/", "/a", "/alias").unwrap();
+    a.set_inode_flags(FS_IMMUTABLE_FL).unwrap();
+    assert_eq!(a.write(b"x"), Err(FsError::NotPermitted));
+    assert_eq!(a.truncate(1), Err(FsError::NotPermitted));
+    assert_eq!(a.set_mode(0o700), Err(FsError::NotPermitted));
+    assert_eq!(
+        a.xattr(
+            Xattr::Set(b"user.k".to_vec(), vec![], 0),
+            &FsCreds::root(),
+            true
+        ),
+        Err(FsError::NotPermitted)
+    );
+    assert_eq!(v.unlink("/", "/alias"), Err(FsError::NotPermitted));
+    assert_eq!(v.rename("/", "/b", "/alias"), Err(FsError::NotPermitted));
+    assert_eq!(v.stat("/", "/b", true).unwrap().ino, b.stat().unwrap().ino);
+    a.set_inode_flags(FS_APPEND_FL).unwrap();
+    assert!(matches!(
+        v.open("/", "/alias", OpenFlags::WRONLY, 0),
+        Err(FsError::NotPermitted)
+    ));
+    let append = v
+        .open("/", "/alias", OpenFlags::WRONLY | OpenFlags::APPEND, 0)
+        .unwrap();
+    assert_eq!(append.write(b"first"), Ok(5));
+    assert_eq!(a.write_at(0, b"bad"), Err(FsError::NotPermitted));
+    assert_eq!(a.stat().unwrap().size, 5);
+    a.set_inode_flags(0).unwrap();
+    v.unlink("/", "/alias").unwrap();
+    a.truncate(0).unwrap();
+}
+
+#[test]
+fn tmpfs_directory_flags_reject_changes_before_allocating_or_replacing() {
+    use super::{FS_APPEND_FL, FS_IMMUTABLE_FL};
+    let v = Vfs::new(tmpfs(1));
+    v.mkdir("/", "/d", 0o755).unwrap();
+    let dir = v.open("/", "/d", OpenFlags::DIRECTORY, 0).unwrap();
+    dir.set_inode_flags(FS_IMMUTABLE_FL).unwrap();
+    assert!(matches!(
+        v.mkdir("/", "/d/new", 0o755),
+        Err(FsError::NotPermitted)
+    ));
+    dir.set_inode_flags(FS_APPEND_FL).unwrap();
+    v.mkdir("/", "/d/new", 0o755).unwrap();
+    assert_eq!(v.rmdir("/", "/d/new"), Err(FsError::NotPermitted));
+    dir.set_inode_flags(0).unwrap();
+    v.rmdir("/", "/d/new").unwrap();
+}

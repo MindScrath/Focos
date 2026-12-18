@@ -2,6 +2,7 @@
 
 import argparse
 import concurrent.futures
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ from collections import Counter
 from pathlib import Path
 
 
-def run_range(start_idx, end_idx):
+def run_range(start_idx, end_idx, case=None):
     sh = (
         "i=0; for f in ltp/testcases/bin/*; do i=$((i+1)); "
         f"[ $i -lt {start_idx} ] && continue; [ $i -gt {end_idx} ] && break; "
@@ -21,6 +22,10 @@ def run_range(start_idx, end_idx):
         "$f; echo ===RC:$?===; [ $((i % 15)) -eq 0 ] && "
         "rm -rf /tmp/LTP_* /tmp/tst* /tmp/mmap* 2>/dev/null; done; echo ===RANGE_DONE==="
     )
+    if case is not None:
+        # 单项独立快照，编号只用于区分本次输出文件。
+        sh = (f"echo ===CASE:{start_idx}:{case}===; ltp/testcases/bin/{case}; "
+              "echo ===RC:$?===; echo ===RANGE_DONE===")
     cmd = [
         "qemu-system-riscv64",
         "-machine",
@@ -44,7 +49,7 @@ def run_range(start_idx, end_idx):
         "-append",
         f'focos.exec-suite={SUITE} -- /bin/sh -c "{sh}"',
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     fd = proc.stdout.fileno()
     os.set_blocking(fd, False)
     buf, t_case, t_last_io, in_case, timed_out = (
@@ -54,9 +59,11 @@ def run_range(start_idx, end_idx):
         False,
         False,
     )
+    # 定向模式每个用例独占快照，允许静默运行到单项期限。全量扫描保留原基线条件。
+    idle_limit = 20.0 if case is not None else 10.0
     while True:
         now = time.monotonic()
-        if (in_case and (now - t_case > 20.0 or now - t_last_io > 10.0)) or (
+        if (in_case and (now - t_case > 20.0 or now - t_last_io > idle_limit)) or (
             not in_case and now - t_case > 25.0
         ):
             timed_out = True
@@ -103,11 +110,11 @@ def run_range(start_idx, end_idx):
     )
 
 
-def process_range(start_idx, end_idx):
+def process_range(start_idx, end_idx, case=None):
     out_path = os.path.join(OUT_DIR, f"{start_idx:04d}_{end_idx:04d}.json")
     results, cur = {}, start_idx
     while cur <= end_idx:
-        out, q_timeout = run_range(cur, end_idx)
+        out, q_timeout = run_range(cur, end_idx, case)
         last_idx = None
         for blk in out.split("===CASE:")[1:]:
             lines = blk.splitlines()
@@ -213,6 +220,19 @@ def inventory(image, suite):
     return total_entries, expected
 
 
+def select_cases(expected, patterns):
+    selected = set()
+    for pattern in patterns:
+        matched = {name for name in expected if fnmatchcase(name, pattern)}
+        if not matched:
+            raise SystemExit(f"no matching LTP cases: {pattern}")
+        selected.update(matched)
+    # 只有镜像中安全的文件名会拼入 guest shell；不展开用户输入的表达式。
+    if not all(re.fullmatch(r"[a-zA-Z0-9_.+-]+", name) for name in selected):
+        raise SystemExit("unsafe LTP filename")
+    return sorted(selected)
+
+
 def verify(all_results, expected):
     if not expected or set(all_results) != expected:
         raise SystemExit(f"incomplete scan: {sorted(expected ^ set(all_results))}")
@@ -225,6 +245,7 @@ if __name__ == "__main__":
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--image", default="target/official-images/sdcard-rv.img")
     parser.add_argument("--kernel", default="target/riscv64gc-unknown-none-elf/release/focos-kernel")
+    parser.add_argument("--match", nargs="+", help="按文件名通配符定向复测，每项使用独立快照")
     parser.add_argument("--verify-only", action="store_true",
                         help="只核对已保存的内核、镜像摘要与用例覆盖")
     args = parser.parse_args()
@@ -233,11 +254,22 @@ if __name__ == "__main__":
     OUT_DIR = BASE_DIR / f"{SUITE}_chunks"
     metadata = dict(image=sha(IMG), kernel=sha(KERNEL), jobs=WORKERS, suite=SUITE)
     total_entries, expected = inventory(IMG, SUITE)
+    suffix = "full"
+    if args.match:
+        selected = select_cases(expected, args.match)
+        expected = set(selected)
+        total_entries = len(selected)
+        metadata["selected"] = selected
+        metadata["idle_seconds"] = 20
+        suffix = "selected"
+    report = BASE_DIR / f"ltp_{SUITE}_{suffix}.json"
     if args.verify_only:
         saved = json.loads((OUT_DIR / "meta.json").read_text())
         if saved["image"] != metadata["image"] or saved["kernel"] != metadata["kernel"]:
             raise SystemExit("image or kernel changed")
-        loaded = json.loads((BASE_DIR / f"ltp_{SUITE}_full.json").read_text())
+        if saved.get("selected") != metadata.get("selected"):
+            raise SystemExit("case selection changed")
+        loaded = json.loads(report.read_text())
         verify(loaded, expected)
         print(SUITE, len(loaded), Counter(v["status"] for v in loaded.values()))
         raise SystemExit(0)
@@ -252,10 +284,12 @@ if __name__ == "__main__":
     ranges = [
         (i, min(i + STEP - 1, total_entries)) for i in range(1, total_entries + 1, STEP)
     ]
+    if args.match:
+        ranges = [(i, i, name) for i, name in enumerate(selected, 1)]
     all_results, done = {}, 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
         for f in concurrent.futures.as_completed(
-            [ex.submit(process_range, a, b) for a, b in ranges]
+            [ex.submit(process_range, *item) for item in ranges]
         ):
             all_results.update(f.result())
             done += 1
@@ -265,11 +299,10 @@ if __name__ == "__main__":
                     flush=True,
                 )
 
-    full_path = f"{BASE_DIR}/ltp_{SUITE}_full.json"
-    with open(full_path, "w") as f:
+    with report.open("w") as f:
         json.dump(all_results, f, indent=1, sort_keys=True)
     print(
-        f"ALL DONE {SUITE}: {len(all_results)} cases in {time.monotonic()-t0:.1f}s -> {full_path}",
+        f"ALL DONE {SUITE}: {len(all_results)} cases in {time.monotonic()-t0:.1f}s -> {report}",
         flush=True,
     )
     verify(all_results, expected)

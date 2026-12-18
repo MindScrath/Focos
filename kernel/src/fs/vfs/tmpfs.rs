@@ -136,7 +136,102 @@ enum TmpData {
     Special(NodeKind),
 }
 
+// 全部 tmpfs 实例共享上限，避免反复挂载绕开内核堆预算。最后一个 inode 引用释放时退还。
+static XATTR_BYTES: AtomicU64 = AtomicU64::new(0);
+const XATTR_BUDGET: u64 = 4 * 1024 * 1024;
+struct Attribute {
+    name: Vec<u8>,
+    value: Vec<u8>,
+}
+impl Attribute {
+    fn charge(&self) -> u64 {
+        (self.name.capacity() + self.value.capacity() + 64) as u64
+    }
+}
+impl Drop for Attribute {
+    fn drop(&mut self) {
+        XATTR_BYTES.fetch_sub(self.charge(), Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct Attributes(Vec<Attribute>);
+impl Attributes {
+    fn apply(&mut self, op: super::Xattr, admin: bool) -> Result<Vec<u8>, FsError> {
+        use super::Xattr;
+        let mut out = Vec::new();
+        match op {
+            Xattr::List => {
+                for attr in &self.0 {
+                    if !admin && attr.name.starts_with(b"trusted.") {
+                        continue;
+                    }
+                    out.try_reserve(attr.name.len() + 1)
+                        .map_err(|_| FsError::NoMemory)?;
+                    out.extend_from_slice(&attr.name);
+                    out.push(0);
+                }
+            }
+            Xattr::Get(key) => {
+                let a = self
+                    .0
+                    .iter()
+                    .find(|a| a.name == key)
+                    .ok_or(FsError::NoData)?;
+                out.try_reserve_exact(a.value.len())
+                    .map_err(|_| FsError::NoMemory)?;
+                out.extend_from_slice(&a.value);
+            }
+            Xattr::Remove(key) => {
+                let idx = self
+                    .0
+                    .iter()
+                    .position(|a| a.name == key)
+                    .ok_or(FsError::NoData)?;
+                self.0.swap_remove(idx);
+                if self.0.is_empty() {
+                    self.0 = Vec::new();
+                } else if self.0.len() < self.0.capacity() / 4 {
+                    self.0.shrink_to_fit();
+                }
+            }
+            Xattr::Set(name, value, flags) => {
+                let idx = self.0.iter().position(|a| a.name == name);
+                if idx.is_some() && flags & 1 != 0 {
+                    return Err(FsError::AlreadyExists);
+                }
+                if idx.is_none() {
+                    if flags & 2 != 0 {
+                        return Err(FsError::NoData);
+                    }
+                    let len: usize = self.0.iter().map(|a| a.name.len() + 1).sum();
+                    if len + name.len() + 1 > 65536 {
+                        return Err(FsError::NoSpace);
+                    }
+                    self.0.try_reserve(1).map_err(|_| FsError::NoMemory)?;
+                }
+                let charge = (name.capacity() + value.capacity() + 64) as u64;
+                let old = idx.map_or(0, |i| self.0[i].charge());
+                XATTR_BYTES
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                        (used + charge - old <= XATTR_BUDGET).then_some(used + charge)
+                    })
+                    .map_err(|_| FsError::NoSpace)?;
+                let attr = Attribute { name, value };
+                if let Some(i) = idx {
+                    self.0[i] = attr;
+                } else {
+                    self.0.push(attr);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 struct TmpNode {
+    inode_flags: u32,
+    attrs: Attributes,
     ino: u64,
     mode: u16,
     uid: u32,
@@ -149,6 +244,17 @@ struct TmpNode {
 }
 
 impl TmpNode {
+    // 追加目录允许新增条目，删除、重命名与修改元数据仍受限。
+    fn permit_change(&self, append: bool) -> Result<(), FsError> {
+        if self.inode_flags & super::FS_IMMUTABLE_FL != 0
+            || (!append && self.inode_flags & super::FS_APPEND_FL != 0)
+        {
+            Err(FsError::NotPermitted)
+        } else {
+            Ok(())
+        }
+    }
+
     fn kind(&self) -> NodeKind {
         match self.data {
             TmpData::File { .. } => NodeKind::RegularFile,
@@ -362,6 +468,8 @@ impl TmpFs {
                 atime: now,
                 mtime: now,
                 ctime: now,
+                inode_flags: 0,
+                attrs: Attributes::default(),
                 data: TmpData::Dir {
                     parent: ROOT_INO,
                     entries: BTreeMap::new(),
@@ -434,11 +542,38 @@ impl Filesystem for TmpFs {
         inner.store.set_max_pages(max_pages)
     }
 
+    fn inode_flags(&self, ino: u64) -> Result<Option<u32>, FsError> {
+        let inner = self.inner.lock();
+        let node = inner.node(ino)?;
+        Ok(
+            matches!(node.kind(), NodeKind::RegularFile | NodeKind::Directory)
+                .then_some(node.inode_flags),
+        )
+    }
+    fn set_inode_flags(&self, ino: u64, flags: u32) -> Result<(), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        if flags & !(super::FS_IMMUTABLE_FL | super::FS_APPEND_FL) != 0 {
+            return Err(FsError::NotSupported);
+        }
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        let node = inner.node_mut(ino)?;
+        if !matches!(node.kind(), NodeKind::RegularFile | NodeKind::Directory) {
+            return Err(FsError::NotSupported);
+        }
+        node.inode_flags = flags;
+        node.ctime = now;
+        Ok(())
+    }
+
     fn set_times(&self, ino: u64, times: [FileTime; 2]) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
         let mut inner = self.inner.lock();
+        inner.node(ino)?.permit_change(false)?;
         let now = inner.now_sec();
         let node = inner.node_mut(ino)?;
         match times[0] {
@@ -455,11 +590,30 @@ impl Filesystem for TmpFs {
         Ok(())
     }
 
+    fn xattr(&self, ino: u64, op: super::Xattr, admin: bool) -> Result<Vec<u8>, FsError> {
+        let write = op.writes();
+        if write && self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let mut inner = self.inner.lock();
+        if write {
+            inner.node(ino)?.permit_change(false)?;
+        }
+        let now = inner.now_sec();
+        let node = inner.node_mut(ino)?;
+        let result = node.attrs.apply(op, admin)?;
+        if write {
+            node.ctime = now;
+        }
+        Ok(result)
+    }
+
     fn set_mode(&self, ino: u64, mode: u16) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
         let mut inner = self.inner.lock();
+        inner.node(ino)?.permit_change(false)?;
         let now = inner.now_sec();
         let node = inner.node_mut(ino)?;
         node.mode = (node.mode & !0o7777) | (mode & 0o7777);
@@ -478,6 +632,7 @@ impl Filesystem for TmpFs {
             return Err(FsError::ReadOnly);
         }
         let mut inner = self.inner.lock();
+        inner.node(ino)?.permit_change(false)?;
         let now = inner.now_sec();
         let node = inner.node_mut(ino)?;
         let mode = if node.kind() == NodeKind::RegularFile {
@@ -604,7 +759,9 @@ impl Filesystem for TmpFs {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
-        self.inner.lock().write_at_locked(ino, offset, data)
+        let mut inner = self.inner.lock();
+        inner.node(ino)?.permit_change(false)?;
+        inner.write_at_locked(ino, offset, data)
     }
 
     fn append_at(&self, ino: u64, data: &[u8]) -> Result<(u64, usize), FsError> {
@@ -612,6 +769,7 @@ impl Filesystem for TmpFs {
             return Err(FsError::ReadOnly);
         }
         let mut inner = self.inner.lock();
+        inner.node(ino)?.permit_change(true)?;
         let end = inner.node(ino)?.size();
         let n = inner.write_at_locked(ino, end, data)?;
         Ok((end.saturating_add(n as u64), n))
@@ -625,6 +783,7 @@ impl Filesystem for TmpFs {
             return Err(FsError::FileTooLarge);
         }
         let mut inner = self.inner.lock();
+        inner.node(ino)?.permit_change(false)?;
         let now = inner.now_sec();
         let store = inner.store.clone();
         let node = inner.node_mut(ino)?;
@@ -672,6 +831,7 @@ impl Filesystem for TmpFs {
             return Err(FsError::FileTooLarge);
         }
         let mut inner = self.inner.lock();
+        inner.node(ino)?.permit_change(false)?;
         let now = inner.now_sec();
         match mode {
             0 => {
@@ -802,6 +962,7 @@ impl Filesystem for TmpFs {
         }
         validate_name(name)?;
         let mut inner = self.inner.lock();
+        inner.node(parent)?.permit_change(true)?;
         if inner.nodes.len() >= MAX_INODES {
             return Err(FsError::NoSpace);
         }
@@ -826,6 +987,8 @@ impl Filesystem for TmpFs {
             atime: now,
             mtime: now,
             ctime: now,
+            inode_flags: 0,
+            attrs: Attributes::default(),
             data: TmpData::File {
                 size: 0,
                 pages: BTreeMap::new(),
@@ -861,6 +1024,7 @@ impl Filesystem for TmpFs {
         };
         validate_name(name)?;
         let mut inner = self.inner.lock();
+        inner.node(parent)?.permit_change(true)?;
         if inner.nodes.len() >= MAX_INODES {
             return Err(FsError::NoSpace);
         }
@@ -885,6 +1049,8 @@ impl Filesystem for TmpFs {
             atime: now,
             mtime: now,
             ctime: now,
+            inode_flags: 0,
+            attrs: Attributes::default(),
             data: TmpData::Special(kind),
         };
         let meta = node.metadata(inner.dev);
@@ -904,6 +1070,7 @@ impl Filesystem for TmpFs {
         }
         validate_name(name)?;
         let mut inner = self.inner.lock();
+        inner.node(parent)?.permit_change(true)?;
         if inner.nodes.len() >= MAX_INODES {
             return Err(FsError::NoSpace);
         }
@@ -928,6 +1095,8 @@ impl Filesystem for TmpFs {
             atime: now,
             mtime: now,
             ctime: now,
+            inode_flags: 0,
+            attrs: Attributes::default(),
             data: TmpData::Dir {
                 parent,
                 entries: BTreeMap::new(),
@@ -951,6 +1120,7 @@ impl Filesystem for TmpFs {
         }
         validate_name(name)?;
         let mut inner = self.inner.lock();
+        inner.node(parent)?.permit_change(true)?;
         if inner.nodes.len() >= MAX_INODES {
             return Err(FsError::NoSpace);
         }
@@ -975,6 +1145,8 @@ impl Filesystem for TmpFs {
             atime: now,
             mtime: now,
             ctime: now,
+            inode_flags: 0,
+            attrs: Attributes::default(),
             data: TmpData::Symlink(target.to_string()),
         };
         let meta = node.metadata(inner.dev);
@@ -1002,6 +1174,8 @@ impl Filesystem for TmpFs {
         }
         validate_name(name)?;
         let mut inner = self.inner.lock();
+        inner.node(parent)?.permit_change(true)?;
+        inner.node(target)?.permit_change(false)?;
         let now = inner.now_sec();
         if inner.node(target)?.kind() == NodeKind::Directory {
             return Err(FsError::PermissionDenied);
@@ -1036,6 +1210,7 @@ impl Filesystem for TmpFs {
         }
         validate_name(name)?;
         let mut inner = self.inner.lock();
+        inner.node(parent)?.permit_change(false)?;
         let now = inner.now_sec();
         let ino = {
             let dir = inner.node(parent)?;
@@ -1044,6 +1219,7 @@ impl Filesystem for TmpFs {
             };
             *entries.get(name).ok_or(FsError::NotFound)?
         };
+        inner.node(ino)?.permit_change(false)?;
         if inner.node(ino)?.kind() == NodeKind::Directory {
             return Err(FsError::IsADirectory);
         }
@@ -1065,6 +1241,7 @@ impl Filesystem for TmpFs {
         }
         validate_name(name)?;
         let mut inner = self.inner.lock();
+        inner.node(parent)?.permit_change(false)?;
         let now = inner.now_sec();
         let ino = {
             let dir = inner.node(parent)?;
@@ -1073,6 +1250,7 @@ impl Filesystem for TmpFs {
             };
             *entries.get(name).ok_or(FsError::NotFound)?
         };
+        inner.node(ino)?.permit_change(false)?;
         match &inner.node(ino)?.data {
             TmpData::Dir { entries, .. } if !entries.is_empty() => return Err(FsError::NotEmpty),
             TmpData::Dir { .. } => {}
@@ -1119,6 +1297,8 @@ impl Filesystem for TmpFs {
         validate_name(old_name)?;
         validate_name(new_name)?;
         let mut inner = self.inner.lock();
+        inner.node(old_parent)?.permit_change(false)?;
+        inner.node(new_parent)?.permit_change(true)?;
         let now = inner.now_sec();
         let src_ino = {
             let dir = inner.node(old_parent)?;
@@ -1136,6 +1316,11 @@ impl Filesystem for TmpFs {
         };
         if dst_ino == Some(src_ino) {
             return Ok(None);
+        }
+        inner.node(src_ino)?.permit_change(false)?;
+        if let Some(dst) = dst_ino {
+            inner.node(new_parent)?.permit_change(false)?;
+            inner.node(dst)?.permit_change(false)?;
         }
         let src_is_dir = inner.node(src_ino)?.kind() == NodeKind::Directory;
         if src_is_dir {

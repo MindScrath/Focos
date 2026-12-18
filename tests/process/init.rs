@@ -4487,6 +4487,7 @@ fn check_m2_runtime_extras() {
     assert_eq!(write(sv[1] as usize, b"pong"), 4);
     assert_eq!(read(sv[0] as usize, &mut spbuf), 4);
     assert_eq!(&spbuf, b"pong");
+    check_socket_messages(sv[0] as usize, sv[1] as usize);
     assert_eq!(call(57, sv[0] as usize, 0, 0), 0);
     assert_eq!(call(57, sv[1] as usize, 0, 0), 0);
 
@@ -15114,4 +15115,52 @@ fn check_chroot() {
         call(NR_UNLINKAT, AT_FDCWD, outside_file.as_ptr() as usize, 0),
         0
     );
+}
+
+// 直接走 RV64 系统调用，排除 libc 在坏指针进入内核前访问消息头的影响。
+#[inline(never)]
+fn check_socket_messages(tx: usize, rx: usize) {
+    const DONTWAIT: usize = 0x40;
+    let parts = [[b"ab".as_ptr() as usize, 2], [b"cd".as_ptr() as usize, 2]];
+    let mut out = [[0usize; 8]; 2];
+    out[0][2] = parts.as_ptr() as usize;
+    out[0][3] = 2;
+    out[1][2] = usize::MAX;
+    out[1][3] = 1;
+    let send = out.as_mut_ptr() as usize;
+    // 第一条成功，第二条坏地址。返回已发送条数，不允许重发第一条。
+    assert_eq!(syscall(269, [tx, send, 2, 0, 0, 0]), 1);
+    assert_eq!(out[0][7], 4);
+    let mut data = [0u8; 4];
+    let dst = [data.as_mut_ptr() as usize, 4];
+    let mut msg = [0usize; 8];
+    msg[2] = dst.as_ptr() as usize;
+    msg[3] = 1;
+    let recv = msg.as_mut_ptr() as usize;
+    assert_eq!(syscall(243, [rx, usize::MAX, 1, DONTWAIT, 0, 0]), -14);
+    assert_eq!(call(212, rx, recv, 2), 4);
+    assert_eq!(&data, b"abcd");
+    assert_eq!(syscall(243, [rx, recv, 1, DONTWAIT, 0, 0]), 1);
+    assert_eq!(msg[7], 4);
+    assert_eq!(call(212, rx, recv, DONTWAIT), -11);
+    // 超过单次流式传输上限，第二条消息不得被提前发送。
+    let large = [0x61u8; 8193];
+    let segment = [large.as_ptr() as usize, large.len()];
+    out[1] = out[0];
+    out[0][2] = segment.as_ptr() as usize;
+    out[0][3] = 1;
+    assert_eq!(syscall(269, [tx, send, 2, DONTWAIT, 0, 0]), 1);
+    let mut left = out[0][7];
+    assert!(left > 0 && left < large.len());
+    let mut chunk = [0; 256];
+    while left > 0 {
+        let n = read(rx, &mut chunk);
+        assert!(n > 0 && n as usize <= left);
+        left -= n as usize;
+    }
+    assert_eq!(call(212, rx, recv, DONTWAIT), -11);
+    out[0] = out[1];
+    assert_eq!(call(211, tx, send, 0), 4);
+    assert_eq!(read(rx, &mut data), 4);
+    assert_eq!(&data, b"abcd");
 }

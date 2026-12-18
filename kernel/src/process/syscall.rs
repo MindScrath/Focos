@@ -1,4 +1,5 @@
 //! RISC-V Linux 系统调用分派。阻塞时保留 ecall，唤醒后重新验证参数与资源。
+pub(super) mod messages;
 use super::{
     Action, Pending, Scheduler, Task, Wait,
     abi::{self, nr},
@@ -135,6 +136,7 @@ impl Scheduler {
         let result = match number {
             nr::SETNS => Self::join_namespace(task, a, b)?,
             nr::MQ_OPEN..=nr::MQ_GETSETATTR => return self.mqueue(task, number, args),
+            nr::SETXATTR..=nr::FREMOVEXATTR => self.xattr(task, number, args)?,
             nr::GETCWD => {
                 // getcwd
                 let fs_ctx = task.fs_context.borrow();
@@ -1390,6 +1392,9 @@ impl Scheduler {
                     write_sockaddr(&mem, b, len, c, endpoint)?;
                 }
                 task.fds.socket(accepted, flags)?
+            }
+            nr::SENDMSG | nr::RECVMSG | nr::SENDMMSG | nr::RECVMMSG => {
+                return self.socket_messages(task, number, args);
             }
             nr::SENDTO => {
                 // sendto(fd, buf, len, flags, dest_addr, addrlen)
@@ -6133,6 +6138,42 @@ impl Scheduler {
         let file = task.fds.get(fd)?;
         if file.is_path_only() {
             return Err(EBADF);
+        }
+        const FS_IOC_GETFLAGS: u32 = 0x80086601;
+        const FS_IOC_SETFLAGS: u32 = 0x40086602;
+        if matches!(req, FS_IOC_GETFLAGS | FS_IOC_SETFLAGS) {
+            let node = file.node().map_err(|_| ENOTTY)?;
+            let old = node
+                .inode_flags()
+                .map_err(FsError::to_errno)?
+                .ok_or(ENOTTY)?;
+            let mem = task.memory.borrow();
+            if req == FS_IOC_GETFLAGS {
+                mem.write(arg, &old.to_le_bytes())?;
+                return Ok(0);
+            }
+            let mut buf = [0; 4];
+            mem.read(arg, &mut buf)?;
+            let flags = u32::from_le_bytes(buf);
+            if node.is_read_only() {
+                return Err(EROFS);
+            }
+            if task.creds.fsuid != node.stat().map_err(FsError::to_errno)?.uid
+                && !task.has_init_cap(abi::CAP_FOWNER)
+            {
+                return Err(EPERM);
+            }
+            if flags != old && !task.has_init_cap(abi::CAP_LINUX_IMMUTABLE) {
+                return Err(EPERM);
+            }
+            if flags != 0 && old != flags {
+                if task.files.mappings.has_live_pages(node) {
+                    return Err(EBUSY);
+                }
+                task.files.mappings.sync_file(node)?;
+            }
+            node.set_inode_flags(flags).map_err(FsError::to_errno)?;
+            return Ok(0);
         }
         if req == FIONREAD
             && let Ok(inst) = file.inotify()

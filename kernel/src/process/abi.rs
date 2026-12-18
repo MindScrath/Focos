@@ -1,5 +1,17 @@
 //! 当前实现的 Linux asm-generic 系统调用号和用户 ABI 标志。
 pub mod nr {
+    pub const SETXATTR: usize = 5;
+    pub const LSETXATTR: usize = 6;
+    pub const FSETXATTR: usize = 7;
+    pub const GETXATTR: usize = 8;
+    pub const LGETXATTR: usize = 9;
+    pub const FGETXATTR: usize = 10;
+    pub const LISTXATTR: usize = 11;
+    pub const LLISTXATTR: usize = 12;
+    pub const FLISTXATTR: usize = 13;
+    pub const REMOVEXATTR: usize = 14;
+    pub const LREMOVEXATTR: usize = 15;
+    pub const FREMOVEXATTR: usize = 16;
     pub const GETCWD: usize = 17;
     pub const EVENTFD2: usize = 19;
     pub const EPOLL_CREATE1: usize = 20;
@@ -182,6 +194,10 @@ pub mod nr {
     pub const SETSOCKOPT: usize = 208;
     pub const GETSOCKOPT: usize = 209;
     pub const SHUTDOWN: usize = 210;
+    pub const SENDMSG: usize = 211;
+    pub const RECVMSG: usize = 212;
+    pub const RECVMMSG: usize = 243;
+    pub const SENDMMSG: usize = 269;
     pub const READAHEAD: usize = 213;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
@@ -266,6 +282,8 @@ pub const MAP_FIXED_NOREPLACE: usize = 0x100000;
 pub const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
 pub const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
 pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+pub const CAP_FOWNER: u64 = 1 << 3;
+pub const CAP_LINUX_IMMUTABLE: u64 = 1 << 9;
 pub const CAP_KILL: u64 = 1 << 5;
 pub const CAP_SETGID: u64 = 1 << 6;
 pub const CAP_SETUID: u64 = 1 << 7;

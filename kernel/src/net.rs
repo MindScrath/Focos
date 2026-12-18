@@ -980,6 +980,15 @@ impl Socket {
 
     /// 只有已建连的 TCP 才能把不可再收解释为 EOF。
     pub fn recv_from(&self, dst: &mut [u8]) -> Result<(usize, Option<IpEndpoint>), isize> {
+        self.recv_message(dst, false).map(|(n, ep, _)| (n, ep))
+    }
+
+    /// 返回复制长度、源地址与原始数据报长度。窥视不改变队列和边沿触发状态。
+    pub fn recv_message(
+        &self,
+        dst: &mut [u8],
+        peek: bool,
+    ) -> Result<(usize, Option<IpEndpoint>, usize), isize> {
         with_stack_ns(self.ns_id, |stack| {
             let mut inner = self.inner.borrow_mut();
             match &mut *inner {
@@ -997,36 +1006,45 @@ impl Socket {
                     }
                     let remote = socket.remote_endpoint();
                     if self.shut_read.get() || dst.is_empty() || !socket.may_recv() {
-                        return Ok((0, remote));
+                        return Ok((0, remote, 0));
                     }
-                    let n = socket.recv_slice(dst).map_err(|_| EAGAIN)?;
-                    if !socket.can_recv() {
+                    let n = if peek {
+                        socket.peek_slice(dst)
+                    } else {
+                        socket.recv_slice(dst)
+                    }
+                    .map_err(|_| EAGAIN)?;
+                    if !peek && !socket.can_recv() {
                         self.drained();
                     }
                     if n == 0 {
                         return Err(EAGAIN);
                     }
-                    Ok((n, remote))
+                    Ok((n, remote, n))
                 }
                 Inner::Udp(state) => {
                     if self.shut_read.get() {
-                        return Ok((0, state.peer));
+                        return Ok((0, state.peer, 0));
                     }
-                    let pkt = state.rx_queue.pop_front().ok_or(EAGAIN)?;
-                    state.rx_bytes = state.rx_bytes.saturating_sub(pkt.data.len());
-                    let n = pkt.data.len().min(dst.len());
+                    let pkt = state.rx_queue.front().ok_or(EAGAIN)?;
+                    let (len, from) = (pkt.data.len(), pkt.from);
+                    let n = len.min(dst.len());
                     dst[..n].copy_from_slice(&pkt.data[..n]);
-                    if state.rx_queue.is_empty() {
-                        self.drained();
+                    if !peek {
+                        state.rx_queue.pop_front();
+                        state.rx_bytes = state.rx_bytes.saturating_sub(len);
+                        if state.rx_queue.is_empty() {
+                            self.drained();
+                        }
                     }
-                    Ok((n, Some(pkt.from)))
+                    Ok((n, Some(from), len))
                 }
             }
         })
-        .map(|(n, from)| (n, from.map(|ep| self.user_endpoint(ep))))
+        .map(|(n, from, len)| (n, from.map(|ep| self.user_endpoint(ep)), len))
     }
 
-    /// 写一段数据。`dst` 只对 UDP 有意义；TCP 用已建立的连接。
+    /// TCP 使用当前连接，UDP 可单独指定目标地址。
     pub fn write(self: &Rc<Self>, src: &[u8], dst: Option<IpEndpoint>) -> Result<usize, isize> {
         if self.shut_write.get() {
             return Err(EPIPE);
@@ -2080,6 +2098,10 @@ mod tests {
         let g2 = rx.event_generations().0;
         assert!(g2 > g1);
         let mut buf = [0u8; 16];
+        let (n, from, full) = rx.recv_message(&mut buf[..2], true).unwrap();
+        assert_eq!((&buf[..n], full), (&b"fi"[..], 5));
+        assert!(from.is_some());
+        assert_eq!(rx.event_generations().0, g2);
         let (n, _) = rx.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"first");
         let (n, _) = rx.recv_from(&mut buf).unwrap();

@@ -2,7 +2,7 @@ import unittest
 
 from unittest.mock import patch
 
-from ltp_scan import classify, inventory, verify
+from ltp_scan import classify, inventory, select_cases, verify
 
 
 class ScanTests(unittest.TestCase):
@@ -30,3 +30,11 @@ class ScanTests(unittest.TestCase):
         verify({"test1": {}}, names)
         with self.assertRaises(SystemExit):
             verify({"test2": {}}, names)
+
+    def test_select_cases_matches_inventory_once_and_rejects_unsafe_names(self):
+        names = {"getxattr01", "getxattr02", "other", "bad;name"}
+        self.assertEqual(select_cases(names, ["getxattr*", "getxattr01"]),
+                         ["getxattr01", "getxattr02"])
+        for patterns in (["*"], ["other", "absent"]):
+            with self.assertRaises(SystemExit):
+                select_cases(names, patterns)
