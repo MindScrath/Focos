@@ -879,6 +879,9 @@ impl OpenFile {
     }
     /// 返回经 `/proc/<pid>/fd/<n>` 跟随该对象时的有效读/写能力（供 `openat` 重开与 `faccessat` 共用）。
     pub fn proc_access_caps(&self) -> (bool, bool) {
+        if self.namespace.borrow().is_some() {
+            return (true, false);
+        }
         match &self.kind {
             Kind::ReadPipe(_) | Kind::NonVfsPath(NonVfsObj::ReadPipe(_)) => (true, false),
             Kind::WritePipe(_) | Kind::NonVfsPath(NonVfsObj::WritePipe(_)) => (false, true),
@@ -900,32 +903,26 @@ impl OpenFile {
         }
     }
     pub fn reopen_proc_fd(&self, flags: usize) -> Result<Rc<Self>> {
-        const CREAT: usize = 0x40;
-        const EXCL: usize = 0x80;
-        const TRUNC: usize = 0x200;
-        const DIRECTORY: usize = 0x10000;
-        const NOFOLLOW: usize = 0x20000;
-        const LARGEFILE: usize = 0x8000;
-        const NOCTTY: usize = 0x100;
-        if flags
-            & !(3
-                | CREAT
-                | EXCL
-                | TRUNC
-                | APPEND
-                | DIRECTORY
-                | NOFOLLOW
-                | CLOEXEC
-                | NONBLOCK
-                | LARGEFILE
-                | NOCTTY
-                | O_PATH)
-            != 0
-        {
-            return Err(EOPNOTSUPP);
-        }
-        if flags & DIRECTORY != 0 {
+        let (options, path_only, keep) = Fds::parse_open_flags(flags)?;
+        if options.contains(OpenFlags::DIRECTORY) {
             return Err(ENOTDIR);
+        }
+        if let Some(ns) = self.namespace.borrow().as_ref() {
+            if options.intersects(OpenFlags::WRONLY | OpenFlags::RDWR | OpenFlags::TRUNC) {
+                return Err(EACCES);
+            }
+            let node = self
+                .any_node()?
+                .reopen_proc_namespace(path_only)
+                .map_err(FsError::to_errno)?;
+            let kind = if path_only {
+                Kind::PathOnly(node)
+            } else {
+                Kind::Node(node)
+            };
+            let reopened = Self::new(kind, self.mode, keep);
+            *reopened.namespace.borrow_mut() = Some(ns.clone());
+            return Ok(reopened);
         }
         let obj = match &self.kind {
             Kind::ReadPipe(p) => NonVfsObj::ReadPipe(p.clone()),
@@ -946,15 +943,10 @@ impl OpenFile {
             Kind::NonVfsPath(o) => o.clone(),
             Kind::Node(_) | Kind::PathOnly(_) => return Err(ENOENT),
         };
-        if flags & O_PATH != 0 {
-            let keep = flags & (O_PATH | DIRECTORY | NOFOLLOW);
+        if path_only {
             return Ok(Self::new(Kind::NonVfsPath(obj), self.mode, keep));
         }
         let acc = flags & 3;
-        if acc == 3 {
-            return Err(EINVAL);
-        }
-        let keep = flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY);
         match obj {
             NonVfsObj::SocketPair(_) | NonVfsObj::Socket(_) => Err(ENXIO),
             NonVfsObj::ReadPipe(p) => {
@@ -1948,6 +1940,10 @@ impl Fds {
     ) -> Option<core::result::Result<Arc<OpenFileDescription>, ()>> {
         let table = self.table.borrow();
         let file = table.get_ref(fd).ok()?;
+        // ns 的 st_ino 是空间实例 ID，不能作为 ProcFs 路径 inode 再查一次。
+        if file.namespace.borrow().is_some() {
+            return Some(Err(()));
+        }
         match &file.kind {
             Kind::Node(f) | Kind::PathOnly(f) => Some(Ok(f.clone())),
             _ => Some(Err(())),

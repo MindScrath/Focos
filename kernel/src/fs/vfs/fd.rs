@@ -84,6 +84,35 @@ impl OpenFileDescription {
         }
     }
 
+    /// 为已通过访问检查的命名空间句柄创建独立打开描述，保留原始 ProcFs inode。
+    pub fn reopen_proc_namespace(&self, path_only: bool) -> Result<Arc<Self>, FsError> {
+        if self.stats()?.magic != super::pseudo::PROC_SUPER_MAGIC
+            || super::pseudo::namespace_handle(self.ino).is_none()
+        {
+            return Err(FsError::InvalidInput);
+        }
+        self.core.acquire_open_inode(self.mount.fs_key, self.ino);
+        let flags = if path_only {
+            OpenFlags::PATH
+        } else {
+            OpenFlags::RDONLY
+        };
+        let opened = Arc::new(Self::new(
+            self.mount.clone(),
+            self.ino,
+            self.kind,
+            flags,
+            self.path_hint.clone(),
+            self.parent_entry.clone(),
+            false,
+            &self.core,
+        ));
+        if !path_only {
+            opened.notify_self_and_parent(super::IN_OPEN);
+        }
+        Ok(opened)
+    }
+
     pub fn notify_access(&self) {
         self.notify_self_and_parent(IN_ACCESS);
     }

@@ -95,7 +95,7 @@ impl Scheduler {
                     .open_as(
                         PathBase::Root,
                         "/",
-                        crate::fs::OpenFlags::RDONLY | crate::fs::OpenFlags::DIRECTORY,
+                        crate::fs::OpenFlags::PATH | crate::fs::OpenFlags::DIRECTORY,
                         0,
                         &FsCreds::root(),
                     )

@@ -8918,6 +8918,36 @@ fn check_loop_device() {
     );
 }
 
+fn format_fd_cstr(num: usize, out: &mut [u8; 16]) -> usize {
+    let mut tmp = [0u8; 16];
+    let mut len = 0usize;
+    let mut x = num;
+    if x == 0 {
+        tmp[0] = b'0';
+        len = 1;
+    } else {
+        while x > 0 {
+            tmp[len] = b'0' + (x % 10) as u8;
+            x /= 10;
+            len += 1;
+        }
+        tmp[..len].reverse();
+    }
+    out[..len].copy_from_slice(&tmp[..len]);
+    out[len] = 0;
+    len
+}
+
+fn proc_fd_path(fd: usize) -> [u8; 32] {
+    let mut path = [0; 32];
+    let prefix = b"/proc/self/fd/";
+    let mut digits = [0; 16];
+    let len = format_fd_cstr(fd, &mut digits);
+    path[..prefix.len()].copy_from_slice(prefix);
+    path[prefix.len()..prefix.len() + len].copy_from_slice(&digits[..len]);
+    path
+}
+
 fn check_procfs_unify() {
     const AT_FDCWD: usize = (-100isize) as usize;
     const O_RDONLY: usize = 0;
@@ -9274,25 +9304,7 @@ fn check_procfs_unify() {
     assert!(found_f && found_p && found_e);
 
     // 借助 fd_dir 相对路径 readlinkat 校验三类 fd 目标
-    let format_fd_cstr = |num: usize, out: &mut [u8; 16]| -> usize {
-        let mut tmp = [0u8; 16];
-        let mut len = 0usize;
-        let mut x = num;
-        if x == 0 {
-            tmp[0] = b'0';
-            len = 1;
-        } else {
-            while x > 0 {
-                tmp[len] = b'0' + (x % 10) as u8;
-                x /= 10;
-                len += 1;
-            }
-            tmp[..len].reverse();
-        }
-        out[..len].copy_from_slice(&tmp[..len]);
-        out[len] = 0;
-        len
-    };
+
     let mut name_buf = [0u8; 16];
     let mut link_buf = [0u8; 128];
 
@@ -9641,12 +9653,7 @@ fn check_procfs_unify() {
     );
     assert_eq!(call(NR_CLOSE, pipe_opath as usize, 0, 0), 0);
     // chdir("/proc/self/fd/<pipe>") 返回 -ENOTDIR (-20)，statfs 成功，truncate 返 -EINVAL (-22)
-    let mut pipe_abs = [0u8; 32];
-    let prefix = b"/proc/self/fd/";
-    pipe_abs[..prefix.len()].copy_from_slice(prefix);
-    let plen = format_fd_cstr(p[0] as usize, &mut name_buf);
-    pipe_abs[prefix.len()..prefix.len() + plen].copy_from_slice(&name_buf[..plen]);
-    pipe_abs[prefix.len() + plen] = 0;
+    let pipe_abs = proc_fd_path(p[0] as usize);
     assert_eq!(call(NR_CHDIR, pipe_abs.as_ptr() as usize, 0, 0), -20);
     let mut sfs_buf = [0u8; 120];
     assert_eq!(
@@ -12960,6 +12967,56 @@ fn check_posix_mq() {
         let ino_old = u64::from_le_bytes(st_old_fd[8..16].try_into().unwrap());
         assert_ne!(ino_after, ino_before);
         assert_eq!(ino_old, ino_before);
+        // 魔法链接指向打开时固定的 UTS 空间，即使当前任务已切换空间。
+        let path = proc_fd_path(uts_fd as usize);
+        let link = path.as_ptr() as usize;
+        let cwd_fd = (-100isize) as usize;
+        assert_eq!(
+            syscall(79, [cwd_fd, link, st_fd.as_mut_ptr() as usize, 0, 0, 0]),
+            0
+        );
+        assert_eq!(&st_fd[8..16], &ino_before.to_le_bytes());
+        assert_eq!(call(56, cwd_fd, link, 1), -13);
+        assert_eq!(call(56, cwd_fd, link, 0x10000), -20);
+        let direct = call(56, cwd_fd, link, 0);
+        assert!(direct >= 0);
+        assert_eq!(call(80, direct as usize, st_fd.as_mut_ptr() as usize, 0), 0);
+        assert_eq!(&st_fd[8..16], &ino_before.to_le_bytes());
+        assert_eq!(call(57, direct as usize, 0, 0), 0);
+        let path_fd = call(56, cwd_fd, link, 0x20_0000);
+        assert!(path_fd >= 0);
+        assert_eq!(call(268, path_fd as usize, 0, 0), -9);
+        let path_link = proc_fd_path(path_fd as usize);
+        let link2 = path_link.as_ptr() as usize;
+        assert_eq!(call(48, cwd_fd, link2, 4), 0);
+        assert_eq!(call(48, cwd_fd, link2, 2), -13);
+        let reopened = call(56, cwd_fd, link2, 0x80000);
+        assert!(reopened >= 0);
+        assert_eq!(call(57, path_fd as usize, 0, 0), 0);
+        assert_eq!(call(25, reopened as usize, 1, 0), 1);
+        assert_eq!(read(reopened as usize, &mut [0; 1]), 0);
+        assert_eq!(
+            call(80, reopened as usize, st_fd.as_mut_ptr() as usize, 0),
+            0
+        );
+        assert_eq!(&st_fd[8..16], &ino_before.to_le_bytes());
+        assert_eq!(call(268, reopened as usize, 0x0400_0000, 0), 0);
+        assert_eq!(call(57, reopened as usize, 0, 0), 0);
+        assert_eq!(
+            syscall(
+                79,
+                [
+                    cwd_fd,
+                    c"/proc/self/ns/uts".as_ptr() as usize,
+                    st_after.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        assert_eq!(&st_after[8..16], &ino_before.to_le_bytes());
         assert_eq!(call(57, uts_fd as usize, 0, 0), 0);
 
         // setns(CLONE_NEWNS) 切回原挂载空间后 cwd 重绑至 "/"。
@@ -12970,11 +13027,24 @@ fn check_posix_mq() {
             0,
         );
         assert!(orig_mnt >= 0);
+        // 先验证根目录的真实打开/关闭可见，再检查 setns 和替换 cwd 都不触发事件。
+        let watch = call(26, 0x800, 0, 0);
+        assert!(watch >= 0);
+        let root = c"/".as_ptr() as usize;
+        assert!(call(27, watch as usize, root, 0x20 | 0x10) >= 0);
+        let control = call(56, cwd_fd, root, 0x10000);
+        assert!(control >= 0);
+        assert_eq!(call(57, control as usize, 0, 0), 0);
+        let mut events = [0; 128];
+        assert!(read(watch as usize, &mut events) >= 32);
         assert_eq!(call(97, 0x0002_0000, 0, 0), 0);
         assert_eq!(call(268, orig_mnt as usize, 0x0002_0000, 0), 0);
         let mut cwd = [0u8; 64];
         assert!(call(17, cwd.as_mut_ptr() as usize, cwd.len(), 0) > 0);
         assert_eq!(&cwd[..2], b"/\0");
+        assert_eq!(call(49, root, 0, 0), 0);
+        assert_eq!(read(watch as usize, &mut events), -11);
+        assert_eq!(call(57, watch as usize, 0, 0), 0);
         assert_eq!(call(57, orig_mnt as usize, 0, 0), 0);
 
         // 非特权用户 O_PATH 打开 /proc/1/ns/uts 应返 -EACCES(-13)。

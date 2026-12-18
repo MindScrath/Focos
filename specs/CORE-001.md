@@ -83,7 +83,7 @@ UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单�
 
 ## 命名空间、队列和管道通知（#23）
 
-- `/proc/{self,<pid>}/ns/{uts,ipc,net,pid,mnt}` 打开时检查跨进程访问权限，描述符固定当时的命名空间。初始用户空间管理员可用 `setns(268)` 加入，类型不符返回 `-EINVAL`。PID 只改变后来创建的子进程，目标须为当前空间或后代。加入挂载空间还要检查 `CAP_SYS_CHROOT`、共享文件系统上下文和进程根。暂不支持通过用户空间句柄或 pidfd 加入。
+- `/proc/{self,<pid>}/ns/{uts,ipc,net,pid,mnt}` 打开时检查跨进程访问权限，描述符固定当时的命名空间。经 /proc/self/fd 跟随或重开时保留该实例，允许只读及 O_PATH 重开。切换挂载空间时以路径句柄定位根目录，不额外产生打开或关闭通知。初始用户空间管理员可用 `setns(268)` 加入，类型不符返回 `-EINVAL`。PID 只改变后来创建的子进程，目标须为当前空间或后代。加入挂载空间还要检查 `CAP_SYS_CHROOT`、共享文件系统上下文和进程根。暂不支持通过用户空间句柄或 pidfd 加入。
 - POSIX 消息队列（`180..185`）的名字按 IPC 命名空间隔离。删除名字不撤销旧描述符。按优先级从高到低取消息，同级先进先出。队满或空队列按非阻塞、绝对实时时限或信号中断分别返回 `-EAGAIN`、`-ETIMEDOUT`、`-EINTR`。消息或接收缓冲不合要求返回 `-EMSGSIZE`。支持 `poll/epoll` 和一次性信号通知，未实现 `SIGEV_THREAD`。默认每队列 10 条、每条 8192 字节。每个 IPC 空间的 `/proc/sys/fs/mqueue/queues_max` 默认 256，初始空间管理员可写。跨空间总预留预算为 8 MiB。
 - 管道使用 `F_SETOWN/F_GETOWN`、`F_SETSIG/F_GETSIG` 和 `O_ASYNC` 登记通知。按调用者的 PID 空间解析目标，打开文件在复制描述符后共用登记。尚未覆盖套接字异步通知。
 - `CLONE_NEWCGROUP` 固定当前组作为进程控制组路径的观察根。继承者共享创建时的祖先链，删组后仍能显示相对路径，最后一个持有者释放时回收。`cgroup.procs` 检查打开时的凭据与可见范围，跨根迁移返回 `-ENOENT`。非根组写 `1` 至 `cgroup.kill` 向子树进程发送 SIGKILL，其他值返回 `-EINVAL`。单核单内存节点下 `cpuset.cpus`、`cpuset.mems` 接受空集、`0` 或 `0-0`，空集继承，生效值为 `0`。未覆盖多核及多内存节点调度。

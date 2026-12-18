@@ -1099,6 +1099,19 @@ fn proc_exposes_sys_constants_maps_and_fd_symlinks() {
     let vfs = Vfs::new(tmpfs(1));
     vfs.mount("/proc", Arc::new(ProcFs::new(Arc::new(Provider))))
         .unwrap();
+    let ns = vfs
+        .open("/", "/proc/42/ns/uts", OpenFlags::PATH, 0)
+        .unwrap();
+    let reopened = ns.reopen_proc_namespace(false).unwrap();
+    assert_eq!(ns.identity(), reopened.identity());
+    assert_eq!(ns.read(&mut [0; 1]), Err(FsError::BadFd));
+    assert_eq!(reopened.read(&mut [0; 1]), Ok(0));
+    let maps = vfs.open("/", "/proc/42/maps", OpenFlags::PATH, 0).unwrap();
+    assert!(matches!(
+        maps.reopen_proc_namespace(false),
+        Err(FsError::InvalidInput)
+    ));
+
     let read = |path, creds: &FsCreds| {
         let file = vfs.open_as("/", path, OpenFlags::RDONLY, 0, creds).unwrap();
         let mut text = [0; 256];
